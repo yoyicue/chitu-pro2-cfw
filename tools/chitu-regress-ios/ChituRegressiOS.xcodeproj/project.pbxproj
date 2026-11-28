@@ -206,7 +206,7 @@
 
 /* Begin XCConfigurationList section */
 		F10000010000000000000001 /* Build configuration list for PBXProject "ChituRegressiOS" */ = {
-			isa = XCBuildConfigurationList;
+			isa = XCConfigurationList;
 			buildConfigurations = (
 				F20000010000000000000001 /* Debug */,
 				F20000020000000000000001 /* Release */,
@@ -215,7 +215,7 @@
 			defaultConfigurationName = Release;
 		};
 		F10000020000000000000001 /* Build configuration list for PBXNativeTarget "ChituRegressiOS" */ = {
-			isa = XCBuildConfigurationList;
+			isa = XCConfigurationList;
 			buildConfigurations = (
 				F20000030000000000000001 /* Debug */,
 				F20000040000000000000001 /* Release */,
