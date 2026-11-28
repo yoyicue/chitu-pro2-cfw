@@ -1,12 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit tests for ChituRegressCore: kr wire framing, report JSON/Markdown schema, and stick sweep math.
 
-import ChituRegressCore
+@testable import ChituRegressCore
 import Foundation
 import Testing
 
 @Suite("ChituRegressCore")
 struct ChituRegressCoreTests {
+    #if os(iOS)
+    @Test @MainActor func diagnosticAudioDefaultsOnAndRemembersOptOut() throws {
+        let suite = "DiagnosticAudioTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let gamepad = GamepadManager()
+        let first = DiagnosticAudioTrack(gamepad: gamepad, defaults: defaults)
+        #expect(first.isEnabled)
+        #expect(!first.isPlaying)
+        first.isEnabled = false
+
+        let reopened = DiagnosticAudioTrack(gamepad: gamepad, defaults: defaults)
+        #expect(!reopened.isEnabled)
+        reopened.setServiceRunning(true)
+        #expect(!reopened.isPlaying)
+        reopened.setServiceRunning(false)
+        reopened.isEnabled = true
+        #expect(DiagnosticAudioTrack(gamepad: gamepad, defaults: defaults).isEnabled)
+    }
+    #endif
+
     @Test func reassemble142B7708ProfileAcross11Chunks() throws {
         var src = [UInt8](repeating: 0, count: 142)
         src[115] = 0x02

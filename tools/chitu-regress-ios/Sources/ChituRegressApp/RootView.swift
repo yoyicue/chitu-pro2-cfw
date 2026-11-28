@@ -76,6 +76,10 @@ private struct OverviewTab: View {
                         }
                     }
 
+                    #if os(iOS)
+                    DiagnosticAudioControl(track: mcpServer.diagnosticAudio)
+                    #endif
+
                     if mcpServer.isRunning {
                         LabeledContent("Endpoint") {
                             Text(mcpServer.endpointURLString)
@@ -592,6 +596,34 @@ private struct ExportTab: View {
         return (try? coordinator.latestReport.toJSONString()) ?? "{}"
     }
 }
+
+#if os(iOS)
+private struct DiagnosticAudioControl: View {
+    @ObservedObject var track: DiagnosticAudioTrack
+
+    var body: some View {
+        Toggle(isOn: $track.isEnabled) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("后台诊断音轨")
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var detail: String {
+        guard track.isEnabled else { return "已关闭" }
+        switch track.state {
+        case .idle: return "MCP 服务启动时自动播放"
+        case .playing: return "每秒一声 · 手柄连接时音高上升"
+        case .interrupted: return "播放被系统中断"
+        case .paused: return "播放已暂停，可关闭再开启音轨恢复"
+        case .failed(let reason): return "播放失败（\(reason)）"
+        }
+    }
+}
+#endif
 
 // MARK: - MCP Settings & Client Config View
 

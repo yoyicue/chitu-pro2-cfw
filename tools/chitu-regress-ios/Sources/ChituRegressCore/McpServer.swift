@@ -36,9 +36,17 @@ public final class McpServer: ObservableObject {
     private let coordinator: RegressionCoordinator
     private let netQueue = DispatchQueue(label: "com.chitupro2.regress.mcp")
     private var listener: NWListener?
+    private var desiredRunning: Bool = false
+    private var desiredPort: UInt16 = defaultPort
+    #if os(iOS)
+    public let diagnosticAudio: DiagnosticAudioTrack
+    #endif
 
     public init(coordinator: RegressionCoordinator) {
         self.coordinator = coordinator
+        #if os(iOS)
+        diagnosticAudio = DiagnosticAudioTrack(gamepad: coordinator.gamepad)
+        #endif
         self.localAddress = Self.detectPrimaryIPv4()
     }
 
@@ -50,8 +58,16 @@ public final class McpServer: ObservableObject {
         localAddress = Self.detectPrimaryIPv4()
     }
 
+    public func handleSceneActive() {
+        if desiredRunning && !isRunning {
+            start(port: desiredPort)
+        }
+    }
+
     public func start(port: UInt16 = McpServer.defaultPort) {
-        stop()
+        stopInternal(clearDesired: false)
+        desiredRunning = true
+        desiredPort = port
         lastError = nil
         localAddress = Self.detectPrimaryIPv4()
 
@@ -65,33 +81,24 @@ public final class McpServer: ObservableObject {
                 type: Self.bonjourServiceType
             )
 
-            newListener.stateUpdateHandler = { [weak self] state in
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, let newListener, self.listener === newListener else { return }
                     switch state {
                     case .ready:
                         self.boundPort = newListener.port?.rawValue ?? port
                         self.localAddress = Self.detectPrimaryIPv4()
-                        self.isRunning = true
+                        self.setRunning(true)
                         self.lastClientActivity = "监听中 :\(self.boundPort)"
                         self.coordinator.appendLog("[MCP] Listening at \(self.endpointURLString) (Bonjour \(Self.bonjourServiceType))")
-                        #if os(iOS)
-                        UIApplication.shared.isIdleTimerDisabled = true
-                        #endif
                     case .failed(let err):
-                        self.isRunning = false
+                        self.setRunning(false)
                         self.lastError = err.localizedDescription
                         self.lastClientActivity = "启动失败"
                         self.coordinator.appendLog("[MCP] Listener failed: \(err.localizedDescription)")
-                        #if os(iOS)
-                        UIApplication.shared.isIdleTimerDisabled = false
-                        #endif
                     case .cancelled:
-                        self.isRunning = false
+                        self.setRunning(false)
                         self.lastClientActivity = "已停止"
-                        #if os(iOS)
-                        UIApplication.shared.isIdleTimerDisabled = false
-                        #endif
                     default:
                         break
                     }
@@ -116,12 +123,24 @@ public final class McpServer: ObservableObject {
     }
 
     public func stop() {
+        stopInternal(clearDesired: true)
+    }
+
+    private func stopInternal(clearDesired: Bool) {
+        if clearDesired {
+            desiredRunning = false
+        }
         listener?.cancel()
         listener = nil
-        isRunning = false
+        setRunning(false)
         lastClientActivity = "已停止"
+    }
+
+    private func setRunning(_ running: Bool) {
+        isRunning = running
         #if os(iOS)
-        UIApplication.shared.isIdleTimerDisabled = false
+        UIApplication.shared.isIdleTimerDisabled = running
+        diagnosticAudio.setServiceRunning(running)
         #endif
     }
 
@@ -130,6 +149,18 @@ public final class McpServer: ObservableObject {
     nonisolated private func acceptConnection(_ conn: NWConnection) {
         conn.start(queue: netQueue)
         receiveLoop(conn: conn, buffer: Data())
+    }
+
+    nonisolated private func sendFinalAndClose(_ conn: NWConnection, data: Data) {
+        conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self else {
+                conn.cancel()
+                return
+            }
+            self.netQueue.asyncAfter(deadline: .now() + 0.15) {
+                conn.cancel()
+            }
+        })
     }
 
     nonisolated private func receiveLoop(conn: NWConnection, buffer: Data) {
@@ -146,9 +177,7 @@ public final class McpServer: ObservableObject {
             case .complete(let request, _):
                 Task {
                     let responseData = await self.handleHttpRequest(request)
-                    conn.send(content: responseData, completion: .contentProcessed { _ in
-                        conn.cancel()
-                    })
+                    self.sendFinalAndClose(conn, data: responseData)
                 }
             case .invalid(let reason):
                 let resp = McpHttpCodec.buildResponse(
@@ -156,9 +185,7 @@ public final class McpServer: ObservableObject {
                     reason: "Bad Request",
                     body: Data("{\"error\":\"\(reason)\"}".utf8)
                 )
-                conn.send(content: resp, completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
+                self.sendFinalAndClose(conn, data: resp)
             case .incomplete:
                 if isComplete || error != nil {
                     conn.cancel()
@@ -178,7 +205,7 @@ public final class McpServer: ObservableObject {
         }
 
         if req.method == "GET" && (req.path == "/health" || req.path == "/") {
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "ok": true,
                 "server": McpProtocolSchema.serverName,
                 "version": McpProtocolSchema.serverVersion,
@@ -189,6 +216,10 @@ public final class McpServer: ObservableObject {
                 "auth_required": requireToken,
                 "is_running_suite": coordinator.isRunning,
             ]
+            #if os(iOS)
+            payload["diagnostic_audio_playing"] = diagnosticAudio.isPlaying
+            payload["app_in_background"] = UIApplication.shared.applicationState == .background
+            #endif
             let body = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data("{}".utf8)
             return McpHttpCodec.buildResponse(statusCode: 200, reason: "OK", body: body)
         }

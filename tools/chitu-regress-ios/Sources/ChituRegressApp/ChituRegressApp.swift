@@ -8,6 +8,7 @@ import SwiftUI
 
 @main
 struct ChituRegressApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var gamepad: GamepadManager
     @StateObject private var coordinator: RegressionCoordinator
     @StateObject private var mcpServer: McpServer
@@ -27,5 +28,18 @@ struct ChituRegressApp: App {
                 .frame(minWidth: 720, minHeight: 560)
             #endif
         }
+        #if os(macOS)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                mcpServer.handleSceneActive()
+            }
+        }
+        #else
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                mcpServer.handleSceneActive()
+            }
+        }
+        #endif
     }
 }

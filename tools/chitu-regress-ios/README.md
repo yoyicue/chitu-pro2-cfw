@@ -20,6 +20,7 @@
 - **内置局域网 MCP 远程控制服务**：
   - 基于苹果原生 `Network.framework` 提供标准 Streamable HTTP JSON-RPC 2.0 MCP 接口，并自动广播 Bonjour 服务 `_chitu-mcp._tcp`；用户只需在 iPhone / iPad 完成蓝牙配对并打开开关，电脑端 AI Agent 即可远程读取手柄状态、单独触发四马达震动、执行 `GC1–GC7` / `KR1–KR8` 并直接拉回报告与日志。
   - 开启期间自动阻止屏幕自动锁定，并默认启用随机 6 位 Bearer Token 认证，确保局域网安全。
+  - iPhone 和 iPad 上的「后台诊断音轨」默认开启，随 MCP 服务启动和停止，也可单独关闭。每秒一声轻响，手柄连接时音调升高，可与游戏声音混播。App 会记住音轨开关的选择。
 
 ## 远程 MCP 协同测试流程
 
@@ -50,6 +51,8 @@
      ```
 
 暴露的 9 个 MCP 工具：`get_device_status`、`refresh_controllers`、`reset_interactive_tracking`、`play_haptic_pulse`、`run_gamepad_suite`、`run_ble_kr_suite`、`run_all_regression`、`get_latest_report`、`get_logs`。
+
+验证锁屏后的 MCP 时，从设备主屏幕打开 App，启动服务并手动锁屏。静置十分钟后，在 Mac 上对首页显示的地址执行一次 `health`。返回中的 `app_in_background` 和 `diagnostic_audio_playing` 应同时为 `true`。随后用同一地址和令牌调用 `get_device_status` 可验证带认证的请求。
 
 ## 在 iPhone / iPad 上部署运行
 

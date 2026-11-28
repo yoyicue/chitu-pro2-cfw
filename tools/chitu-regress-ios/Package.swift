@@ -23,6 +23,7 @@ let package = Package(
         .target(
             name: "ChituRegressCore",
             path: "Sources/ChituRegressCore",
+            resources: [.process("Audio")],
             linkerSettings: [
                 .linkedFramework("GameController"),
                 .linkedFramework("CoreHaptics"),

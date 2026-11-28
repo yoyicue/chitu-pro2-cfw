@@ -88,13 +88,16 @@ def discover_bonjour_url(timeout: float = 3.0) -> str | None:
     return None
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_post_jsonrpc(url: str, payload: bytes, token: str | None, timeout: float = 60.0) -> tuple[int, bytes]:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -102,7 +105,7 @@ def http_post_jsonrpc(url: str, payload: bytes, token: str | None, timeout: floa
 
 def http_get_health(url: str, timeout: float = 5.0) -> dict:
     health_url = re.sub(r"/mcp/?$", "/health", url)
-    with urllib.request.urlopen(health_url, timeout=timeout) as resp:
+    with _DIRECT_OPENER.open(health_url, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
