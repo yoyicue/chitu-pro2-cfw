@@ -24,6 +24,7 @@
 #include "bt_bond_store.h"
 #include "bt_core.h"
 #include "bt_edr_switch1.h"
+#include "cfw_arb.h"
 #include "cfw_cfg_store.h"
 #include "cfw_input_engine.h"
 #include "cfw_ota.h"
@@ -83,6 +84,7 @@ static gp_state_t      g_state;
 static hw_input_raw_t  g_raw;
 static hw_nvram_info_t g_nvram;
 static hw_dock_t       g_dock;
+static cfw_arb_t       g_arb;
 
 static cfw_usb_mode_t  g_usb_mode         = CFW_USB_CDC;
 static uint8_t         g_pc_use_x360      = 0U;
@@ -190,6 +192,8 @@ static void switch_usb_mode(cfw_usb_mode_t mode, int attach_usb)
     }
     g_usb_mode = mode;
     apply_mode_logo(mode);
+    cfw_arb_note_usb_attach(&g_arb, br23_millis(), attach_usb ? 1U : 0U,
+                            (mode != CFW_USB_OFF_CHARGE && mode != CFW_USB_CDC) ? 1U : 0U);
 
     if (!attach_usb || mode == CFW_USB_OFF_CHARGE) {
         set_leds((mode == CFW_USB_OFF_CHARGE || mode == CFW_USB_CDC) ? 0x00U : 0x01U);
@@ -1770,6 +1774,7 @@ void cfw_main(void)
     cdc_unlocked = 1U;
 #endif
 
+    cfw_arb_init(&g_arb);
     switch_usb_mode(init_mode, g_raw.vbus_present);
 
     uint8_t  bt_auto_pending  = (g_raw.mode_switch != MODE_SW_OFF) ? 1U : 0U;
@@ -1797,8 +1802,6 @@ void cfw_main(void)
     uint8_t  prev_wired_act   = 0xFFU;
     uint8_t  prev_wl_game_conn = 0U;
     uint8_t  prev_wired_state  = 0U;
-    uint8_t  wired_debounced   = 0U;
-    uint32_t wired_drop_ms     = 0U;
     uint8_t  edr_reconn_rem   = 0U;
     uint32_t edr_reconn_next  = 0U;
     uint8_t  sw_stable        = g_raw.mode_switch;
@@ -2145,6 +2148,14 @@ void cfw_main(void)
             prev_wired_act  = 0xFFU;
 
             /* Cleanly drop any active wireless link from previous switch position */
+            {
+                bt_core_status_t sw_bts;
+                bt_core_get_status(&sw_bts);
+                uint8_t sw_edr_busy = (bt_edr_switch1_is_connected() || sw_bts.edr_connected) ? 1U : 0U;
+                cfw_arb_note_switch_change(&g_arb, now,
+                                           (sw_stable == MODE_SW_OFF) ? 1U : 0U,
+                                           sw_edr_busy);
+            }
             bt_core_edr_disconnect();
 #if CF_XBOX_BT_BLE
             if (sw_stable != MODE_SW_PC_BT) {
@@ -2455,37 +2466,31 @@ void cfw_main(void)
                 (void)cdc_hold_cnt;
 #endif
 
-                uint8_t wired_raw = (vbus_stable && usb_core_is_configured()
-                                     && g_usb_mode != CFW_USB_CDC
-                                     && g_usb_mode != CFW_USB_OFF_CHARGE) ? 1U : 0U;
-                if (wired_raw) {
-                    wired_debounced = 1U;
-                    wired_drop_ms   = 0U;
-                } else if (!vbus_stable || g_usb_mode == CFW_USB_CDC
-                           || g_usb_mode == CFW_USB_OFF_CHARGE) {
-                    wired_debounced = 0U;
-                    wired_drop_ms   = 0U;
-                } else if (wired_debounced) {
-                    /* Hold wired state through transient host USB bus resets (e.g. USBDEVFS_RESET)
-                     * so BR23 does not fire a spurious BT reconnect while still plugged into USB. */
-                    if (wired_drop_ms == 0U) {
-                        wired_drop_ms = now;
-                    } else if ((uint32_t)(now - wired_drop_ms) >= 2500U) {
-                        wired_debounced = 0U;
-                        wired_drop_ms   = 0U;
-                    }
-                }
-                uint8_t wired_act = wired_debounced;
                 bt_core_status_t bts;
                 bt_core_get_status(&bts);
+                uint8_t is_game_usb = (g_usb_mode != CFW_USB_CDC
+                                       && g_usb_mode != CFW_USB_OFF_CHARGE) ? 1U : 0U;
 #if CF_XBOX_BT_BLE
                 uint8_t wl_game_conn = (bt_edr_switch1_is_connected()
                                         || (bts.ble_conn_handle != 0U
                                             && bts.ble_mode == BT_BLE_MODE_XBOX_HOGP)) ? 1U : 0U;
+                uint8_t game_bt_active = (bt_edr_switch1_is_connected() || bts.edr_connected
+                                          || bts.edr_mode != BT_EDR_MODE_OFF
+                                          || (sw_stable == MODE_SW_PC_BT && !g_cdc_ble_override
+                                              && bts.ble_mode == BT_BLE_MODE_XBOX_HOGP)) ? 1U : 0U;
 #else
                 uint8_t wl_game_conn = bt_edr_switch1_is_connected() ? 1U : 0U;
+                uint8_t game_bt_active = (bt_edr_switch1_is_connected() || bts.edr_connected
+                                          || bts.edr_mode != BT_EDR_MODE_OFF) ? 1U : 0U;
 #endif
-                uint8_t any_bt_conn  = (wl_game_conn || bts.ble_conn_handle != 0U) ? 1U : 0U;
+                uint8_t edr_busy = (bt_edr_switch1_is_connected() || bts.edr_connected) ? 1U : 0U;
+                cfw_arb_out_t arb_out;
+                cfw_arb_eval(&g_arb, now, vbus_stable,
+                             usb_core_is_configured() ? 1U : 0U,
+                             is_game_usb, pair_forced, game_bt_active, edr_busy, &arb_out);
+                uint8_t wired_act      = arb_out.wired_act;
+                uint8_t wired_suppress = arb_out.wired_suppress;
+                uint8_t any_bt_conn    = (wl_game_conn || bts.ble_conn_handle != 0U) ? 1U : 0U;
 
                 /* Charging Dock Auto-Standby / Lift-Off Wake FSM:
                  *   - Seated on dock (PB5=1 && PA0=0 && !USB): drives PA8 strip; when dock_wake=1,
@@ -2580,9 +2585,12 @@ void cfw_main(void)
                         || (wired_act && !prev_wired_state)) {
                         pair_forced = 0U;
                     }
+                    if (arb_out.retrigger_arb) {
+                        prev_wired_act = 0xFFU;
+                    }
                     uint8_t key = (uint8_t)((sw_stable << 4) | (g_dock.dock_standby << 2)
-                                            | (wired_act << 1) | pair_forced);
-                    if (key != prev_wired_act) {
+                                            | (wired_suppress << 1) | pair_forced);
+                    if (!arb_out.wait_edr_teardown && key != prev_wired_act) {
                         prev_wired_act = key;
                         if (g_dock.dock_standby) {
                             /* Seated on charging dock with dock_wake=1: keep game wireless links OFF
@@ -2607,17 +2615,17 @@ void cfw_main(void)
                             if (pair_forced) {
                                 edr_reconn_rem = 0U;
                                 bt_core_set_edr_mode(BT_EDR_MODE_PAIRING);
-                            } else if (!wired_act) {
+                            } else if (!wired_suppress) {
                                 if (!bt_edr_switch1_is_connected()
                                     && bt_bond_store_get_last_edr_ex(0U, 0)) {
                                     bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
                                     edr_reconn_rem  = 3U;
-                                    edr_reconn_next = now + 200U;
+                                    edr_reconn_next = now + (arb_out.retrigger_arb ? 350U : 200U);
                                 } else if (!bt_edr_switch1_is_connected()) {
                                     /* No Switch host bonded yet -> auto-discoverable pairing (2 Hz blink) */
                                     edr_reconn_rem = 0U;
                                     pair_forced    = 1U;
-                                    prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_act << 1) | pair_forced);
+                                    prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_suppress << 1) | pair_forced);
                                     bt_core_set_edr_mode(BT_EDR_MODE_PAIRING);
                                 } else {
                                     bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
@@ -2634,10 +2642,10 @@ void cfw_main(void)
                             edr_reconn_rem = 0U;
                             bt_core_set_edr_mode(BT_EDR_MODE_OFF);
                             if (!g_cdc_ble_override) {
-                                if (pair_forced || !wired_act) {
+                                if (pair_forced || !wired_suppress) {
                                     if (!pair_forced && !wl_game_conn && !bt_sdk_bond_has_ble()) {
                                         pair_forced    = 1U;
-                                        prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_act << 1) | pair_forced);
+                                        prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_suppress << 1) | pair_forced);
                                     }
                                     bt_core_set_ble_mode(BT_BLE_MODE_XBOX_HOGP);
                                 } else {
@@ -2653,17 +2661,17 @@ void cfw_main(void)
                             if (pair_forced) {
                                 edr_reconn_rem = 0U;
                                 bt_core_set_edr_mode(BT_EDR_MODE_PAIRING);
-                            } else if (!wired_act) {
+                            } else if (!wired_suppress) {
                                 if (!bt_edr_switch1_is_connected()
                                     && bt_bond_store_get_last_edr_ex(1U, 0)) {
                                     bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
                                     edr_reconn_rem  = 3U;
-                                    edr_reconn_next = now + 200U;
+                                    edr_reconn_next = now + (arb_out.retrigger_arb ? 350U : 200U);
                                 } else if (!bt_edr_switch1_is_connected()) {
                                     /* No Xbox host bonded yet -> auto-discoverable pairing (2 Hz blink) */
                                     edr_reconn_rem = 0U;
                                     pair_forced    = 1U;
-                                    prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_act << 1) | pair_forced);
+                                    prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_suppress << 1) | pair_forced);
                                     bt_core_set_edr_mode(BT_EDR_MODE_PAIRING);
                                 } else {
                                     bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
@@ -2678,6 +2686,23 @@ void cfw_main(void)
                         }
                     }
 
+                    /* Continuous state-level invariant: while USB game mode (or its enum hold)
+                     * is active and manual pairing is not forced, kick off any stray or
+                     * late-arriving game BT link so USB + BT double-connection cannot persist. */
+                    if (!g_dock.dock_standby && arb_out.kick_game_bt) {
+                        edr_reconn_rem  = 0U;
+                        edr_reconn_next = 0U;
+                        bt_core_edr_disconnect();
+                        bt_core_set_edr_mode(BT_EDR_MODE_OFF);
+#if CF_XBOX_BT_BLE
+                        if (sw_stable == MODE_SW_PC_BT && !g_cdc_ble_override
+                            && bts.ble_mode == BT_BLE_MODE_XBOX_HOGP) {
+                            bt_core_ble_disconnect();
+                            bt_core_set_ble_mode(BT_BLE_MODE_MOBAPAD_KR);
+                        }
+#endif
+                    }
+
                     /* Short tap on Home while wireless & disconnected -> active reconnect page */
                     uint8_t prof_idx = (sw_stable == MODE_SW_PC_BT) ? 1U : 0U;
                     int can_edr_page = (sw_stable == MODE_SW_SWITCH)
@@ -2685,14 +2710,15 @@ void cfw_main(void)
                                     || (sw_stable == MODE_SW_PC_BT)
 #endif
                                     ;
-                    if (can_edr_page && !wired_act && !g_dock.dock_standby && !pair_forced
+                    if (can_edr_page && !wired_suppress && !g_dock.dock_standby && !pair_forced
                         && !bt_edr_switch1_is_connected() && home && !prev_home
                         && bt_bond_store_get_last_edr_ex(prof_idx, 0)) {
                         edr_reconn_rem  = 3U;
                         edr_reconn_next = now;
                     }
 
-                    if (!g_dock.dock_standby && edr_reconn_rem > 0U && !bt_edr_switch1_is_connected()
+                    if (!g_dock.dock_standby && !wired_suppress
+                        && edr_reconn_rem > 0U && !bt_edr_switch1_is_connected()
                         && (int32_t)(now - edr_reconn_next) >= 0) {
                         (void)bt_core_edr_reconnect();
                         edr_reconn_rem--;
@@ -2704,7 +2730,7 @@ void cfw_main(void)
                             edr_reconn_next = now + 5500U;
                         }
                     } else if (!g_dock.dock_standby && edr_reconn_rem == 0U && edr_reconn_next != 0U
-                               && can_edr_page && !wired_act && !pair_forced
+                               && can_edr_page && !wired_suppress && !pair_forced
                                && !bt_edr_switch1_is_connected()
                                && (int32_t)(now - edr_reconn_next) >= 0) {
                         edr_reconn_next = 0U;

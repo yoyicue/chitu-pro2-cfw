@@ -24,6 +24,7 @@
 #include "asm/br23.h"
 #include "bt_bond_store.h"
 #include "bt_edr_xbox.h"
+#include "cfw_arb.h"
 #include "cfw_cfg_store.h"
 #include "cfw_input_engine.h"
 #include "cfw_ota.h"
@@ -1221,6 +1222,81 @@ static void test_charging_dock_022_parity(void)
     printf("[PASS] Charging Dock 0.22 Parity (PA0 Init, 0x84/0A-0B, Standby/Wake FSM, Tier-6 & PA8 Modes 0..4)\n");
 }
 
+static void test_usb_bt_arbitration(void)
+{
+    cfw_arb_t arb;
+    cfw_arb_out_t out;
+    cfw_arb_init(&arb);
+
+    /* 1. Sliding NS -> OFF -> PC while plugged into a USB data host:
+     *    OFF clears wired_debounced; landing on PC arms 1800 ms USB enum hold so
+     *    no spurious BT reconnect fires while host finishes SET_CONFIGURATION. */
+    cfw_arb_note_usb_attach(&arb, 1000U, 1U, 1U);
+    cfw_arb_eval(&arb, 1000U, 1U, 1U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 1U && out.wired_suppress == 1U && out.kick_game_bt == 0U);
+
+    /* Passing through OFF (non-game USB) drops wired cleanly */
+    cfw_arb_note_usb_attach(&arb, 1200U, 0U, 0U);
+    cfw_arb_eval(&arb, 1200U, 1U, 0U, 0U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 0U && out.wired_suppress == 0U && out.kick_game_bt == 0U);
+
+    /* Landing on PC attaches USB (usb_configured=0 for 600 ms while enumerating) */
+    cfw_arb_note_usb_attach(&arb, 1400U, 1U, 1U);
+    cfw_arb_eval(&arb, 1600U, 1U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 0U && out.wired_suppress == 1U && out.kick_game_bt == 0U);
+    cfw_arb_eval(&arb, 2000U, 1U, 1U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 1U && out.wired_suppress == 1U && out.kick_game_bt == 0U);
+
+    /* 2. Late-arriving / stray BT game link while wired: continuous 600 ms kick guard */
+    cfw_arb_eval(&arb, 2200U, 1U, 1U, 1U, 0U, 1U, 1U, &out);
+    assert(out.wired_act == 1U && out.wired_suppress == 1U && out.kick_game_bt == 1U);
+    cfw_arb_eval(&arb, 2400U, 1U, 1U, 1U, 0U, 1U, 1U, &out);
+    assert(out.kick_game_bt == 0U); /* rate-limited */
+    cfw_arb_eval(&arb, 2800U, 1U, 1U, 1U, 0U, 1U, 1U, &out);
+    assert(out.kick_game_bt == 1U); /* re-kicked after 600 ms until link drops */
+    cfw_arb_eval(&arb, 3000U, 1U, 1U, 1U, 0U, 0U, 0U, &out);
+    assert(out.kick_game_bt == 0U);
+
+    /* 3. Transient host USB bus reset (1000 ms < 2500 ms) keeps wired sticky */
+    cfw_arb_eval(&arb, 4000U, 1U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 1U && out.wired_suppress == 1U);
+    cfw_arb_eval(&arb, 5000U, 1U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 1U && out.wired_suppress == 1U);
+    cfw_arb_eval(&arb, 5200U, 1U, 1U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 1U && out.wired_suppress == 1U);
+
+    /* 4. USB unplug drops wired_suppress immediately (zero extra latency) */
+    cfw_arb_eval(&arb, 6000U, 0U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 0U && out.wired_suppress == 0U && out.kick_game_bt == 0U);
+
+    /* 5. Charge-only USB cable (VBUS=1, usb_configured=0 forever) falls back to BT at 1800 ms */
+    cfw_arb_note_usb_attach(&arb, 7000U, 1U, 1U);
+    cfw_arb_eval(&arb, 8600U, 1U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 0U && out.wired_suppress == 1U);
+    cfw_arb_eval(&arb, 8800U, 1U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wired_act == 0U && out.wired_suppress == 0U && out.kick_game_bt == 0U);
+
+    /* 6. Direct wireless profile slide (NS -> PC) while old EDR link is tearing down:
+     *    waits while edr_busy=1, then fires retrigger_arb once ACL+HID finishes closing. */
+    cfw_arb_note_switch_change(&arb, 10000U, 0U, 1U);
+    cfw_arb_eval(&arb, 10050U, 0U, 0U, 1U, 0U, 1U, 1U, &out);
+    assert(out.wait_edr_teardown == 1U && out.retrigger_arb == 0U);
+    cfw_arb_eval(&arb, 10200U, 0U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wait_edr_teardown == 0U && out.retrigger_arb == 1U);
+    /* Subsequent ticks are idle (one-shot retrigger) */
+    cfw_arb_eval(&arb, 10400U, 0U, 0U, 1U, 0U, 0U, 0U, &out);
+    assert(out.wait_edr_teardown == 0U && out.retrigger_arb == 0U);
+
+    /* Defensive timeout: if edr_busy stalls >= 2000 ms, unblock automatically */
+    cfw_arb_note_switch_change(&arb, 12000U, 0U, 1U);
+    cfw_arb_eval(&arb, 13800U, 0U, 0U, 1U, 0U, 1U, 1U, &out);
+    assert(out.wait_edr_teardown == 1U && out.retrigger_arb == 0U);
+    cfw_arb_eval(&arb, 14000U, 0U, 0U, 1U, 0U, 1U, 1U, &out);
+    assert(out.wait_edr_teardown == 0U && out.retrigger_arb == 1U);
+
+    printf("[PASS] USB-vs-BT Arbitration (Switch-Slide Enum Grace, Stray BT Kick, Direct NS<->PC Reconnect, Bus Reset, Unplug & Charge-Only)\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *enc_path   = (argc > 1) ? argv[1] : "build/pro2hd/chitu_pro2_pro2hd.enc.bin";
@@ -1234,7 +1310,8 @@ int main(int argc, char **argv)
     test_dual_edr_bond_and_xbox_02e0();
     test_stock022_parity_extensions();
     test_charging_dock_022_parity();
+    test_usb_bt_arbitration();
 
-    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock) ===\n");
+    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock + Arb) ===\n");
     return 0;
 }
