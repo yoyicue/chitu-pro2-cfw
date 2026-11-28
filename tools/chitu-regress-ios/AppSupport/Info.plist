@@ -31,6 +31,12 @@
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connect to Mobapad-Pro2-HD over BLE GATT (0xFF00) to run kr configuration regression tests.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_chitu-mcp._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Allow local network MCP clients on your computer to remotely trigger regression tests and fetch reports.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

@@ -27,6 +27,7 @@ let package = Package(
                 .linkedFramework("GameController"),
                 .linkedFramework("CoreHaptics"),
                 .linkedFramework("CoreBluetooth"),
+                .linkedFramework("Network"),
             ]
         ),
         .executableTarget(

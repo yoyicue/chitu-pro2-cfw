@@ -19,6 +19,7 @@ tools/chitu-regress/target/
 # SwiftPM & Xcode user artifacts
 tools/chitu-regress-ios/.build/
 tools/chitu-regress-ios/.swiftpm/
+tools/chitu-regress-ios/*.xcodeproj/project.xcworkspace/
 **/xcuserdata/
 *.xcscmblueprint
 

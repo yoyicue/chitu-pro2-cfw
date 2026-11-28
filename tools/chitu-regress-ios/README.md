@@ -17,6 +17,39 @@
   - 支持一键勾选只读模式，零写入闪存。
 - **原生报告导出**：
   - 内置 Markdown 与 JSON 实时预览，点击导出即可通过隔空投送 AirDrop、文件 App 或邮件传回电脑存档。
+- **内置局域网 MCP 远程控制服务**：
+  - 基于苹果原生 `Network.framework` 提供标准 Streamable HTTP JSON-RPC 2.0 MCP 接口，并自动广播 Bonjour 服务 `_chitu-mcp._tcp`；用户只需在 iPhone / iPad 完成蓝牙配对并打开开关，电脑端 AI Agent 即可远程读取手柄状态、单独触发四马达震动、执行 `GC1–GC7` / `KR1–KR8` 并直接拉回报告与日志。
+  - 开启期间自动阻止屏幕自动锁定，并默认启用随机 6 位 Bearer Token 认证，确保局域网安全。
+
+## 远程 MCP 协同测试流程
+
+1. 在 iPhone / iPad 的系统「设置 → 蓝牙」中完成手柄配对。
+2. 打开 `Chitu Regress`，在首页开启 **开启局域网 MCP 服务**，界面会显示局域网地址 `http://<iPhone-IP>:8765/mcp` 与随机 6 位令牌。
+3. 在同一局域网的电脑上，可直接用零依赖脚本 `tools/chitu-regress-ios/chitu_ios_mcp.py` 以两种方式接入：
+   - **作为标准 stdio MCP Server 注册**到任意支持 MCP 的客户端：
+     ```json
+     {
+       "mcpServers": {
+         "chitu-regress-ios": {
+           "command": "python3",
+           "args": [
+             "tools/chitu-regress-ios/chitu_ios_mcp.py",
+             "--url", "http://<iPhone-IP>:8765/mcp",
+             "--token", "<6位令牌>"
+           ]
+         }
+       }
+     }
+     ```
+   - **命令行直连调试**，无需重启客户端；macOS 上还支持 `--discover` 通过 Bonjour 自动发现设备：
+     ```sh
+     python3 tools/chitu-regress-ios/chitu_ios_mcp.py --discover --token <6位令牌> health
+     python3 tools/chitu-regress-ios/chitu_ios_mcp.py --discover --token <6位令牌> call get_device_status
+     python3 tools/chitu-regress-ios/chitu_ios_mcp.py --discover --token <6位令牌> call play_haptic_pulse '{"locality":"left_trigger","intensity":0.8}'
+     python3 tools/chitu-regress-ios/chitu_ios_mcp.py --discover --token <6位令牌> call run_all_regression '{"include_ble_kr":true}'
+     ```
+
+暴露的 9 个 MCP 工具：`get_device_status`、`refresh_controllers`、`reset_interactive_tracking`、`play_haptic_pulse`、`run_gamepad_suite`、`run_ble_kr_suite`、`run_all_regression`、`get_latest_report`、`get_logs`。
 
 ## 在 iPhone / iPad 上部署运行
 

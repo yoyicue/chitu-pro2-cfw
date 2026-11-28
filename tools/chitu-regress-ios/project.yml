@@ -31,3 +31,4 @@ targets:
       - sdk: GameController.framework
       - sdk: CoreHaptics.framework
       - sdk: CoreBluetooth.framework
+      - sdk: Network.framework

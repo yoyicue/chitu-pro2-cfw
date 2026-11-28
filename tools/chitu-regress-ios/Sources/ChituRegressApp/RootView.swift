@@ -5,14 +5,29 @@
 import ChituRegressCore
 #endif
 import SwiftUI
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+private func copyTextToClipboard(_ text: String) {
+    #if os(iOS)
+    UIPasteboard.general.string = text
+    #elseif os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #endif
+}
 
 struct RootView: View {
     @ObservedObject var gamepad: GamepadManager
     @ObservedObject var coordinator: RegressionCoordinator
+    @ObservedObject var mcpServer: McpServer
 
     var body: some View {
         TabView {
-            OverviewTab(gamepad: gamepad, coordinator: coordinator)
+            OverviewTab(gamepad: gamepad, coordinator: coordinator, mcpServer: mcpServer)
                 .tabItem { Label("验收总览", systemImage: "checkmark.shield") }
 
             LiveInputTab(gamepad: gamepad)
@@ -35,10 +50,84 @@ struct RootView: View {
 private struct OverviewTab: View {
     @ObservedObject var gamepad: GamepadManager
     @ObservedObject var coordinator: RegressionCoordinator
+    @ObservedObject var mcpServer: McpServer
+    @State private var copiedHint: String?
 
     var body: some View {
         NavigationStack {
             List {
+                Section("远程 MCP 控制") {
+                    Toggle(isOn: Binding(
+                        get: { mcpServer.isRunning },
+                        set: { enable in
+                            if enable {
+                                mcpServer.start()
+                            } else {
+                                mcpServer.stop()
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("开启局域网 MCP 服务")
+                                .font(.headline)
+                            Text(mcpServer.isRunning ? "防息屏运行中 · \(mcpServer.lastClientActivity)" : "开启后可由电脑 Agent 远程执行全部验收")
+                                .font(.caption)
+                                .foregroundStyle(mcpServer.isRunning ? .green : .secondary)
+                        }
+                    }
+
+                    if mcpServer.isRunning {
+                        LabeledContent("Endpoint") {
+                            Text(mcpServer.endpointURLString)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        if mcpServer.requireToken {
+                            LabeledContent("Token") {
+                                Text(mcpServer.authToken)
+                                    .font(.caption.monospaced().bold())
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        HStack {
+                            Button("复制连接命令") {
+                                copyTextToClipboard(mcpServer.cliHelperCommand)
+                                copiedHint = "已复制 CLI 命令"
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button("复制地址") {
+                                let info = mcpServer.requireToken
+                                    ? "\(mcpServer.endpointURLString) (Bearer \(mcpServer.authToken))"
+                                    : mcpServer.endpointURLString
+                                copyTextToClipboard(info)
+                                copiedHint = "已复制地址与令牌"
+                            }
+                            .buttonStyle(.bordered)
+
+                            Spacer()
+                            Text("已处理 \(mcpServer.handledRequests) 次")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if let hint = copiedHint {
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    if let err = mcpServer.lastError {
+                        Text("错误: \(err)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    NavigationLink("MCP 详情与配置") {
+                        McpSettingsView(mcpServer: mcpServer)
+                    }
+                }
+
                 Section("当前连接手柄") {
                     HStack {
                         Image(systemName: gamepad.snapshot.connected ? "gamecontroller.fill" : "gamecontroller")
@@ -501,5 +590,120 @@ private struct ExportTab: View {
             return coordinator.latestReport.toMarkdown()
         }
         return (try? coordinator.latestReport.toJSONString()) ?? "{}"
+    }
+}
+
+// MARK: - MCP Settings & Client Config View
+
+private struct McpSettingsView: View {
+    @ObservedObject var mcpServer: McpServer
+    @State private var copiedNote: String?
+
+    private var mcpClientJsonSnippet: String {
+        let args: String
+        if mcpServer.requireToken {
+            args = """
+                "args": [
+                  "tools/chitu-regress-ios/chitu_ios_mcp.py",
+                  "--url", "\(mcpServer.endpointURLString)",
+                  "--token", "\(mcpServer.authToken)"
+                ]
+            """
+        } else {
+            args = """
+                "args": [
+                  "tools/chitu-regress-ios/chitu_ios_mcp.py",
+                  "--url", "\(mcpServer.endpointURLString)"
+                ]
+            """
+        }
+        return """
+        {
+          "mcpServers": {
+            "chitu-regress-ios": {
+              "command": "python3",
+        \(args)
+            }
+          }
+        }
+        """
+    }
+
+    var body: some View {
+        List {
+            Section("服务状态") {
+                LabeledContent("监听状态", value: mcpServer.isRunning ? "运行中" : "已停止")
+                LabeledContent("局域网地址", value: mcpServer.endpointURLString)
+                LabeledContent("Bonjour 服务", value: McpServer.bonjourServiceType)
+                LabeledContent("请求计数", value: "\(mcpServer.handledRequests)")
+                LabeledContent("最近活动", value: mcpServer.lastClientActivity)
+
+                HStack {
+                    Button(mcpServer.isRunning ? "重启服务" : "启动服务") {
+                        mcpServer.start()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if mcpServer.isRunning {
+                        Button("停止") {
+                            mcpServer.stop()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    Spacer()
+                    Button("刷新 IP") {
+                        mcpServer.refreshNetworkAddress()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Section("访问认证") {
+                Toggle("要求 Bearer Token 认证", isOn: $mcpServer.requireToken)
+                if mcpServer.requireToken {
+                    HStack {
+                        Text("当前令牌")
+                        Spacer()
+                        Text(mcpServer.authToken)
+                            .font(.body.monospaced().bold())
+                            .textSelection(.enabled)
+                    }
+                    Button("刷新随机令牌") {
+                        mcpServer.regenerateToken()
+                    }
+                }
+            }
+
+            Section("stdio MCP 客户端配置") {
+                Text(mcpClientJsonSnippet)
+                    .font(.caption2.monospaced())
+                    .textSelection(.enabled)
+                Button("复制 MCP JSON 配置") {
+                    copyTextToClipboard(mcpClientJsonSnippet)
+                    copiedNote = "已复制 MCP JSON 配置"
+                }
+                if let note = copiedNote {
+                    Text(note).font(.caption).foregroundStyle(.green)
+                }
+            }
+
+            Section("暴露工具列表") {
+                ForEach([
+                    "get_device_status",
+                    "refresh_controllers",
+                    "reset_interactive_tracking",
+                    "play_haptic_pulse",
+                    "run_gamepad_suite",
+                    "run_ble_kr_suite",
+                    "run_all_regression",
+                    "get_latest_report",
+                    "get_logs",
+                ], id: \.self) { tool in
+                    Text(tool).font(.caption.monospaced())
+                }
+            }
+        }
+        .navigationTitle("远程 MCP 设置")
     }
 }

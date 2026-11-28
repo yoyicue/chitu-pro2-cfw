@@ -150,4 +150,143 @@ struct ChituRegressCoreTests {
         #expect(md.contains("`PASS`"))
         #expect(md.contains("| `GC1` | Discovery | PASS | 2 | extendedGamepad OK |"))
     }
+
+    @Test func mcpHttpParserAndAuthValidation() throws {
+        let jsonBody = #"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        let raw = "POST /mcp?token=abc123 HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nAuthorization: Bearer secret99\r\nContent-Length: \(jsonBody.utf8.count)\r\n\r\n\(jsonBody)"
+        let fullData = Data(raw.utf8)
+
+        // Truncated request must return .incomplete
+        let partial = fullData.prefix(fullData.count - 5)
+        #expect(McpHttpCodec.parseRequest(from: partial) == .incomplete)
+
+        guard case .complete(let req, let consumed) = McpHttpCodec.parseRequest(from: fullData) else {
+            Issue.record("Expected complete HTTP request")
+            return
+        }
+        #expect(consumed == fullData.count)
+        #expect(req.method == "POST")
+        #expect(req.path == "/mcp")
+        #expect(req.queryItems["token"] == "abc123")
+        #expect(String(decoding: req.body, as: UTF8.self) == jsonBody)
+
+        #expect(McpHttpCodec.isAuthorized(request: req, expectedToken: nil))
+        #expect(McpHttpCodec.isAuthorized(request: req, expectedToken: "secret99"))
+        #expect(McpHttpCodec.isAuthorized(request: req, expectedToken: "abc123"))
+        #expect(!McpHttpCodec.isAuthorized(request: req, expectedToken: "wrong"))
+    }
+
+    @Test func mcpJsonRpcInitializeListCallAndNotification() async throws {
+        // 1. initialize
+        let initReq = Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.utf8)
+        let (s1, _, b1) = await McpJsonRpcDispatcher.handle(body: initReq) { _, _ in
+            McpToolResult(text: "unused")
+        }
+        #expect(s1 == 200)
+        let initObj = try #require(try JSONSerialization.jsonObject(with: b1) as? [String: Any])
+        let initRes = try #require(initObj["result"] as? [String: Any])
+        #expect(initRes["protocolVersion"] as? String == McpProtocolSchema.protocolVersion)
+
+        // 2. notification -> 202 Accepted
+        let notifReq = Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8)
+        let (s2, _, b2) = await McpJsonRpcDispatcher.handle(body: notifReq) { _, _ in
+            McpToolResult(text: "unused")
+        }
+        #expect(s2 == 202)
+        #expect(b2.isEmpty)
+
+        // 3. tools/list
+        let listReq = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8)
+        let (s3, _, b3) = await McpJsonRpcDispatcher.handle(body: listReq) { _, _ in
+            McpToolResult(text: "unused")
+        }
+        #expect(s3 == 200)
+        let listObj = try #require(try JSONSerialization.jsonObject(with: b3) as? [String: Any])
+        let listRes = try #require(listObj["result"] as? [String: Any])
+        let tools = try #require(listRes["tools"] as? [[String: Any]])
+        let toolNames = Set(tools.compactMap { $0["name"] as? String })
+        #expect(toolNames.count == 9)
+        #expect(toolNames.contains("get_device_status"))
+        #expect(toolNames.contains("play_haptic_pulse"))
+        #expect(toolNames.contains("run_all_regression"))
+
+        // 4. tools/call forwarding typed arguments
+        let callReq = Data(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"play_haptic_pulse","arguments":{"locality":"left_trigger","intensity":0.8,"duration_ms":250}}}"#.utf8)
+        let (s4, _, b4) = await McpJsonRpcDispatcher.handle(body: callReq) { name, args in
+            let loc = args.string("locality") ?? "none"
+            let dur = args.int("duration_ms") ?? 0
+            return McpToolResult(text: "\(name):\(loc):\(dur)")
+        }
+        #expect(s4 == 200)
+        let callObj = try #require(try JSONSerialization.jsonObject(with: b4) as? [String: Any])
+        let callRes = try #require(callObj["result"] as? [String: Any])
+        let content = try #require(callRes["content"] as? [[String: Any]])
+        #expect(content.first?["text"] as? String == "play_haptic_pulse:left_trigger:250")
+        #expect(callRes["isError"] as? Bool == false)
+
+        // 5. unknown method -> -32601
+        let badReq = Data(#"{"jsonrpc":"2.0","id":4,"method":"unknown/op"}"#.utf8)
+        let (_, _, b5) = await McpJsonRpcDispatcher.handle(body: badReq) { _, _ in
+            McpToolResult(text: "unused")
+        }
+        let badObj = try #require(try JSONSerialization.jsonObject(with: b5) as? [String: Any])
+        let errObj = try #require(badObj["error"] as? [String: Any])
+        #expect(errObj["code"] as? Int == -32601)
+    }
+
+    @Test func mcpServerLoopbackRoundtrip() async throws {
+        let (port, token, server) = await MainActor.run { () -> (UInt16, String, McpServer) in
+            let gp = GamepadManager()
+            let coord = RegressionCoordinator(gamepad: gp)
+            let srv = McpServer(coordinator: coord)
+            srv.start(port: 0)
+            return (0, srv.authToken, srv)
+        }
+        _ = port
+
+        // Wait up to 2s for NWListener to bind an ephemeral port
+        var boundPort: UInt16 = 0
+        for _ in 0..<40 {
+            let ready = await MainActor.run { (server.isRunning, server.boundPort) }
+            if ready.0 && ready.1 > 0 {
+                boundPort = ready.1
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        defer {
+            Task { @MainActor in server.stop() }
+        }
+        #expect(boundPort > 0)
+
+        // 1. GET /health
+        let healthURL = URL(string: "http://127.0.0.1:\(boundPort)/health")!
+        let (hData, hResp) = try await URLSession.shared.data(from: healthURL)
+        #expect((hResp as? HTTPURLResponse)?.statusCode == 200)
+        let hObj = try #require(try JSONSerialization.jsonObject(with: hData) as? [String: Any])
+        #expect(hObj["ok"] as? Bool == true)
+
+        // 2. Unauthenticated POST /mcp -> 401
+        let mcpURL = URL(string: "http://127.0.0.1:\(boundPort)/mcp")!
+        var unauthReq = URLRequest(url: mcpURL)
+        unauthReq.httpMethod = "POST"
+        unauthReq.httpBody = Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8)
+        let (_, unauthResp) = try await URLSession.shared.data(for: unauthReq)
+        #expect((unauthResp as? HTTPURLResponse)?.statusCode == 401)
+
+        // 3. Authenticated POST /mcp tools/call get_device_status -> 200
+        var authReq = URLRequest(url: mcpURL)
+        authReq.httpMethod = "POST"
+        authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        authReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        authReq.httpBody = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_device_status","arguments":{}}}"#.utf8)
+        let (callData, callResp) = try await URLSession.shared.data(for: authReq)
+        #expect((callResp as? HTTPURLResponse)?.statusCode == 200)
+        let callObj = try #require(try JSONSerialization.jsonObject(with: callData) as? [String: Any])
+        let callRes = try #require(callObj["result"] as? [String: Any])
+        #expect(callRes["isError"] as? Bool == false)
+        let blocks = try #require(callRes["content"] as? [[String: Any]])
+        let txt = try #require(blocks.first?["text"] as? String)
+        #expect(txt.contains("product_category"))
+    }
 }

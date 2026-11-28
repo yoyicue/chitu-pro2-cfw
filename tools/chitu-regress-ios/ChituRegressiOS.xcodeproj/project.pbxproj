@@ -12,6 +12,8 @@
 		A10000030000000000000001 /* KrBleClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000030000000000000001 /* KrBleClient.swift */; };
 		A10000040000000000000001 /* GamepadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000040000000000000001 /* GamepadManager.swift */; };
 		A10000050000000000000001 /* RegressionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000050000000000000001 /* RegressionCoordinator.swift */; };
+		A10000080000000000000001 /* McpProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000A0000000000000001 /* McpProtocol.swift */; };
+		A10000090000000000000001 /* McpServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000B0000000000000001 /* McpServer.swift */; };
 		A10000060000000000000001 /* ChituRegressApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000060000000000000001 /* ChituRegressApp.swift */; };
 		A10000070000000000000001 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000070000000000000001 /* RootView.swift */; };
 /* End PBXBuildFile section */
@@ -22,6 +24,8 @@
 		B10000030000000000000001 /* KrBleClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KrBleClient.swift; path = Sources/ChituRegressCore/KrBleClient.swift; sourceTree = "<group>"; };
 		B10000040000000000000001 /* GamepadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = GamepadManager.swift; path = Sources/ChituRegressCore/GamepadManager.swift; sourceTree = "<group>"; };
 		B10000050000000000000001 /* RegressionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RegressionCoordinator.swift; path = Sources/ChituRegressCore/RegressionCoordinator.swift; sourceTree = "<group>"; };
+		B100000A0000000000000001 /* McpProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = McpProtocol.swift; path = Sources/ChituRegressCore/McpProtocol.swift; sourceTree = "<group>"; };
+		B100000B0000000000000001 /* McpServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = McpServer.swift; path = Sources/ChituRegressCore/McpServer.swift; sourceTree = "<group>"; };
 		B10000060000000000000001 /* ChituRegressApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ChituRegressApp.swift; path = Sources/ChituRegressApp/ChituRegressApp.swift; sourceTree = "<group>"; };
 		B10000070000000000000001 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RootView.swift; path = Sources/ChituRegressApp/RootView.swift; sourceTree = "<group>"; };
 		B10000080000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = AppSupport/Info.plist; sourceTree = "<group>"; };
@@ -57,6 +61,8 @@
 				B10000030000000000000001 /* KrBleClient.swift */,
 				B10000040000000000000001 /* GamepadManager.swift */,
 				B10000050000000000000001 /* RegressionCoordinator.swift */,
+				B100000A0000000000000001 /* McpProtocol.swift */,
+				B100000B0000000000000001 /* McpServer.swift */,
 			);
 			name = ChituRegressCore;
 			sourceTree = "<group>";
@@ -135,6 +141,8 @@
 				A10000030000000000000001 /* KrBleClient.swift in Sources */,
 				A10000040000000000000001 /* GamepadManager.swift in Sources */,
 				A10000050000000000000001 /* RegressionCoordinator.swift in Sources */,
+				A10000080000000000000001 /* McpProtocol.swift in Sources */,
+				A10000090000000000000001 /* McpServer.swift in Sources */,
 				A10000060000000000000001 /* ChituRegressApp.swift in Sources */,
 				A10000070000000000000001 /* RootView.swift in Sources */,
 			);

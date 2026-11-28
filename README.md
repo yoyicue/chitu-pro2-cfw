@@ -179,7 +179,7 @@ chitu-regress reboot --target cdc --kr-transport usb  # 免手动切换诊断串
 
 > Linux 普通用户免 `sudo` 运行：把 [`tools/chitu-regress/99-chitu-pro2.rules`](tools/chitu-regress/99-chitu-pro2.rules) 复制到 `/etc/udev/rules.d/`，再执行 `sudo udevadm control --reload-rules && sudo udevadm trigger`。
 
-- **iPhone / iPad / macOS 原生验收 App**：[`tools/chitu-regress-ios/`](tools/chitu-regress-ios/README.md) 基于 SwiftUI、苹果原生 `GameController`、`GCMotion` 6 轴体感、`CoreHaptics` 四马达独立震动与 `CoreBluetooth` `kr` 协议编写，支持隔空投送 AirDrop 导出与 Rust 工具同格式的 JSON / Markdown 报告。
+- **iPhone / iPad / macOS 原生验收 App**：[`tools/chitu-regress-ios/`](tools/chitu-regress-ios/README.md) 基于 SwiftUI、苹果原生 `GameController`、`GCMotion` 6 轴体感、`CoreHaptics` 四马达独立震动与 `CoreBluetooth` `kr` 协议编写，支持隔空投送 AirDrop 导出报告，并内置局域网 MCP 远程控制服务与 Bonjour 自动发现，配对手柄后可由电脑端 Agent 直接远程执行全部验收。
 
 ---
 
