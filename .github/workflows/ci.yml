@@ -41,3 +41,17 @@ jobs:
         run: |
           cargo test
           cargo build --release
+
+  regress-ios-apple:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint Info.plist & Xcode project, run Swift tests & build macOS + iOS Simulator targets
+        working-directory: tools/chitu-regress-ios
+        run: |
+          plutil -lint AppSupport/Info.plist ChituRegressiOS.xcodeproj/project.pbxproj
+          swift test
+          swift build -c release
+          xcodebuild -project ChituRegressiOS.xcodeproj -target ChituRegressiOS -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build

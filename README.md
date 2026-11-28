@@ -179,6 +179,8 @@ chitu-regress reboot --target cdc --kr-transport usb  # 免手动切换诊断串
 
 > Linux 普通用户免 `sudo` 运行：把 [`tools/chitu-regress/99-chitu-pro2.rules`](tools/chitu-regress/99-chitu-pro2.rules) 复制到 `/etc/udev/rules.d/`，再执行 `sudo udevadm control --reload-rules && sudo udevadm trigger`。
 
+- **iPhone / iPad / macOS 原生验收 App**：[`tools/chitu-regress-ios/`](tools/chitu-regress-ios/README.md) 基于 SwiftUI、苹果原生 `GameController`、`GCMotion` 6 轴体感、`CoreHaptics` 四马达独立震动与 `CoreBluetooth` `kr` 协议编写，支持隔空投送 AirDrop 导出与 Rust 工具同格式的 JSON / Markdown 报告。
+
 ---
 
 ## 目录结构与文档导航
@@ -201,7 +203,7 @@ chitu-pro2-cfw/
 - **双模蓝牙与协议**：`src/bt_sdk_glue.c`、`src/bt_core.c`、`src/bt_edr_switch1.c`、`src/bt_edr_xbox.c`、`src/bt_ble_hogp.c`、`src/bt_ble_kr.c`、`src/switch1_proto.c`
 - **硬件驱动**：`src/hw_input.c`、`src/hw_imu.c`、`src/hw_nfc.c`、`src/hw_haptics.c`、`src/hw_led.c`、`src/hw_dock.c`、`src/hw_power.c`、`src/hw_nvram.c`
 - **输入引擎与安全存储**：`src/cfw_input_engine.c`、`src/bt_bond_store.c`、`src/cfw_cfg_store.c`、`src/cfw_ota.c`、`src/main.c`
-- **工具链与测试**：`tools/fetch_deps.py`、`tools/pack_chitu.py`、`tools/flash_safe.py`、`tools/chitu_ota.py`、`tools/elf_audit.py`、`tools/hil_gate.py`、`tools/chitu-regress/`
+- **工具链与测试**：`tools/fetch_deps.py`、`tools/pack_chitu.py`、`tools/flash_safe.py`、`tools/chitu_ota.py`、`tools/elf_audit.py`、`tools/hil_gate.py`、`tools/chitu-regress/`、`tools/chitu-regress-ios/`
 
 </details>
 

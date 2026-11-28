@@ -16,6 +16,12 @@ third_party/
 # Rust CLI artifacts
 tools/chitu-regress/target/
 
+# SwiftPM & Xcode user artifacts
+tools/chitu-regress-ios/.build/
+tools/chitu-regress-ios/.swiftpm/
+**/xcuserdata/
+*.xcscmblueprint
+
 # Python & OS
 __pycache__/
 *.pyc
