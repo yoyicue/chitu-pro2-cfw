@@ -15,6 +15,7 @@ pub fn normalize_evdev_axis(value: i32, min: i32, max: i32) -> f32 {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(feature = "desktop", allow(dead_code))]
 pub mod linux_evdev {
     use super::normalize_evdev_axis;
     use anyhow::{bail, ensure, Context, Result};

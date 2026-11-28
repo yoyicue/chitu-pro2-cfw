@@ -78,8 +78,10 @@
 
 ```sh
 python3 tools/fetch_deps.py --skip-toolchain --skip-sdk
-pip install crcmod bleak
+pip install -r third_party/jl-uboot-tool/requirements.txt bleak pyserial
 ```
+
+> Linux 发行版若禁止全局 `pip install`，可先执行 `python3 -m venv .venv` 或 `uv venv .venv`，安装依赖后改用 `.venv/bin/python` 运行下方脚本。
 
 ### 第 1 步：从原厂 `0.22` 进入刷机模式并备份 1 MB
 
