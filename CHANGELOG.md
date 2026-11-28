@@ -2,6 +2,18 @@
 
 All notable changes to `chitu-pro2-cfw` are documented in this file.
 
+## [1.0.1]
+
+### Fixes & Architecture Convergence
+- **Single Official Public SDK Convergence on `fw-AC63_BT_SDK` `ac63_bt_sdk_release_v2.1.0`**:
+  - Fixed Classic Bluetooth EDR struct field offsets across `lmp_connection`, `bredr_link`, `sniff_ctrl`, 3-arg `lc_sniff_ctrl`, and 4-arg `l2cap_send_prepared` in `src/bt_edr_switch1.c` for public GitHub `Jieli-Tech/fw-AC63_BT_SDK` `ac63_bt_sdk_release_v2.1.0`, eliminating a Classic BT connection freeze in pure open-source builds and removing the obsolete `__wrap_bredr_hci_send_acl_packet` hook.
+  - Pinned `btctrler.a` and `btstack.a` SHA-256 digests in `tools/fetch_deps.py` and upgraded `tools/elf_audit.py` with a 15-point build-time SDK ABI offset gate so any future SDK ABI shift fails compilation and CI immediately.
+- **Native Apple Acceptance App & Embedded LAN MCP Server in `tools/chitu-regress-ios`**:
+  - Added universal SwiftUI app for iOS 16+, iPadOS 16+, and macOS 14+ covering `GCController`, `GCMotion` 6-axis IMU, 5-locality `CoreHaptics` grip & trigger testing, `CoreBluetooth` Mobapad `kr` `KR1–KR8`, JSON/Markdown AirDrop export, and an embedded `Network.framework` Streamable HTTP MCP server with Bonjour `_chitu-mcp._tcp` discovery and zero-dependency `chitu_ios_mcp.py` stdio bridge.
+  - Live-verified on real **iPadOS 26.5** `iPad16,1` across 4 modes — USB-C Switch Pro, USB-C Xbox, Classic BT Switch Pro 6-axis `1.000g` + battery + HD rumble, Classic BT Xbox 4-motor grip & trigger rumble + battery — with concurrent Mobapad BLE `KR1–KR8`: 50/50 PASS.
+- **Linux Open-Source Bring-Up Polish**:
+  - Fixed `/dev/sg*` non-root `udev` rule in `tools/chitu-regress/99-chitu-pro2.rules` to match `4c4a:2342`, cleared Linux Rust dead-code warning in `evdev_raw.rs`, and documented Python dependencies.
+
 ## [1.0.0]
 
 ### Highlights

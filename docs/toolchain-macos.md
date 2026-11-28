@@ -10,7 +10,7 @@
 - **上游项目**：`jvitkauskas/pi32v2-llvm`，版本 `clang 23.1.6` / `LLD 23.1.6`，目标架构 `pi32v2`。
 - **一键获取依赖**：在仓库根目录执行 `make fetch-deps`，调用 [tools/fetch_deps.py](../tools/fetch_deps.py) 自动拉取工具链、杰理开源 `fw-AC63_BT_SDK` 与 `cfg_tool.bin` 至 `third_party/` 并生成 `local.mk`：
   - 工具链目录：`third_party/pi32v2-llvm/pi32v2-llvm-23.1.6-1-macos-arm64/bin/`，Linux 下为对应 x86_64 目录。
-  - BR23 SDK 目录：`third_party/fw-AC63_BT_SDK/`，同时自动兼容 `ac695n_sdk_3.1.0` 的 `include_lib/liba/br23/` 结构。
+  - BR23 SDK 目录：`third_party/fw-AC63_BT_SDK/`，锁定官方公开版本 `ac63_bt_sdk_release_v2.1.0` 并由 [tools/fetch_deps.py](../tools/fetch_deps.py) 与 [tools/elf_audit.py](../tools/elf_audit.py) 自动校验静态库摘要与内部结构体偏移。
 
 | 工具名 | 指向 | 用途 |
 |---|---|---|

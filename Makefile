@@ -18,8 +18,8 @@ TP_SDK_DIR    := $(if $(wildcard $(THIRD_PARTY)/fw-AC63_BT_SDK/include_lib),$(TH
 SDK_DIR       ?= $(if $(TP_SDK_DIR),$(TP_SDK_DIR),$(THIRD_PARTY)/fw-AC63_BT_SDK)
 SDK_INC       := $(SDK_DIR)/include_lib
 SDK_BR23_INC  := $(SDK_INC)/driver/cpu/br23
-# Support both ac695n_sdk_3.1.0 (`include_lib/liba/br23`) and official GitHub fw-AC63_BT_SDK (`cpu/br23/liba`)
-SDK_BR23_LIB  := $(if $(wildcard $(SDK_INC)/liba/br23/btstack.a),$(SDK_INC)/liba/br23,$(SDK_DIR)/cpu/br23/liba)
+# Official public GitHub Jieli-Tech/fw-AC63_BT_SDK (ac63_bt_sdk_release_v2.1.0)
+SDK_BR23_LIB  := $(SDK_DIR)/cpu/br23/liba
 SDK_CRYPTO_A  := $(if $(wildcard $(SDK_BR23_LIB)/crypto_toolbox_Ospeed.a),$(SDK_BR23_LIB)/crypto_toolbox_Ospeed.a,$(SDK_BR23_LIB)/crypto_toolbox_Osize.a)
 SDK_HASH_A    := $(wildcard $(SDK_BR23_LIB)/bt_hash_enc.a)
 
@@ -106,7 +106,6 @@ LDFLAGS := \
 	--wrap=bt_vm_interface \
 	--wrap=syscfg_vm_init \
 	--wrap=vm_write \
-	--wrap=bredr_hci_send_acl_packet \
 	--wrap=bredr_power_off \
 	--wrap=hid_diy_data_try_send \
 	--wrap=hid_send_cmd_ioctrl \
@@ -195,7 +194,7 @@ test: editions
 		$(HOST_TEST_SRCS) -o build/host/test_cfw_suite
 	./build/host/test_cfw_suite build/pro2hd/chitu_pro2_pro2hd.enc.bin build/pro2hd/chitu_pro2_pro2hd_bankA.bin
 	./build/host/test_cfw_suite build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble.enc.bin build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble_bankA.bin
-	python3 tools/elf_audit.py build/pro2hd/chitu_pro2_pro2hd.elf build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble.elf
+	python3 tools/elf_audit.py --objdump $(OBJDUMP) build/pro2hd/chitu_pro2_pro2hd.elf build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble.elf
 
 regress-test:
 	cargo test --manifest-path tools/chitu-regress/Cargo.toml

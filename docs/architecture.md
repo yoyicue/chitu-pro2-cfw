@@ -1,7 +1,7 @@
 # Mobapad Pro2-HD 开源固件架构设计
 
 > **目标硬件**：Mobapad Pro2-HD 赤兔 2 HD，硬件码 `0113A0`，主控杰理 AC6951C / BR23 / `pi32v2`，内置 1 MiB Flash。  
-> **软件底座**：基于杰理官方开源 `fw-AC63_BT_SDK` 提供的底层静态库，同时兼容 `ac695n_sdk_3.1.0`，可通过 `make fetch-deps` 自动拉取至 `third_party/`；全部业务协议、输入引擎、外设驱动与电源底座管理均为独立自研实现，支持 macOS arm64 与 Linux 原生 `pi32v2-llvm 23.1.6` LTO 构建。  
+> **软件底座**：基于杰理官方开源 `fw-AC63_BT_SDK` `ac63_bt_sdk_release_v2.1.0` 提供的底层静态库，可通过 `make fetch-deps` 自动拉取并校验摘要至 `third_party/`，由 `tools/elf_audit.py` 在构建期自动核验 ABI 结构体偏移；全部业务协议、输入引擎、外设驱动与电源底座管理均为独立自研实现，支持 macOS arm64 与 Linux 原生 `pi32v2-llvm 23.1.6` LTO 构建。  
 > **安全兜底**：双 Bank 隔离策略——Bank A `0x003000` 刷写 CFW，Bank B `0x07C000` 永久锁定保留官方 `0.22` 固件，绝不擦写 `uboot.boot`、原厂 VM `0x0F5000` 与 `key_mac` `0x0FFF40`。
 
 ---

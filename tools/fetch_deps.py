@@ -27,6 +27,10 @@ DEFAULT_TOOLCHAIN_VER = "23.1.6-1"
 
 SDK_REPO = "https://github.com/Jieli-Tech/fw-AC63_BT_SDK.git"
 DEFAULT_SDK_TAG = "ac63_bt_sdk_release_v2.1.0"
+SDK_PINNED_SHA256 = {
+    "cpu/br23/liba/btctrler.a": "88bf4daf026df900152b12241acbb779d095ab6b91106898375aa84d9d9a28c0",
+    "cpu/br23/liba/btstack.a": "0d8f15aafb53c7c55e368bbd62d3234a71646ed84ce1cdf4729263f051f30933",
+}
 
 UBOOT_TOOL_REPO = "https://github.com/kagaimiq/jl-uboot-tool.git"
 
@@ -124,11 +128,27 @@ def fetch_toolchain(third_party: str, tag: str, ver: str) -> str:
     return os.path.join(install_dir, "bin")
 
 
+def verify_sdk_hashes(sdk_dir: str, tag: str) -> None:
+    if tag != DEFAULT_SDK_TAG:
+        return
+    for rel, expected in SDK_PINNED_SHA256.items():
+        full = os.path.join(sdk_dir, rel)
+        if not os.path.exists(full):
+            raise RuntimeError(f"SDK archive missing: {full}")
+        actual = sha256_file(full)
+        if actual != expected:
+            raise RuntimeError(
+                f"SDK ABI hash mismatch for {rel}: got {actual}, expected {expected} ({DEFAULT_SDK_TAG})"
+            )
+    print(f"[OK] Verified fw-AC63_BT_SDK ({tag}) BT library SHA-256 digests.")
+
+
 def fetch_sdk(third_party: str, tag: str) -> str:
     sdk_dir = os.path.join(third_party, "fw-AC63_BT_SDK")
     marker = os.path.join(sdk_dir, "cpu", "br23", "liba", "btstack.a")
     if os.path.exists(marker):
         print(f"[OK] JieLi BR23 SDK already present: {sdk_dir}")
+        verify_sdk_hashes(sdk_dir, tag)
         return sdk_dir
 
     if os.path.exists(sdk_dir):
@@ -147,6 +167,7 @@ def fetch_sdk(third_party: str, tag: str) -> str:
     )
     if not os.path.exists(marker):
         raise RuntimeError(f"SDK sparse checkout incomplete: missing {marker}")
+    verify_sdk_hashes(sdk_dir, tag)
     print(f"[OK] JieLi BR23 SDK ready: {sdk_dir}")
     return sdk_dir
 

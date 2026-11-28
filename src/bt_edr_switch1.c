@@ -18,19 +18,39 @@
 #include "bt_edr_xbox.h"
 #include "bt_edr_switch1.h"
 
+/*
+ * Verified btctrler.a / btstack.a field offsets for official public
+ * Jieli-Tech/fw-AC63_BT_SDK (ac63_bt_sdk_release_v2.1.0).
+ * Every constant below is cross-checked against the linked ELF at build time
+ * by tools/elf_audit.py so any SDK ABI shift fails compilation immediately.
+ */
+#define BT_OFF_LCONN_IS_SLAVE     138U
+#define BT_OFF_LCONN_SNIFF_STATE  171U
+#define BT_OFF_LCONN_FLAGS        174U
+#define BT_OFF_LCONN_LINK         220U
+#define BT_OFF_LCONN_SCTRL        224U
+#define BT_OFF_SCTRL_TSNIFF       14U
+#define BT_OFF_SCTRL_NATTEMPT     16U
+#define BT_OFF_LINK_SNIFF_FLAGS   65U
+#define BT_OFF_LINK_ACLU_LIST     216U
+#define BT_OFF_LINK_TX_BUF0       232U
+#define BT_OFF_LINK_TX_BUF1       236U
+#define BT_OFF_L2CAP_CON_HANDLE   4U
+#define BT_OFF_L2CAP_REMOTE_CID   32U
+#define BT_OFF_L2CAP_FCS_GATE     38U
+
 extern uint32_t br23_millis(void);
 extern int      memcmp(const void *s1, const void *s2, size_t n);
 
 extern void     hid_diy_regiest_callback(void *msg_cb, void *interrupt_cb);
-extern int      __real_bredr_hci_send_acl_packet(uint8_t *packet, int size);
+extern int      __real_lc_sniff_ctrl(void *link, int cmd, void *arg);
+extern int      l2cap_send_prepared(uint8_t *acl_buf, uint16_t local_cid, uint16_t len, uint8_t flag);
 extern void     __real_bredr_power_off(int slots);
 extern int      __real_hid_send_cmd_ioctrl(const uint8_t *addr, int cmd);
-extern int      __real_lc_sniff_ctrl(void *link, int cmd);
 extern int      __real_link_conn_tx_empty(void *link);
 extern void     __real_lmp_tx_encryption_mode_req_dly(void *conn);
 extern void     __real_lmp_tx_unsniff_req(void *conn);
 extern uint8_t *hci_get_outgoing_acl_packet_buffer(uint16_t size);
-extern int      l2cap_send_prepared(uint8_t *acl_buf, uint16_t local_cid, uint16_t len);
 extern void    *l2cap_get_channel_for_local_cid(uint16_t local_cid);
 extern void    *lmp_conn_for_handle(uint16_t handle);
 extern void    *lmp_conn_for_link(void *link);
@@ -293,7 +313,7 @@ int __wrap_hid_send_cmd_ioctrl(const uint8_t *addr, int cmd)
 void __wrap_lmp_tx_encryption_mode_req_dly(void *conn)
 {
     if (conn != NULL) {
-        uint16_t flags = *(const uint16_t *)((const uint8_t *)conn + 158U);
+        uint16_t flags = *(const uint16_t *)((const uint8_t *)conn + BT_OFF_LCONN_FLAGS);
         if ((flags & 0x04U) != 0U) {
             return;
         }
@@ -302,12 +322,12 @@ void __wrap_lmp_tx_encryption_mode_req_dly(void *conn)
 }
 
 /*
- * JieLi ac695n_sdk_3.1.0 btctrler.a (bredr_link.c:connection_rx_handler) is tuned
- * for A2DP audio and automatically calls lmp_tx_unsniff_req() whenever ANY ACL-U
- * packet arrives in Sniff mode. On real Nintendo Switch, exiting "Change Grip/Order"
- * transitions the Pro Controller into T=8 (5ms) gameplay Sniff mode followed by 0x10
- * rumble packets; sending controller-initiated LMP_UNSNIFF_REQ causes Switch btdrv
- * to immediately tear down the link (0x13) ~280ms later. Stock 0.22 never exits
+ * JieLi btctrler.a (bredr_link.c:connection_rx_handler) is tuned for A2DP audio
+ * and automatically calls lmp_tx_unsniff_req() whenever ANY ACL-U packet arrives
+ * in Sniff mode. On real Nintendo Switch, exiting "Change Grip/Order" transitions
+ * the Pro Controller into T=8 (5ms) gameplay Sniff mode followed by 0x10 rumble
+ * packets; sending controller-initiated LMP_UNSNIFF_REQ causes Switch btdrv to
+ * immediately tear down the link (0x13) ~280ms later. Stock 0.22 never exits
  * Sniff on ACL RX, letting the Switch master own all Sniff transitions.
  */
 void __wrap_lmp_tx_unsniff_req(void *conn)
@@ -319,55 +339,25 @@ void __wrap_lmp_tx_unsniff_req(void *conn)
 }
 
 /*
- * Prevent ac695n_sdk_3.1.0 lmp_sniff_anchor_point_set() from multiplying the wakeup
- * interval by 10x when TX is empty: on Switch's T=8 (5ms) gameplay Sniff, the SDK's
- * subsequent bredr_hci_send_acl_packet() fast-wakeup pullback computes [r6+32] - 12
- * into the past and stalls Sniff anchors until 0x08 Supervision Timeout. Calling
- * __real_link_conn_tx_empty() preserves connection_tx_handler() FIFO priming while
- * returning 0 in Sniff (link[61] != 0) keeps every Sniff anchor active like Stock 0.22.
+ * Prevent lmp_sniff_anchor_point_set() from multiplying the wakeup interval when
+ * TX is empty during Switch T=8 (5ms) gameplay Sniff. Calling __real_link_conn_tx_empty()
+ * preserves connection_tx_handler() FIFO priming while returning 0 in Sniff
+ * (link[BT_OFF_LINK_SNIFF_FLAGS] != 0) keeps every Sniff anchor active like Stock 0.22.
  */
 int __wrap_link_conn_tx_empty(void *link)
 {
     int empty = __real_link_conn_tx_empty(link);
     if (g_edr_st.active_profile == 0U && link != NULL
-        && (((const uint8_t *)link)[61] & 0x0BU) != 0U) {
+        && (((const uint8_t *)link)[BT_OFF_LINK_SNIFF_FLAGS] & 0x0BU) != 0U) {
         return 0;
     }
     return empty;
 }
 
 /*
- * Bypass ac695n_sdk_3.1.0 bredr_hci_send_acl_packet()'s broken unsigned slot-clock
- * subtraction (`[sctrl+32] - READ_SLOT_CLK()`): if called during the 1..3 slots of an
- * active Sniff anchor before lmp_sniff_anchor_point_set() advances `[sctrl+32]`, the
- * unsigned delta wraps to 0xFFFFFFFE (> T_sniff + 12), resetting the Sniff timer to
- * ~447 hours and calling bredr_power_off(0) (freezing last held buttons until 0x08).
- */
-int __wrap_bredr_hci_send_acl_packet(uint8_t *packet, int size)
-{
-    if (g_edr_st.active_profile == 0U && packet != NULL) {
-        uint16_t con_handle = (uint16_t)((uint16_t)packet[0]
-                                         | (((uint16_t)packet[1] & 0x0FU) << 8));
-        local_irq_disable();
-        uint8_t *lconn = (uint8_t *)lmp_conn_for_handle(con_handle);
-        if (lconn != NULL && lconn[155] == 2U) {
-            lconn[155] = 0U;
-            int rc = __real_bredr_hci_send_acl_packet(packet, size);
-            if (lconn[155] == 0U) {
-                lconn[155] = 2U;
-            }
-            local_irq_enable();
-            return rc;
-        }
-        local_irq_enable();
-    }
-    return __real_bredr_hci_send_acl_packet(packet, size);
-}
-
-/*
  * Sniff correlator window & BREDR radio power-management guards for short T_sniff:
  *
- * 1. Skip Slave lc_sniff_ctrl(link, 2/3) widening whenever (N_attempt < 4 || T_sniff < 48),
+ * 1. Skip Slave lc_sniff_ctrl(link, 2/3, arg) widening whenever (N_attempt < 4 || T_sniff < 48),
  *    holding early wakeup fixed at 2 slots instead of growing rx_win_us to 6.5 slots and
  *    shifting CLKOFFSET across T=8 (5ms) Switch gameplay Sniff anchors (while preserving
  *    negotiated N_attempt=1 so 2*1+4 = 6 slots < 8 cleanly cycles suspend/resume each anchor).
@@ -375,21 +365,21 @@ int __wrap_bredr_hci_send_acl_packet(uint8_t *packet, int size)
  * 2. Suppress SDK idle_resume -> bredr_power_off while connected or in short Sniff (T < 65)
  *    so the BREDR transceiver is never powered down mid-gameplay until Supervision Timeout.
  */
-int __wrap_lc_sniff_ctrl(void *link, int cmd)
+int __wrap_lc_sniff_ctrl(void *link, int cmd, void *arg)
 {
     if (cmd == 6) {
         g_sniff_short_active = 0U;
-        return __real_lc_sniff_ctrl(link, cmd);
+        return __real_lc_sniff_ctrl(link, cmd, arg);
     }
 
     uint8_t *lconn = (link != NULL) ? (uint8_t *)lmp_conn_for_link(link) : NULL;
     if (lconn != NULL) {
-        uint8_t *sctrl = *(uint8_t *const *)(lconn + 196U);
+        uint8_t *sctrl = *(uint8_t *const *)(lconn + BT_OFF_LCONN_SCTRL);
         if (sctrl != NULL) {
-            uint16_t t_sniff   = *(const uint16_t *)(sctrl + 12U);
-            uint16_t n_attempt = *(const uint16_t *)(sctrl + 14U);
+            uint16_t t_sniff   = *(const uint16_t *)(sctrl + BT_OFF_SCTRL_TSNIFF);
+            uint16_t n_attempt = *(const uint16_t *)(sctrl + BT_OFF_SCTRL_NATTEMPT);
             g_sniff_short_active = (t_sniff > 0U && t_sniff < 65U) ? 1U : 0U;
-            if (lconn[122] != 0U && (n_attempt < 4U || t_sniff < 48U)) {
+            if (lconn[BT_OFF_LCONN_IS_SLAVE] != 0U && (n_attempt < 4U || t_sniff < 48U)) {
                 if (cmd == 2) {
                     return 0;
                 }
@@ -399,7 +389,7 @@ int __wrap_lc_sniff_ctrl(void *link, int cmd)
             }
         }
     }
-    return __real_lc_sniff_ctrl(link, cmd);
+    return __real_lc_sniff_ctrl(link, cmd, arg);
 }
 
 void __wrap_bredr_power_off(int slots)
@@ -427,7 +417,7 @@ static void edr_clear_l2cap_fcs_gate(void)
     for (uint16_t c = 0x40U; c < 0x50U; c++) {
         uint8_t *ch = (uint8_t *)l2cap_get_channel_for_local_cid(c);
         if (ch != NULL) {
-            ch[38] = 0U;
+            ch[BT_OFF_L2CAP_FCS_GATE] = 0U;
         }
     }
 }
@@ -439,9 +429,9 @@ static int edr_l2cap_send_direct(uint16_t cid, const uint8_t *data, uint16_t len
     if (ch == NULL) {
         return -1;
     }
-    ch[38] = 0U;
-    uint16_t con_handle = *(const uint16_t *)(ch + 4U);
-    uint16_t remote_cid = *(const uint16_t *)(ch + 32U);
+    ch[BT_OFF_L2CAP_FCS_GATE] = 0U;
+    uint16_t con_handle = *(const uint16_t *)(ch + BT_OFF_L2CAP_CON_HANDLE);
+    uint16_t remote_cid = *(const uint16_t *)(ch + BT_OFF_L2CAP_REMOTE_CID);
     if (rcid_out != NULL) {
         *rcid_out = remote_cid;
     }
@@ -450,10 +440,10 @@ static int edr_l2cap_send_direct(uint16_t cid, const uint8_t *data, uint16_t len
     uint16_t t_sniff = 0U;
     uint8_t *lconn   = (uint8_t *)lmp_conn_for_handle(con_handle);
     if (lconn != NULL) {
-        s_state = lconn[155];
-        uint8_t *sctrl = *(uint8_t *const *)(lconn + 196U);
+        s_state = lconn[BT_OFF_LCONN_SNIFF_STATE];
+        uint8_t *sctrl = *(uint8_t *const *)(lconn + BT_OFF_LCONN_SCTRL);
         if (sctrl != NULL) {
-            t_sniff = *(const uint16_t *)(sctrl + 12U);
+            t_sniff = *(const uint16_t *)(sctrl + BT_OFF_SCTRL_TSNIFF);
         }
     }
     if (sniff_out != NULL)  *sniff_out  = s_state;
@@ -464,7 +454,7 @@ static int edr_l2cap_send_direct(uint16_t cid, const uint8_t *data, uint16_t len
         return -2;
     }
     memcpy(acl_buf + 8U, data, len);
-    return l2cap_send_prepared(acl_buf, cid, len);
+    return l2cap_send_prepared(acl_buf, cid, len, 0U);
 }
 
 static int edr_send_raw(const uint8_t *pkt, uint16_t len)
@@ -474,7 +464,7 @@ static int edr_send_raw(const uint8_t *pkt, uint16_t len)
 
 /*
  * Inspect total in-flight ACL-U packets on bredr_link: active baseband ARQ slots
- * `tx_buf[0..1]` at offsets +224/+228 plus waiting `aclu_list` nodes at offset +208.
+ * `tx_buf[0..1]` plus waiting `aclu_list` nodes.
  * Keeping `queued == 0 && inflight == 0` ensures stale button states never queue up.
  */
 static uint32_t edr_link_aclu_inflight(uint16_t cid, uint32_t *queued_out)
@@ -486,22 +476,22 @@ static uint32_t edr_link_aclu_inflight(uint16_t cid, uint32_t *queued_out)
     if (ch == NULL) {
         return 0U;
     }
-    uint16_t con_handle = *(const uint16_t *)(ch + 4U);
+    uint16_t con_handle = *(const uint16_t *)(ch + BT_OFF_L2CAP_CON_HANDLE);
     local_irq_disable();
     uint8_t *lconn = (uint8_t *)lmp_conn_for_handle(con_handle);
-    uint8_t *link  = (lconn != NULL) ? *(uint8_t *const *)(lconn + 192U) : NULL;
+    uint8_t *link  = (lconn != NULL) ? *(uint8_t *const *)(lconn + BT_OFF_LCONN_LINK) : NULL;
     uint32_t q_cnt = 0U;
     uint32_t hw_cnt = 0U;
     if (link != NULL) {
-        const uint8_t *s0 = *(const uint8_t *const *)(link + 224U);
-        const uint8_t *s1 = *(const uint8_t *const *)(link + 228U);
+        const uint8_t *s0 = *(const uint8_t *const *)(link + BT_OFF_LINK_TX_BUF0);
+        const uint8_t *s1 = *(const uint8_t *const *)(link + BT_OFF_LINK_TX_BUF1);
         if (s0 != NULL && s0[6] != 3U) {
             hw_cnt++;
         }
         if (s1 != NULL && s1 != s0 && s1[6] != 3U) {
             hw_cnt++;
         }
-        const void *head = (const void *)(link + 208U);
+        const void *head = (const void *)(link + BT_OFF_LINK_ACLU_LIST);
         const void *cur  = *(const void *const *)head;
         while (cur != NULL && cur != head && q_cnt < 4U) {
             q_cnt++;

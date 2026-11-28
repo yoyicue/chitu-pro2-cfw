@@ -1125,7 +1125,7 @@ void __BT_UPDATA_JUMP(void) { br23_reboot(); }
 void __DEV_UPDATA_JUMP(void) { br23_reboot(); }
 void __JUMP_TO_MASKROM(void) { br23_reboot(); }
 
-/* Compatibility constants/stubs for official public GitHub Jieli-Tech/fw-AC63_BT_SDK (GC'd on ac695n_sdk_3.1.0) */
+/* Weak defaults required by official public GitHub Jieli-Tech/fw-AC63_BT_SDK */
 __attribute__((weak)) const int CONFIG_WIFI_DETECT_ENABLE          = 0;
 __attribute__((weak)) const int ESCO_FORWARD_ENABLE                = 0;
 __attribute__((weak)) const int CONFIG_BTCTLER_FAST_CONNECT_ENABLE = 0;
