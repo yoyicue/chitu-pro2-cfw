@@ -1,0 +1,36 @@
+[package]
+name = "chitu-regress"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Cross-platform (Windows/macOS/Linux/Android-root) automated functional regression & HIL qualification CLI for chitu-pro2-cfw"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:hidapi", "dep:gilrs", "dep:btleplug", "dep:futures"]
+android-root = []
+
+[dependencies]
+anyhow = "1"
+btleplug = { version = "0.11", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures = { version = "0.3", optional = true }
+gilrs = { version = "0.11", optional = true }
+hidapi = { version = "2", default-features = false, features = ["macos-shared-device", "linux-native"], optional = true }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+uuid = "1"
+
+# Statically vendor libdbus on Linux desktop glibc builds (not needed for static musl Android-root CLI)
+[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
+dbus = { version = "0.9", features = ["vendored"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

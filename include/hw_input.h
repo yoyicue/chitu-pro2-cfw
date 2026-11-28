@@ -1,0 +1,86 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Mobapad Pro2-HD (0113A0) Hardware Input Driver:
+ *   - Time-multiplexed 14-way active-LOW + 9-way active-HIGH button/switch matrix
+ *   - Direct microswitch triggers (PA10=ZL, PB3=ZR) & P33 shoulders (PR1=L, PR0=R)
+ *   - External 12-bit dual Hall stick ADC (PB8=CS, PA6=CLK, PA5=DAT, 13B frame)
+ *   - Interactive 4-axis Hall stick calibration & configurable deadzones
+ *   - VBUS detect (PB5)
+ */
+#ifndef __HW_INPUT_H__
+#define __HW_INPUT_H__
+
+#include <stdint.h>
+#include "gp_state.h"
+
+/* 3-position rear mode switch values */
+#define MODE_SW_SWITCH  1U  /* PA3 active-HIGH */
+#define MODE_SW_PC_BT   3U  /* PC3 active-HIGH */
+#define MODE_SW_OFF     4U  /* neither active */
+
+typedef struct {
+    uint16_t min;
+    uint16_t center;
+    uint16_t max;
+} hw_axis_cal_t;
+
+typedef struct {
+    hw_axis_cal_t lx;
+    hw_axis_cal_t ly;
+    hw_axis_cal_t rx;
+    hw_axis_cal_t ry;
+} hw_stick_cal_t;
+
+typedef struct {
+    /* Raw button/switch telemetry for bringup & diagnostics */
+    uint32_t low14_mask;    /* bit i = index i in 14-way active-LOW scan table */
+    uint16_t high9_mask;    /* bit i = index i in 9-way active-HIGH scan table */
+    uint8_t  zl_pressed;
+    uint8_t  zr_pressed;
+    uint8_t  vbus_present;  /* PB5 */
+    uint8_t  pa0_usb_vbus;  /* PA0 (0 = docked on pedestal when PB5=1, 1 = USB-C cable) */
+    uint8_t  mode_switch;   /* MODE_SW_SWITCH / MODE_SW_PC_BT / MODE_SW_OFF */
+    uint16_t scan_pa7_low_us; /* Hardware JL_TIMER0 duration of PA7=LOW (>=300us WS2812 reset) */
+    uint16_t scan_irq_off_us; /* Hardware JL_TIMER0 duration of local_irq_disable() (<=35us) */
+
+    /* External 12-bit stick ADC telemetry */
+    uint16_t raw_lx;        /* 0..4095 */
+    uint16_t raw_ly;
+    uint16_t raw_rx;
+    uint16_t raw_ry;
+    uint8_t  stick_frame[13];
+    uint8_t  stick_valid;
+    uint32_t stick_ok_cnt;
+    uint32_t stick_err_cnt;
+} hw_input_raw_t;
+
+void    hw_input_init(void);
+void    hw_input_auto_center_boot(void);
+void    hw_input_set_led_mask(uint8_t led_mask4);
+void    hw_input_set_home_led(uint8_t on);
+void    hw_input_set_stick_cal(const hw_stick_cal_t *cal);
+void    hw_input_get_stick_cal(hw_stick_cal_t *out);
+
+/* Configure stick inner/outer deadzone percentages (0..50%, 50..100%) and X/Y inversion */
+void    hw_input_set_stick_params(uint8_t inner_l_pct, uint8_t outer_l_pct,
+                                  uint8_t x_inv_l,     uint8_t y_inv_l,
+                                  uint8_t inner_r_pct, uint8_t outer_r_pct,
+                                  uint8_t x_inv_r,     uint8_t y_inv_r);
+
+/* Interactive 4-axis stick range & center calibration (`kr` 0x41 / CDC / button combo) */
+void    hw_input_stick_cal_start(void);
+void    hw_input_stick_cal_cancel(void);
+int     hw_input_stick_cal_finish(hw_stick_cal_t *out_cal);
+uint8_t hw_input_stick_cal_is_active(void);
+
+/* Scan buttons + mode switch + triggers (safely time-muxed with PC0..PC5/PA12 LEDs) */
+void    hw_input_scan_buttons(gp_state_t *st, hw_input_raw_t *raw);
+
+/* Read one 13-byte frame from external 12-bit stick ADC and update st->{lx,ly,rx,ry} */
+int     hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw);
+
+/* Convert 4-bit UDLR bitmask (bit0=U, bit1=D, bit2=L, bit3=R) to 0..8 hat code */
+uint8_t hw_input_udlr_to_dpad(uint8_t udlr_mask);
+uint8_t hw_input_dpad_to_udlr(uint8_t dpad);
+
+#endif /* __HW_INPUT_H__ */

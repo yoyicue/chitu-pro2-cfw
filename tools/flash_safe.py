@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Safety-first Backup, Bank-A Flash, and Bank-B Rollback wrapper for chitu-pro2-cfw.
+
+Enforces hardware safety invariants before touching SPI NOR Flash:
+  1. `backup`   : Dumps the full 1 MiB Flash (0x000000..0x100000), verifies key_mac
+                  (0x0FF000) & Bank B Stock 0.22 (0x07C000) CRC-16, and optionally
+                  extracts cfg_tool.bin for building CFW without third-party binaries.
+  2. `flash`    : REFUSES to write unless a verified 1 MiB backup is supplied AND
+                  Bank B Stock 0.22 is proven healthy AND the Bank-A image passes full
+                  0xFE7F/CRC-16/0xA80F verification. Strictly writes ONLY 0x003000!
+  3. `rollback` : Erases ONLY the 4 KB Bank-A selector sector (0x003000..0x003FFF)
+                  and resets straight back into untouched Bank B Stock 0.22.
+"""
+import argparse
+import os
+import shutil
+import struct
+import subprocess
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+import fetch_deps  # noqa: E402
+import pack_chitu  # noqa: E402
+
+FLASH_SIZE = 0x100000
+BANK_A_ADDR = 0x003000
+BANK_B_ADDR = 0x07C000
+KEY_MAC_ADDR = 0x0FF000
+
+
+def find_uboot_tool(explicit: str | None) -> list[str]:
+    if explicit:
+        return [sys.executable, explicit]
+    repo_root = os.path.dirname(SCRIPT_DIR)
+    env_tool = os.environ.get("JL_UBOOT_TOOL")
+    candidates = [
+        env_tool,
+        os.path.join(repo_root, "third_party", "jl-uboot-tool", "jluboottool.py"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return [sys.executable, os.path.abspath(c)]
+    exe = shutil.which("jluboottool.py") or shutil.which("jluboottool")
+    if exe:
+        return [exe]
+    raise FileNotFoundError(
+        "jluboottool.py not found. Run `python3 tools/fetch_deps.py` or pass --uboot-tool <path>."
+    )
+
+
+def validate_backup_1m(path: str) -> dict:
+    if not os.path.exists(path):
+        raise ValueError(f"Backup file not found: {path}")
+    raw = open(path, "rb").read()
+    if len(raw) != FLASH_SIZE:
+        raise ValueError(f"Backup size {len(raw)} B != expected 1 MiB ({FLASH_SIZE} B)")
+
+    # 1. Verify key_mac sector (0x0FF000) is not blank/erased
+    km = raw[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
+    if all(b == 0xFF for b in km) or all(b == 0x00 for b in km):
+        raise ValueError("key_mac sector (0x0FF000) looks blank — backup may be invalid!")
+
+    # 2. Verify Bank B (0x07C000) Stock golden image header & CRC-16
+    hdr_b = pack_chitu.xor32_fixed_ffff(raw[BANK_B_ADDR : BANK_B_ADDR + 32])
+    hcrc, flag, dcrc, seq, sz = struct.unpack("<HHHHI", hdr_b[:12])
+    if flag != pack_chitu.DUAL_BANK_FLAG or hcrc != pack_chitu.crc16_jl(hdr_b[2:32]):
+        raise ValueError("Bank B (0x07C000) does not have a valid 0xFE7F dual-bank header!")
+    if BANK_B_ADDR + 32 + sz > FLASH_SIZE:
+        raise ValueError(f"Bank B size 0x{sz:x} out of range!")
+    enc_b = raw[BANK_B_ADDR + 32 : BANK_B_ADDR + 32 + sz]
+    calc_dcrc = pack_chitu.crc16_jl(enc_b)
+    if calc_dcrc != dcrc:
+        raise ValueError(f"Bank B CRC-16 mismatch (hdr=0x{dcrc:04x}, calc=0x{calc_dcrc:04x})!")
+
+    dec_b = pack_chitu.enc_scramble(enc_b)
+    if dec_b[16:29] != b"app_area_head":
+        raise ValueError("Bank B ENC 0xA80F decode did not yield app_area_head!")
+
+    return {
+        "bank_b_seq": seq,
+        "bank_b_size": sz,
+        "bank_b_crc": dcrc,
+        "cfg_tool_ok": pack_chitu._extract_cfg_from_dec(dec_b) is not None,
+    }
+
+
+def run_uboot(args: argparse.Namespace, commands: list[str]) -> None:
+    if sys.platform == "darwin":
+        raise RuntimeError(
+            "macOS kernel driver `IOUSBMassStorageDriver` exclusively locks BR23UBOOT1.00 (4c4a:2342, "
+            "SCSI Type 0x00) and blocks user-space libusb / raw SCSI passthrough.\n"
+            "  - Compiling (`make editions`) and BLE UBOOT trigger (`chitu_ota.py ble-ota --uboot`) work natively on macOS.\n"
+            "  - For 1 MiB backup / Bank-A flash (`flash_safe.py` / `jl-uboot-tool`), please run on Linux, Windows,\n"
+            "    or a macOS Linux VM (UTM / Parallels / VMware) with USB passthrough (plug directly into a native Mac USB-C port, avoiding Hubs)."
+        )
+    tool = find_uboot_tool(args.uboot_tool)
+    if sys.platform == "win32":
+        # Defensively ensure upstream jl-uboot-tool/scsiio/win32port.py has 64-bit Win32 ctypes prototypes
+        # before opening \\.\HardDiskVolume* (prevents 64-bit HANDLE truncation / WDF handle leaks).
+        tool_script = tool[-1] if len(tool) >= 1 else ""
+        if tool_script and os.path.exists(tool_script):
+            fetch_deps.patch_uboot_tool_win32(os.path.dirname(os.path.abspath(tool_script)))
+    cmd = ([] if not args.sudo else ["sudo"]) + tool
+    if args.device:
+        cmd += ["--device", args.device]
+    cmd += ["--chip", "BR23"] + commands
+    print("Running:", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    out = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    run_uboot(args, [f"read 0x0 0x100000 {out}"])
+    info = validate_backup_1m(out)
+    print(f"[PASS] Full 1 MiB Flash backup verified: {out}")
+    print(f"       Bank B Stock image: seq={info['bank_b_seq']}, size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}")
+    if args.extract_cfg:
+        cfg = pack_chitu.extract_cfg_tool(out)
+        cfg_path = os.path.abspath(args.extract_cfg)
+        open(cfg_path, "wb").write(cfg)
+        print(f"[PASS] Extracted {len(cfg)} B cfg_tool.bin -> {cfg_path}")
+    return 0
+
+
+def cmd_flash(args: argparse.Namespace) -> int:
+    print("Step 1/3: Verifying mandatory 1 MiB backup & Bank B recovery image...")
+    info = validate_backup_1m(args.backup)
+    print(f"  [OK] Backup valid (Bank B seq={info['bank_b_seq']}, {info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x})")
+
+    print("Step 2/3: Verifying target Bank-A CFW image...")
+    img = os.path.abspath(args.image)
+    if not pack_chitu.verify_image(img):
+        raise ValueError(f"CFW image verification FAILED: {img}")
+    raw = open(img, "rb").read()
+    hdr = pack_chitu.xor32_fixed_ffff(raw[:32])
+    _, flag, _, _, _ = struct.unpack("<HHHHI", hdr[:12])
+    if flag != pack_chitu.DUAL_BANK_FLAG:
+        raise ValueError("Refusing to flash: image must be a Dual-Bank `_bankA.bin` (with 32B 0xFE7F header)!")
+    if len(raw) > pack_chitu.BANK_MAX_SIZE:
+        raise ValueError(f"Refusing to flash: image {len(raw)} B exceeds Bank A limit {pack_chitu.BANK_MAX_SIZE} B!")
+
+    print("Step 3/3: Flashing ONLY Bank A (0x003000) — Bank B (0x07C000) & key_mac (0x0FF000) UNTOUCHED...")
+    run_uboot(args, [f"write 0x{BANK_A_ADDR:x} {img}", "reset"])
+    print("[DONE] Bank A flashed & controller reset!")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    print("Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) -> booting untouched Bank B Stock 0.22...")
+    run_uboot(args, [f"erase 0x{BANK_A_ADDR:x} 0x1000", "reset"])
+    print("[DONE] Rolled back to Bank B Stock 0.22!")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Safe Dual-Bank Backup / Flash / Rollback CLI for chitu-pro2-cfw")
+    ap.add_argument("--device", help="UBOOT SG/SCSI device (e.g. /dev/sg0 on Linux)")
+    ap.add_argument("--uboot-tool", help="Explicit path to jluboottool.py")
+    ap.add_argument("--sudo", action="store_true", help="Invoke jluboottool with sudo (Linux /dev/sg0)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_bk = sub.add_parser("backup", help="Dump & verify full 1 MiB Flash (mandatory before first flash)")
+    p_bk.add_argument("--out", default="backup_1m.bin", help="Output 1 MiB dump path")
+    p_bk.add_argument("--extract-cfg", help="Also extract 880B cfg_tool.bin to this path")
+
+    p_fl = sub.add_parser("flash", help="Safely flash verified _bankA.bin to Bank A (0x003000)")
+    p_fl.add_argument("--backup", required=True, help="Path to your verified 1 MiB Flash backup")
+    p_fl.add_argument("image", help="Path to chitu_pro2_pro2hd*_bankA.bin")
+
+    sub.add_parser("rollback", help="Erase 4 KB Bank-A header and boot untouched Bank B Stock 0.22")
+
+    args = ap.parse_args()
+    if args.cmd == "backup":
+        return cmd_backup(args)
+    if args.cmd == "flash":
+        return cmd_flash(args)
+    return cmd_rollback(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

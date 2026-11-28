@@ -1,0 +1,1240 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Comprehensive Host-Side Native Automated Test Suite for chitu-pro2-cfw (M2.5 + M3.1..M3.4).
+ *
+ * Compiles the actual firmware C modules natively on macOS/Linux against a 1 MiB
+ * mock SPI NOR Flash + mock BLE ATT capture harness to verify:
+ *   1. M2.5: Ping-Pong Flash Config Store (0x0F2000..0x0F3FFF), CRC/power-fail recovery,
+ *            zero writes outside permitted sectors, VM37 Z-axis gravity bias, & Stick cal.
+ *   2. M3.1: 20-slot multi-key remap, group swap, 3-seg stick curve & square trajectory,
+ *            Semi/Full-Auto Turbo, 80-step Macro record/play, & ~53-cmd `kr` (incl. 142B 0x77/08).
+ *   3. M3.2: 12-Tier LED priority cascade (Stick Yellow, IMU Cyan, Macro Solid Purple, Op Flash,
+ *            Turbo blink) & PA8 5-LED WS2812 Dock Strip gating.
+ *   4. M3.3: PB7/PB9 bus arbitrator, CRC-8-SMBUS (0x62 vector), & Switch 0x31 362B 2-fragment
+ *            540B NTAG215 Amiibo read/write state machine.
+ *   5. M3.4: Hard Bank-B write protection, Bank-A XIP active-bank refusal (0x03), 192B ENC
+ *            header preflight, & bit-exact full-image Bank-A OTA commit vs `pack_chitu.py`.
+ */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "asm/br23.h"
+#include "bt_bond_store.h"
+#include "bt_edr_xbox.h"
+#include "cfw_cfg_store.h"
+#include "cfw_input_engine.h"
+#include "cfw_ota.h"
+#include "bt_ble_kr.h"
+#include "hw_dock.h"
+#include "hw_imu.h"
+#include "hw_input.h"
+#include "hw_led.h"
+#include "hw_nfc.h"
+#include "switch1_proto.h"
+
+/* ---- Mock Hardware / SDK Primitives for Host Execution ---- */
+JL_PORT_FLASH_TypeDef g_mock_porta, g_mock_portb, g_mock_portc, g_mock_portd;
+JL_CLOCK_TypeDef      g_mock_clock;
+JL_USB_TypeDef        g_mock_usb, g_mock_usb_io;
+
+uint8_t p33_rx_1byte(uint16_t addr) { (void)addr; return 0x03U; }
+void    p33_tx_1byte(uint16_t addr, uint8_t data) { (void)addr; (void)data; }
+
+#define MOCK_FLASH_SIZE 0x00100000U
+static uint8_t  g_mock_flash[MOCK_FLASH_SIZE];
+static uint32_t g_mock_ms = 1000U;
+static uint8_t  g_mock_master_vib = 66U;
+
+uint32_t br23_millis(void) { return g_mock_ms; }
+uint32_t br23_timer0_cnt(void) { return 0U; }
+uint32_t br23_timer0_span_us(uint32_t cnt_start, uint32_t cnt_end) { (void)cnt_start; (void)cnt_end; return 340U; }
+void     br23_delay_us(uint32_t us) { (void)us; }
+void     br23_delay_ms(uint32_t ms) { g_mock_ms += ms; }
+void     local_irq_disable(void) {}
+void     local_irq_enable(void) {}
+void     hw_haptics_set_master_level(uint8_t pct) { g_mock_master_vib = pct; }
+
+uint16_t chip_crc16(const void *ptr, uint32_t len)
+{
+    const uint8_t *p = (const uint8_t *)ptr;
+    uint16_t crc = 0x0000U;
+    for (uint32_t i = 0U; i < len; i++) {
+        crc ^= ((uint16_t)p[i] << 8);
+        for (uint8_t b = 0U; b < 8U; b++) {
+            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+int norflash_init(const void *dev, void *arg)
+{
+    (void)dev; (void)arg;
+    return 0;
+}
+
+int norflash_ioctl(void *dev, uint32_t cmd, uintptr_t arg)
+{
+    (void)dev;
+    if (cmd == 103U) { /* GET_CAPACITY */
+        *(uint32_t *)arg = MOCK_FLASH_SIZE;
+        return 0;
+    }
+    if (cmd == 200U) { /* ERASE_SECTOR */
+        if (arg >= MOCK_FLASH_SIZE || (arg & 0xFFFU) != 0U) {
+            return -1;
+        }
+        memset(&g_mock_flash[arg], 0xFF, 4096U);
+        return 0;
+    }
+    return -1;
+}
+
+int norflash_origin_read(uint8_t *buf, uint32_t offset, uint32_t len)
+{
+    assert(offset + len <= MOCK_FLASH_SIZE);
+    memcpy(buf, &g_mock_flash[offset], len);
+    return (int)len;
+}
+
+int norflash_write(void *dev, void *buf, uint32_t len, uint32_t offset)
+{
+    (void)dev;
+    assert(offset + len <= MOCK_FLASH_SIZE);
+    const uint8_t *src = (const uint8_t *)buf;
+    for (uint32_t i = 0U; i < len; i++) {
+        /* Real NOR Flash semantics: bits can only transition 1 -> 0 without erase! */
+        g_mock_flash[offset + i] &= src[i];
+    }
+    return (int)len;
+}
+
+/* Mock BLE ATT layer to capture FF02 & FF11 notifications */
+#define CAP_PKTS_MAX 64
+typedef struct {
+    uint16_t handle;
+    uint8_t  len;
+    uint8_t  data[20];
+} cap_ble_pkt_t;
+
+static cap_ble_pkt_t g_cap_pkts[CAP_PKTS_MAX];
+static uint32_t      g_cap_cnt;
+static uint32_t      g_run_loop_resumes;
+static uint16_t      g_ccc_map[128];
+
+void     stack_run_loop_resume(void) { g_run_loop_resumes++; }
+void     att_ccc_config_init(void) { memset(g_ccc_map, 0, sizeof(g_ccc_map)); }
+void     att_set_ccc_config(uint16_t h, uint16_t v) { if (h < 128U) g_ccc_map[h] = v; }
+uint16_t att_get_ccc_config(uint16_t h) { return (h < 128U) ? g_ccc_map[h] : 0U; }
+int      ble_op_att_get_remain(int *rem) { *rem = 512; return 0; }
+
+int ble_op_att_send_data(uint16_t hdl, uint8_t *data, uint16_t len, uint8_t op)
+{
+    (void)op;
+    if (g_cap_cnt < CAP_PKTS_MAX) {
+        g_cap_pkts[g_cap_cnt].handle = hdl;
+        g_cap_pkts[g_cap_cnt].len    = (uint8_t)len;
+        memcpy(g_cap_pkts[g_cap_cnt].data, data, len);
+        g_cap_cnt++;
+    }
+    return 0; /* BLE_CMD_RET_SUCESS */
+}
+
+static void assert_sacred_regions_untouched(uint8_t sentinel)
+{
+    /* UBOOT 0x000000..0x002FFF */
+    for (uint32_t a = 0x000000U; a < 0x003000U; a++) assert(g_mock_flash[a] == sentinel);
+    /* Bank B Stock 0.22 0x07C000..0x0D7FFF */
+    for (uint32_t a = 0x07C000U; a < 0x0D8000U; a++) assert(g_mock_flash[a] == sentinel);
+    /* Stock VM 0x0F5000..0x0FDFFF, BTIF 0x0FE000, key_mac 0x0FF000 */
+    for (uint32_t a = 0x0F5000U; a < 0x100000U; a++) assert(g_mock_flash[a] == sentinel);
+}
+
+static void test_m25_cfg_and_calibration(void)
+{
+    assert(sizeof(cfw_cfg_t) == 2647U);
+    memset(g_mock_flash, 0xA5, sizeof(g_mock_flash));
+    assert(cfw_cfg_store_init() == 0);
+    assert(cfw_cfg_get()->sleep_min == 10U);
+    assert(cfw_cfg_get_single_remap(KR_KEY_M1) == KR_KEY_B);
+    assert(cfw_cfg_get_single_remap(KR_KEY_M2) == KR_KEY_A);
+
+    /* Alternate 5 saves across Slot 0 (0x0F2000) & Slot 1 (0x0F3000) */
+    for (uint32_t g = 1U; g <= 5U; g++) {
+        cfw_cfg_mut()->sleep_min     = (uint8_t)(10U + g);
+        cfw_cfg_mut()->imu_cal_valid = 1U;
+        cfw_cfg_mut()->imu_off[2]    = -404;
+        assert(cfw_cfg_flush_now() == 0);
+    }
+    cfw_cfg_stats_t cs;
+    cfw_cfg_get_stats(&cs);
+    assert(cs.generation == 5U && cs.active_slot == 0U && cs.record_bytes == 2667U);
+    assert_sacred_regions_untouched(0xA5U);
+
+    /* Simulate power-fail tearing in Slot 0 (gen 5) -> must recover Slot 1 (gen 4)! */
+    g_mock_flash[CFW_CFG_SLOT0_ADDR + 24U] ^= 0xFFU;
+    assert(cfw_cfg_store_init() == 0);
+    cfw_cfg_get_stats(&cs);
+    assert(cs.loaded_from_flash == 1U && cs.generation == 4U && cs.active_slot == 1U);
+    assert(cfw_cfg_get()->sleep_min == 14U);
+
+    /* Reset defaults with keep_calibration=1 preserves imu_cal_valid */
+    cfw_cfg_reset_defaults(1);
+    assert(cfw_cfg_get()->sleep_min == 10U && cfw_cfg_get()->imu_cal_valid == 1U);
+
+    /* Verify Stock VM37 raw Z (+3692) -> -404 bias conversion */
+    int16_t vm37[6] = { 12, -18, 3692, 3, -4, 5 };
+    hw_imu_set_vm37_offsets(vm37);
+    hw_imu_info_t ii;
+    hw_imu_get_info(&ii);
+    assert(ii.off[2] == -404);
+    assert((3692 - ii.off[2]) == 4096);
+    printf("[PASS] M2.5 Ping-Pong Config Store, Power-Fail Recovery & VM37 Z-Bias\n");
+}
+
+static void test_m31_input_and_kr_protocol(void)
+{
+    cfw_cfg_reset_defaults(0);
+    cfw_input_engine_init();
+
+    /* 1. Default GL(M1)->B, GR(M2)->A remap */
+    gp_state_t raw, out;
+    memset(&raw, 0, sizeof(raw));
+    raw.dpad    = 8U;
+    raw.buttons = GP_BTN_M1;
+    cfw_input_engine_tick(&raw, &out, 1000U);
+    assert((out.buttons & GP_BTN_B) != 0U && (out.buttons & GP_BTN_M1) == 0U);
+
+    /* 2. Physical CFG + A toggles Semi-Auto Turbo on A, then pulses ON/OFF */
+    raw.buttons = GP_BTN_CFG;
+    cfw_input_engine_tick(&raw, &out, 1010U);
+    raw.buttons = GP_BTN_CFG | GP_BTN_A;
+    cfw_input_engine_tick(&raw, &out, 1020U);
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 1030U);
+    int tidx = cfw_cfg_find_turbo_idx(KR_KEY_A);
+    assert(tidx >= 0 && cfw_cfg_get()->turbo[tidx].mode == 0U);
+
+    raw.buttons = GP_BTN_A;
+    cfw_input_engine_tick(&raw, &out, 1040U);
+    assert((out.buttons & GP_BTN_A) != 0U); /* First half of 125ms @ 8Hz -> ON */
+    cfw_input_engine_tick(&raw, &out, 1115U);
+    assert((out.buttons & GP_BTN_A) == 0U); /* Second half of 125ms @ 8Hz -> OFF */
+    cfw_cfg_mut()->turbo[tidx].mode = 2U;
+
+    /* 3. Square trajectory (`0x3F/15` = 1) expands 45-deg diagonal to full corner */
+    cfw_cfg_mut()->stick[0].trajectory = 1U;
+    raw.buttons = 0U;
+    raw.lx = 23170; raw.ly = 23170; /* r ~= 32767 on circle */
+    cfw_input_engine_tick(&raw, &out, 1200U);
+    assert(out.lx >= 32760 && out.ly >= 32760);
+    cfw_cfg_mut()->stick[0].trajectory = 0U;
+
+    /* 4. BLE `kr` GATT 0x1801 Service Changed + 0x84/01 v1.00 + exact 7-step App pipeline */
+    const uint8_t *kr_db = bt_ble_kr_get_gatt_db();
+    assert(kr_db != NULL);
+    /* Walk compiled ATT DB records: verify 0x1801/0x2A05 Service Changed & 0x180A/0x2A50 PnP ID */
+    int found_1801 = 0, found_2a05 = 0, found_2a50 = 0, found_ff00 = 0;
+    for (uint32_t off = 0U; ; ) {
+        uint16_t rlen = (uint16_t)kr_db[off] | ((uint16_t)kr_db[off + 1U] << 8);
+        if (rlen == 0U) break;
+        uint16_t hdl  = (uint16_t)kr_db[off + 4U] | ((uint16_t)kr_db[off + 5U] << 8);
+        uint16_t uuid = (uint16_t)kr_db[off + 6U] | ((uint16_t)kr_db[off + 7U] << 8);
+        if (uuid == 0x2800U && rlen >= 10U) {
+            uint16_t svc = (uint16_t)kr_db[off + 8U] | ((uint16_t)kr_db[off + 9U] << 8);
+            if (svc == 0x1801U) found_1801 = 1;
+            if (svc == 0xFF00U) found_ff00 = 1;
+        }
+        if (uuid == 0x2A05U && hdl == 0x000AU) found_2a05 = 1;
+        if (uuid == 0x2A50U && hdl == 0x0016U) found_2a50 = 1;
+        off += rlen;
+    }
+    assert(found_1801 && found_2a05 && found_2a50 && found_ff00);
+
+    bt_ble_kr_on_connect(0x0040U);
+    uint8_t en_ind[2] = { 0x02U, 0x00U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x000BU, 0U, 0U, en_ind, 2U); /* 0x2A05 Service Changed CCCD */
+    uint8_t ccc_rd[2] = { 0U, 0U };
+    assert(bt_ble_kr_att_read_cb(0x0040U, 0x000BU, 0U, ccc_rd, 2U) == 2U && ccc_rd[0] == 0x02U);
+
+    uint8_t en_ccc[2] = { 0x01U, 0x00U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, en_ccc, 2U); /* FF02 CCCD */
+
+    /* Verify single-task TX separation: bt_ble_kr_process_packet enqueues only (0 ATT TX until btstack drains) */
+    g_cap_cnt = 0U;
+    g_run_loop_resumes = 0U;
+    uint8_t q84_01[5] = { 0x05U, 0x84U, 0x01U, 0x00U, 0x08U };
+    bt_ble_kr_process_packet(q84_01, 5U);
+    assert(g_cap_cnt == 0U);
+    bt_ble_kr_tick(&raw, 1210U); /* app_core must NOT call ble_op_att_send_data directly, only resume btstack! */
+    assert(g_cap_cnt == 0U && g_run_loop_resumes == 1U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 18U);
+    assert(g_cap_pkts[0].data[10] == 0x00U && g_cap_pkts[0].data[11] == 0x01U
+           && g_cap_pkts[0].data[12] == 0x00U && g_cap_pkts[0].data[13] == 0x00U);
+
+    /* Step 1: 0x77/08 exact 142-byte 11-chunk dump via FF01 ATT write callback (runs inside btstack) */
+    g_cap_cnt = 0U;
+    uint8_t q77[5] = { 0x05U, 0x77U, 0x08U, 0x03U, 0x09U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q77, 5U);
+    assert(g_cap_cnt == 11U);
+    uint8_t reasm[142];
+    uint32_t rpos = 0U;
+    for (uint32_t p = 0U; p < 11U; p++) {
+        assert(g_cap_pkts[p].data[1] == 0x77U && g_cap_pkts[p].data[2] == 0x08U);
+        assert(g_cap_pkts[p].data[3] == 11U   && g_cap_pkts[p].data[4] == (p + 1U));
+        uint8_t dlen = (uint8_t)(g_cap_pkts[p].len - 6U);
+        memcpy(&reasm[rpos], &g_cap_pkts[p].data[5], dlen);
+        rpos += dlen;
+    }
+    assert(rpos == 142U);
+    assert(reasm[0] == 0x3CU && reasm[61] == 0x10U && reasm[78] == 0x24U
+           && reasm[115] == 0x02U && reasm[118] == 0x17U);
+    assert(reasm[79 + 4] == 5U && reasm[79 + 5] == 95U && reasm[79 + 11] == 3U);
+    assert(reasm[97 + 4] == 5U && reasm[97 + 5] == 95U && reasm[97 + 11] == 3U);
+    assert(reasm[131] == 20U && reasm[133] == 50U && reasm[135] == 80U);
+
+    /* Step 2a: 0x79/01 empty macro stream -> 1-page {0x00} (len <= 7 -> App result = 0) */
+    g_cap_cnt = 0U;
+    uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0x0AU };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, 5U);
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 7U && g_cap_pkts[0].data[5] == 0x00U);
+
+    /* Upload 2-step macro on GL (0x01) via exact APK SetMacroSubKeysReq layout & play back */
+    uint8_t m_s0[12] = { 12U, 0x3AU, KR_KEY_M1, 0x01U, 0U, 0x00U, 50U, 0x00U, 20U, KR_KEY_X, KR_KEY_Y, 0x11U };
+    uint8_t m_s1[11] = { 11U, 0x3AU, KR_KEY_M1, 0x01U, 1U, 0x00U, 40U, 0x00U, 10U, KR_KEY_LS_RU, 0x12U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, m_s0, sizeof(m_s0));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, m_s1, sizeof(m_s1));
+    assert(cfw_cfg_get()->macro[0].enabled == 1U && cfw_cfg_get()->macro[0].step_count == 2U
+           && cfw_cfg_get()->macro[0].trigger_method == 1U);
+
+    /* 0x80/01 SetMacroCycleTimeReq (1-based KR_KEY_M1=1 -> macro[0], KR_KEY_M2=2 -> macro[1]) */
+    uint8_t m_cyc1[10] = { 10U, 0x80U, 0x01U, 0x03U, KR_KEY_M1, 0x00U, 0x00U, 0x01U, 0xF4U, 0x13U };
+    uint8_t m_cyc2[10] = { 10U, 0x80U, 0x01U, 0x03U, KR_KEY_M2, 0x00U, 0x00U, 0x03U, 0xE8U, 0x14U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, m_cyc1, sizeof(m_cyc1));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, m_cyc2, sizeof(m_cyc2));
+    assert(cfw_cfg_get()->macro[0].cycle_ms == 500U && cfw_cfg_get()->macro[1].cycle_ms == 1000U);
+
+    /* 0x85/05 SetTriggerTripReq (standard 7-byte APK frame: [07][85][05][slot][start][end][SN]) */
+    g_cap_cnt = 0U;
+    uint8_t t_trip[7] = { 0x07U, 0x85U, 0x05U, 0x00U, 10U, 85U, 0x15U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, t_trip, sizeof(t_trip));
+    assert(cfw_cfg_get()->trig[0].start == 10U && cfw_cfg_get()->trig[0].end == 85U);
+    assert(cfw_cfg_get()->trig[1].start == 10U && cfw_cfg_get()->trig[1].end == 85U);
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 6U && g_cap_pkts[0].data[4] == 0x01U);
+
+    /* Step 2b: 0x79/01 with active 2-step M1 macro -> 22B (2 chunks, mIdx=1, cnt=2) */
+    g_cap_cnt = 0U;
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, 5U);
+    assert(g_cap_cnt == 2U && g_cap_pkts[0].data[3] == 2U && g_cap_pkts[0].data[5] == 1U
+           && g_cap_pkts[0].data[11] == 2U);
+
+    /* Steps 3..7 of `readDeviceInfoPro2HD` + `0x86/01..09` abilities */
+    g_cap_cnt = 0U;
+    uint8_t q6a_0a[5] = { 0x05U, 0x6AU, 0x0AU, 0x03U, 0x20U };
+    uint8_t q6a_23[5] = { 0x05U, 0x6AU, 0x23U, 0x03U, 0x21U };
+    uint8_t q6a_25[5] = { 0x05U, 0x6AU, 0x25U, 0x03U, 0x22U };
+    uint8_t q67_0c[5] = { 0x05U, 0x67U, 0x0CU, 0x03U, 0x23U };
+    uint8_t q84_09[5] = { 0x05U, 0x84U, 0x09U, 0x03U, 0x24U };
+    uint8_t q32_01[5] = { 0x05U, 0x32U, 0x01U, 0x03U, 0x25U };
+    uint8_t q82_04[4] = { 0x04U, 0x82U, 0x04U, 0x26U };
+    uint8_t q82_05[4] = { 0x04U, 0x82U, 0x05U, 0x27U };
+    uint8_t q82_06[4] = { 0x04U, 0x82U, 0x06U, 0x28U };
+    uint8_t q84_0b[5] = { 0x05U, 0x84U, 0x0BU, 0x03U, 0x29U };
+    uint8_t q6c_11[5] = { 0x05U, 0x6CU, 0x11U, 0x03U, 0x2AU };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q6a_0a, 5U);
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q6a_23, 5U);
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q6a_25, 5U);
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q67_0c, 5U);
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q84_09, 5U);
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q32_01, 5U);
+    assert(g_cap_cnt == 6U);
+    assert(g_cap_pkts[0].data[4] == 1U   && g_cap_pkts[1].data[4] == 50U
+           && g_cap_pkts[2].data[4] == 100U && g_cap_pkts[3].len == 6U
+           && g_cap_pkts[4].len == 7U    && g_cap_pkts[5].data[4] == 10U);
+
+    g_cap_cnt = 0U;
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q82_04, 4U); /* 1 page (6B) */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q82_05, 4U); /* 2 pages (24B) */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q82_06, 4U); /* 2 pages (20B LOGO + Strip) */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q84_0b, 5U); /* 1 pkt (6B) */
+    assert(g_cap_cnt == 6U);
+    assert(g_cap_pkts[0].data[3] == 1U && g_cap_pkts[0].data[4] == 1U);
+    assert(g_cap_pkts[1].data[3] == 2U && g_cap_pkts[2].data[4] == 2U);
+    assert(g_cap_pkts[3].data[3] == 2U && g_cap_pkts[4].data[4] == 2U);
+
+    /* 0x6C/11 QueryMultiMappingKeyReq: exact Stock 0.22 20-key 8-page (101B) reassembly & Java parser check */
+    g_cap_cnt = 0U;
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q6c_11, 5U);
+    assert(g_cap_cnt == 8U);
+    uint8_t map_reasm[256];
+    uint32_t mpos = 0U;
+    for (uint32_t p = 0U; p < g_cap_cnt; p++) {
+        assert(g_cap_pkts[p].data[1] == 0x6CU && g_cap_pkts[p].data[2] == 0x11U);
+        assert(g_cap_pkts[p].data[4] == 8U    && g_cap_pkts[p].data[5] == (p + 1U));
+        uint8_t dlen = (uint8_t)(g_cap_pkts[p].len - 7U);
+        memcpy(&map_reasm[mpos], &g_cap_pkts[p].data[6], dlen);
+        mpos += dlen;
+    }
+    assert(mpos == 98U && map_reasm[0] == 97U);
+    /* Mirror exact QueryMultiMappingKeyReq.handleResponse() loop */
+    uint32_t m_entries = 0U, mi2 = 0U, m_seen_m1 = 0U, m_seen_m3 = 0U;
+    while ((mi2 + 1U) < map_reasm[0]) {
+        uint8_t orig = map_reasm[mi2 + 1U];
+        mi2 += 2U;
+        uint8_t tnum = map_reasm[mi2];
+        if (orig == KR_KEY_M3) {
+            assert(tnum == 0U);
+            m_seen_m3 = 1U;
+        } else {
+            assert(tnum == 1U);
+            for (uint8_t t = 0U; t < tnum; t++) {
+                uint8_t gtype = map_reasm[mi2 + 1U];
+                (void)gtype;
+                mi2 += 2U;
+                uint8_t knum = map_reasm[mi2];
+                assert(knum == 1U);
+                mi2++;
+                uint8_t dst = map_reasm[mi2];
+                if (orig == KR_KEY_M1) { assert(dst == KR_KEY_B); m_seen_m1 = 1U; }
+            }
+        }
+        m_entries++;
+    }
+    assert(m_entries == 20U && m_seen_m1 == 1U && m_seen_m3 == 1U);
+
+    /* 0x6C/10 -> 0x6C/12 round-trip + 0x70/0A,0B + 0x6A/29,2A + 0x3F/1D,1E */
+    g_cap_cnt = 0U;
+    uint8_t set_m3[11] = { 11U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 1U, 0U, 2U, KR_KEY_L, KR_KEY_R, 0x2BU };
+    uint8_t qry_m3[6]  = { 6U,  0x6CU, 0x12U, 0x00U, KR_KEY_M3, 0x2CU };
+    uint8_t set_70[6]  = { 6U,  0x70U, 0x0AU, 0x00U, 75U, 0x2DU };
+    uint8_t qry_70[5]  = { 5U,  0x70U, 0x0BU, 0x00U, 0x2EU };
+    uint8_t set_6a29[6]= { 6U,  0x6AU, 0x29U, 0x00U, 1U,  0x2FU };
+    uint8_t qry_6a2a[5]= { 5U,  0x6AU, 0x2AU, 0x00U, 0x30U };
+    uint8_t set_3f1d[7]= { 7U,  0x3FU, 0x1DU, 0x00U, 8U, 92U, 0x31U };
+    uint8_t qry_3f1e[5]= { 5U,  0x3FU, 0x1EU, 0x00U, 0x32U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_m3, sizeof(set_m3));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_m3, sizeof(qry_m3));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_70, sizeof(set_70));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_70, sizeof(qry_70));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_6a29, sizeof(set_6a29));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_6a2a, sizeof(qry_6a2a));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_3f1d, sizeof(set_3f1d));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_3f1e, sizeof(qry_3f1e));
+    assert(g_cap_cnt == 8U);
+    assert(g_cap_pkts[0].data[1] == 0x6CU && g_cap_pkts[0].data[4] == 0x00U);
+    assert(g_cap_pkts[1].data[1] == 0x6CU && g_cap_pkts[1].data[4] == KR_KEY_M3
+           && g_cap_pkts[1].data[7] == 2U && g_cap_pkts[1].data[8] == KR_KEY_L && g_cap_pkts[1].data[9] == KR_KEY_R);
+    assert(g_cap_pkts[3].data[1] == 0x70U && g_cap_pkts[3].data[2] == 0x0BU && g_cap_pkts[3].data[4] == 75U);
+    assert(g_cap_pkts[5].data[1] == 0x6AU && g_cap_pkts[5].data[2] == 0x2AU && g_cap_pkts[5].data[4] == 1U);
+    assert(g_cap_pkts[7].data[1] == 0x3FU && g_cap_pkts[7].data[2] == 0x1EU
+           && g_cap_pkts[7].data[4] == 8U && g_cap_pkts[7].data[5] == 92U);
+
+    for (uint8_t sub = 1U; sub <= 9U; sub++) {
+        g_cap_cnt = 0U;
+        uint8_t q86[4] = { 0x04U, 0x86U, sub, (uint8_t)(0x30U + sub) };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q86, 4U);
+        assert(g_cap_cnt >= 1U && g_cap_pkts[0].data[1] == 0x86U && g_cap_pkts[0].data[2] == sub);
+    }
+
+    raw.lx = 0; raw.ly = 0; raw.buttons = GP_BTN_M1;
+    cfw_input_engine_tick(&raw, &out, 2000U);
+    assert((out.buttons & (GP_BTN_X | GP_BTN_Y)) == (GP_BTN_X | GP_BTN_Y));
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 2055U); /* End of 50ms hold -> enters 20ms gap */
+    assert((out.buttons & (GP_BTN_X | GP_BTN_Y)) == 0U);
+    cfw_input_engine_tick(&raw, &out, 2080U); /* End of 20ms gap -> Step 1: LS_RU immediately active! */
+    assert(out.lx > 20000 && out.ly > 20000);
+    cfw_input_engine_tick(&raw, &out, 2130U);
+
+    /* 5. Stock 0.22 physical combos: CFG + Right Stick Up (Turbo 8Hz->12Hz), CFG + Plus, & M3 3s/6s Macro */
+    assert(cfw_cfg_get()->turbo_preset == 1U);
+    raw.buttons = GP_BTN_CFG; raw.ry = 28000;
+    cfw_input_engine_tick(&raw, &out, 2200U);
+    assert(cfw_cfg_get()->turbo_preset == 2U); /* 12 Hz */
+    raw.buttons = 0U; raw.ry = 0;
+    cfw_input_engine_tick(&raw, &out, 2220U);
+
+    /* CFG + Plus immediate Turbo toggle (from clean neutral state) */
+    raw.buttons = GP_BTN_CFG | GP_BTN_PLUS;
+    cfw_input_engine_tick(&raw, &out, 2240U);
+    int pidx = cfw_cfg_find_turbo_idx(KR_KEY_PLUS);
+    assert(pidx >= 0 && cfw_cfg_get()->turbo[pidx].mode == 0U && cfw_cfg_get()->turbo[pidx].rate_hz == 12U);
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 2260U);
+
+    /* Pre-held gameplay guard: holding ZR first, then brushing CFG + pressing B must NEVER
+     * drop ZR/B outputs ("失效") and must NEVER toggle Turbo on ZR or B ("黏连")! */
+    int bidx  = cfw_cfg_find_turbo_idx(KR_KEY_B);
+    int zridx = cfw_cfg_find_turbo_idx(KR_KEY_ZR);
+    assert(bidx >= 0 && zridx >= 0);
+    assert(cfw_cfg_get()->turbo[bidx].mode == 2U && cfw_cfg_get()->turbo[zridx].mode == 2U);
+    raw.buttons = GP_BTN_ZR; raw.rt = 1023U;
+    cfw_input_engine_tick(&raw, &out, 2270U);
+    assert((out.buttons & GP_BTN_ZR) != 0U && out.rt == 1023U);
+    raw.buttons = GP_BTN_ZR | GP_BTN_CFG;
+    cfw_input_engine_tick(&raw, &out, 2274U);
+    assert((out.buttons & GP_BTN_ZR) != 0U && out.rt == 1023U); /* ZR stays live! */
+    raw.buttons = GP_BTN_ZR | GP_BTN_CFG | GP_BTN_B;
+    cfw_input_engine_tick(&raw, &out, 2278U);
+    assert((out.buttons & (GP_BTN_ZR | GP_BTN_B)) == (GP_BTN_ZR | GP_BTN_B));
+    assert(cfw_cfg_get()->turbo[bidx].mode == 2U && cfw_cfg_get()->turbo[zridx].mode == 2U);
+    raw.buttons = 0U; raw.rt = 0U;
+    cfw_input_engine_tick(&raw, &out, 2282U);
+    assert(out.buttons == 0U && out.rt == 0U);
+
+    /* Front M (M3) held 3.0s -> On-Controller Macro Record -> record B -> GL(M1) saves! */
+    cfw_input_status_t ist;
+    raw.buttons = GP_BTN_M3;
+    cfw_input_engine_tick(&raw, &out, 3000U);
+    cfw_input_engine_tick(&raw, &out, 6005U);
+    cfw_input_get_status(&ist);
+    assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL);
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 6020U);
+    raw.buttons = GP_BTN_B;
+    cfw_input_engine_tick(&raw, &out, 6050U);
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 6100U);
+    raw.buttons = GP_BTN_M1;
+    cfw_input_engine_tick(&raw, &out, 6130U);
+    cfw_input_get_status(&ist);
+    assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
+    assert(cfw_cfg_get()->macro[0].enabled == 1U && cfw_cfg_get()->macro[0].step_count == 1U);
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 6150U);
+
+    /* Hold M (M3) continuously for 6.0s -> clears all macro slots! */
+    raw.buttons = GP_BTN_M3;
+    cfw_input_engine_tick(&raw, &out, 7000U);
+    cfw_input_engine_tick(&raw, &out, 10005U); /* 3.0s -> enters wait_release */
+    cfw_input_get_status(&ist);
+    assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL);
+    cfw_input_engine_tick(&raw, &out, 13010U); /* 6.0s -> clears all macros */
+    cfw_input_get_status(&ist);
+    assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
+    assert(cfw_cfg_get()->macro[0].enabled == 0U && cfw_cfg_get()->macro[0].step_count == 0U);
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 13030U);
+
+    printf("[PASS] M3.1 Input Engine, Stock 0.22 Combos & Full Mobapad App BLE kr Pipeline (v1.00)\n");
+}
+
+static void test_m32_led_cascade_and_strip(void)
+{
+    hw_led_init(96U);
+    hw_led_input_t li;
+    memset(&li, 0, sizeof(li));
+    li.mode          = (uint8_t)HW_LED_MODE_SWITCH1;
+    li.connected     = 1U;
+    li.host_led_mask = 0x01U;
+
+    /* Tier 9: Macro recording -> Solid Purple #FF00FF */
+    li.macro_rec_active = 1U;
+    hw_led_tick(3000U, &li);
+    hw_led_status_t ls;
+    hw_led_get_status(&ls);
+    assert(ls.active_tier == 9U && ls.cur_r == 0xFFU && ls.cur_g == 0x00U && ls.cur_b == 0xFFU);
+
+    /* Tier 4 overrides Tier 9: IMU calibration -> Cyan */
+    li.imu_cal_active = 1U;
+    hw_led_tick(3050U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.active_tier == 4U && ls.cur_r == 0x00U && ls.cur_g == 0xFFU && ls.cur_b == 0xFFU);
+
+    /* Tier 3 overrides Tier 4: Stick calibration -> Yellow */
+    li.stick_cal_active = 1U;
+    hw_led_tick(3100U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.active_tier == 3U && ls.cur_r == 0xFFU && ls.cur_g == 0xFFU && ls.cur_b == 0x00U);
+    assert(ls.strip_tx_cnt == 0U); /* Undocked -> zero PA8 strip traffic! */
+
+    /* Docked -> PA8 5-LED spectrum shifts 15 GRB bytes */
+    li.docked = 1U;
+    hw_led_tick(3150U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.strip_active == 1U && ls.strip_tx_cnt == 1U);
+
+    /* Tier 12 Disconnected: LOGO blinks 2.0 Hz when pairing (5 ticks on / 5 ticks off) */
+    hw_led_init(96U);
+    memset(&li, 0, sizeof(li));
+    li.mode      = (uint8_t)HW_LED_MODE_XBOX360;
+    li.connected = 0U;
+    li.pairing   = 1U;
+    hw_led_tick(4000U, &li); /* tick 1 -> (1/5)&1 == 0 -> Xbox Green ON */
+    hw_led_get_status(&ls);
+    assert(ls.cur_g == 0xB0U && ls.cur_r == 0x00U && ls.cur_b == 0x00U);
+    for (uint32_t k = 0U; k < 4U; k++) hw_led_tick(4050U + k * 50U, &li); /* tick 5 -> (5/5)&1 == 1 -> OFF */
+    hw_led_get_status(&ls);
+    assert(ls.cur_r == 0x00U && ls.cur_g == 0x00U && ls.cur_b == 0x00U);
+
+    /* Switch mode disconnected blink also toggles crisp color <-> OFF */
+    hw_led_init(96U);
+    memset(&li, 0, sizeof(li));
+    li.mode      = (uint8_t)HW_LED_MODE_SWITCH1;
+    li.connected = 0U;
+    li.pairing   = 1U;
+    hw_led_tick(4500U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.cur_r == 0x00U && ls.cur_g == 0x30U && ls.cur_b == 0xF0U);
+    for (uint32_t k = 0U; k < 4U; k++) hw_led_tick(4550U + k * 50U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.cur_r == 0x00U && ls.cur_g == 0x00U && ls.cur_b == 0x00U);
+
+    printf("[PASS] M3.2 12-Tier LED Priority Cascade, Disconnected Blink & PA8 Strip\n");
+}
+
+static void test_m33_nfc_and_switch_0x31(void)
+{
+    /* Verify exact CRC-8-SMBUS vector from Switch Subcmd 0x21 spec -> 0x62! */
+    uint8_t v21[33];
+    memset(v21, 0, sizeof(v21));
+    v21[0] = 0x01U; v21[2] = 0xFFU; v21[4] = 0x03U; v21[6] = 0x05U; v21[7] = 0x06U;
+    assert(switch1_crc8_smbus(v21, 33U) == 0x62U);
+
+    /* Enable Virtual NTAG215 Amiibo tag & drive full Switch 0x31 handshake */
+    uint8_t custom_540[HW_NFC_NTAG215_BYTES];
+    for (uint32_t i = 0U; i < HW_NFC_NTAG215_BYTES; i++) {
+        custom_540[i] = (uint8_t)((i * 7U + 0x3DU) & 0xFFU);
+    }
+    static const uint8_t test_uid[7] = { 0x04U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x80U };
+    hw_nfc_set_virtual_tag(1, test_uid, custom_540);
+
+    switch1_proto_t sw;
+    memset(&sw, 0, sizeof(sw));
+    switch1_proto_init(&sw, 1U);
+
+    gp_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.dpad = 8U; st.battery_pct = 90U;
+    uint8_t rep21[64];
+
+    /* 1) Subcmd 0x03 -> mode 0x31 */
+    uint8_t cmd_mode31[12] = { 0x01U, 0U, 0,0,0,0,0,0,0,0, 0x03U, 0x31U };
+    assert(switch1_proto_handle_output(&sw, &st, cmd_mode31, 12U, rep21, 64U) == 1);
+    assert(sw.report_mode == 0x31U);
+
+    /* 2) Subcmd 0x22 -> Resume MCU (1) */
+    uint8_t cmd_mcu_on[12] = { 0x01U, 1U, 0,0,0,0,0,0,0,0, 0x22U, 0x01U };
+    assert(switch1_proto_handle_output(&sw, &st, cmd_mcu_on, 12U, rep21, 64U) == 1);
+
+    /* 3) Subcmd 0x21 -> Set MCU NFC mode (0x04) & verify CRC8==0x62 on standby query */
+    uint8_t cmd_21_stby[14] = { 0x01U, 2U, 0,0,0,0,0,0,0,0, 0x21U, 0x21U, 0x00U, 0x00U };
+    assert(switch1_proto_handle_output(&sw, &st, cmd_21_stby, 14U, rep21, 64U) == 1);
+    assert(rep21[13] == 0xA0U && rep21[14] == 0x21U && rep21[48] == 0x62U);
+
+    uint8_t cmd_21_nfc[14] = { 0x01U, 3U, 0,0,0,0,0,0,0,0, 0x21U, 0x21U, 0x00U, 0x04U };
+    assert(switch1_proto_handle_output(&sw, &st, cmd_21_nfc, 14U, rep21, 64U) == 1);
+
+    /* 4) Output 0x11: StartPolling (02 01) -> 0x31 reports 0x2A state 0x09 + header@11 + 7B UID@16! */
+    uint8_t out11_poll[13] = { 0x11U, 4U, 0,0,0,0,0,0,0,0, 0x02U, 0x01U, 0x01U };
+    (void)switch1_proto_handle_output(&sw, &st, out11_poll, 13U, rep21, 64U);
+
+    uint8_t in31[SWITCH1_REPORT31_LEN];
+    switch1_proto_build_report31(&sw, &st, in31, 5000U);
+    assert(in31[0] == 0x31U && in31[49] == 0x2AU && in31[49 + 7] == 0x09U);
+    assert(in31[49 + 8] == 0x00U && in31[49 + 9] == 0x00U && in31[49 + 10] == 0x00U);
+    assert(in31[49 + 11] == 0x01U && in31[49 + 12] == 0x01U && in31[49 + 13] == 0x02U
+           && in31[49 + 14] == 0x00U && in31[49 + 15] == 0x07U);
+    assert(memcmp(&in31[49 + 16], test_uid, 7U) == 0);
+    assert(in31[361] == switch1_crc8_smbus(&in31[49], 312U));
+
+    /* 5a) Output 0x11: Single-block read (page 0..0 = 4B) -> single final 0x3A with len 0x0840! */
+    uint8_t out11_rd1[35];
+    memset(out11_rd1, 0, sizeof(out11_rd1));
+    out11_rd1[0] = 0x11U; out11_rd1[10] = 0x02U; out11_rd1[11] = 0x06U;
+    out11_rd1[26] = 0x01U; out11_rd1[27] = 0x00U; out11_rd1[28] = 0x00U;
+    (void)switch1_proto_handle_output(&sw, &st, out11_rd1, sizeof(out11_rd1), rep21, 64U);
+    /* Verify intervening 02 04 status poll does NOT overwrite queued 02 06 read! */
+    uint8_t out11_stat[13] = { 0x11U, 6U, 0,0,0,0,0,0,0,0, 0x02U, 0x04U, 0x01U };
+    (void)switch1_proto_handle_output(&sw, &st, out11_stat, sizeof(out11_stat), rep21, 64U);
+    for (uint32_t r = 0U; r < 3U; r++) {
+        switch1_proto_build_report31(&sw, &st, in31, 5010U + r * 16U);
+        assert(in31[49] == 0x3AU && in31[49 + 3] == 0x01U
+               && in31[49 + 5] == 0x08U && in31[49 + 6] == 0x40U);
+        assert(in31[49 + 26] == 0xA5U && in31[49 + 58] == 0x01U);
+        assert(memcmp(&in31[49 + 67], &custom_540[0], 4U) == 0);
+        assert(in31[361] == switch1_crc8_smbus(&in31[49], 312U));
+    }
+
+    /* 5b) Output 0x11: Full 2-block ReadAllData (00..3B + 3C..86 = 540B) -> Frag 1 (01 31) + Frag 2 (09 27)! */
+    uint8_t out11_read[35];
+    memset(out11_read, 0, sizeof(out11_read));
+    out11_read[0] = 0x11U; out11_read[10] = 0x02U; out11_read[11] = 0x06U;
+    out11_read[26] = 0x02U; out11_read[27] = 0x00U; out11_read[28] = 0x3BU;
+    out11_read[29] = 0x3CU; out11_read[30] = 0x86U;
+    (void)switch1_proto_handle_output(&sw, &st, out11_read, sizeof(out11_read), rep21, 64U);
+
+    uint8_t rx_540[HW_NFC_NTAG215_BYTES];
+    for (uint32_t r = 0U; r < 3U; r++) {
+        switch1_proto_build_report31(&sw, &st, in31, 5100U + r * 16U);
+        assert(in31[49] == 0x3AU && in31[49 + 3] == 0x01U
+               && in31[49 + 5] == 0x01U && in31[49 + 6] == 0x31U);
+        assert(in31[49 + 22] == 0x00U && in31[49 + 26] == 0xA5U && in31[49 + 58] == 0x02U);
+        assert(in31[361] == switch1_crc8_smbus(&in31[49], 312U));
+    }
+    memcpy(&rx_540[0], &in31[49 + 67], 245U);
+
+    for (uint32_t r = 0U; r < 3U; r++) {
+        switch1_proto_build_report31(&sw, &st, in31, 5160U + r * 16U);
+        assert(in31[49] == 0x3AU && in31[49 + 3] == 0x02U
+               && in31[49 + 5] == 0x09U && in31[49 + 6] == 0x27U);
+        assert(in31[361] == switch1_crc8_smbus(&in31[49], 312U));
+    }
+    memcpy(&rx_540[245], &in31[49 + 7], 295U);
+
+    assert(memcmp(rx_540, custom_540, HW_NFC_NTAG215_BYTES) == 0);
+    printf("[PASS] M3.3 Switch 0x31 362B 1/2-Fragment 540B Amiibo Pipeline & CRC8-SMBUS\n");
+}
+
+static void test_m34_safe_ota_and_bank_b_protection(const char *enc_path, const char *banka_path)
+{
+    memset(g_mock_flash, 0x5AU, sizeof(g_mock_flash));
+
+    /* 1. Verify hard address guard rejects ALL forbidden regions & active Bank-A XIP */
+    assert(cfw_ota_addr_is_permitted(0x000000U, 4096U, 0x07C020U) == 0); /* UBOOT */
+    assert(cfw_ota_addr_is_permitted(0x07C000U, 4096U, 0x07C020U) == 0); /* Bank B! */
+    assert(cfw_ota_addr_is_permitted(0x07B000U, 8192U, 0x07C020U) == 0); /* Spill into Bank B! */
+    assert(cfw_ota_addr_is_permitted(0x0F5000U, 4096U, 0x07C020U) == 0); /* Stock VM */
+    assert(cfw_ota_addr_is_permitted(0x0FF000U, 4096U, 0x07C020U) == 0); /* key_mac */
+    assert(cfw_ota_addr_is_permitted(0x003000U, 4096U, 0x003020U) == 0); /* Active Bank-A XIP! */
+
+    /* When running in Bank A (0x003020), cfw_ota_begin MUST refuse with 0x03 */
+    cfw_ota_init(0x003020U);
+    assert(cfw_ota_begin(4096U, 0x1234U) == (uint8_t)CFW_OTA_ERR_ACTIVE_BANK_PROTECTED);
+
+    /* 2. Simulate running from Bank B (seq=2 @ 0x07C000) and streaming REAL M3.4 .enc.bin! */
+    FILE *fe = fopen(enc_path, "rb");
+    FILE *fb = fopen(banka_path, "rb");
+    assert(fe != NULL && fb != NULL);
+    fseek(fe, 0, SEEK_END); uint32_t enc_len = (uint32_t)ftell(fe); fseek(fe, 0, SEEK_SET);
+    fseek(fb, 0, SEEK_END); uint32_t bnk_len = (uint32_t)ftell(fb); fseek(fb, 0, SEEK_SET);
+    assert(bnk_len == enc_len + 32U);
+
+    uint8_t *enc_buf = (uint8_t *)malloc(enc_len);
+    uint8_t *bnk_buf = (uint8_t *)malloc(bnk_len);
+    assert(fread(enc_buf, 1, enc_len, fe) == enc_len);
+    assert(fread(bnk_buf, 1, bnk_len, fb) == bnk_len);
+    fclose(fe);
+    fclose(fb);
+
+    /* Plant Stock Bank B header (seq=2) at 0x07C000, then snapshot Bank B to verify 0 touches */
+    uint8_t bank_b_hdr[32];
+    cfw_ota_build_bank_header(0xBEEFU, 0x5B000U, 2U, bank_b_hdr);
+    memcpy(&g_mock_flash[CFW_OTA_BANK_B_HDR_ADDR], bank_b_hdr, 32U);
+    uint8_t bank_b_copy[32];
+    memcpy(bank_b_copy, &g_mock_flash[CFW_OTA_BANK_B_HDR_ADDR], 32U);
+
+    cfw_ota_init(0x07C020U);
+    uint16_t exp_crc = chip_crc16(enc_buf, enc_len);
+    assert(cfw_ota_begin(enc_len, exp_crc) == (uint8_t)CFW_OTA_OK);
+
+    /* Stream in 20B BLE FF12-sized chunks */
+    uint32_t pos = 0U;
+    while (pos < enc_len) {
+        uint16_t clen = ((enc_len - pos) > 20U) ? 20U : (uint16_t)(enc_len - pos);
+        uint8_t  ack = 0U;
+        uint32_t woff = 0U;
+        assert(cfw_ota_write_chunk(&enc_buf[pos], clen, &ack, &woff) == (uint8_t)CFW_OTA_OK);
+        pos += clen;
+    }
+
+    /* Before finalize(), 0x003000..0x00301F MUST still be 0xFF (unbootable safety invariant!) */
+    for (uint32_t i = 0U; i < 32U; i++) {
+        assert(g_mock_flash[CFW_OTA_BANK_A_HDR_ADDR + i] == 0xFFU);
+    }
+
+    /* Finalize verifies full readback CRC-16 and writes seq=3 0xFE7F header @ 0x003000! */
+    assert(cfw_ota_finalize() == (uint8_t)CFW_OTA_OK);
+
+    /* Written Bank A (32B header + ENC) must match pack_chitu.py _bankA.bin BYTE-FOR-BYTE! */
+    assert(memcmp(&g_mock_flash[CFW_OTA_BANK_A_HDR_ADDR], bnk_buf, bnk_len) == 0);
+    /* Bank B header & entire Bank B region must be 100% untouched! */
+    assert(memcmp(&g_mock_flash[CFW_OTA_BANK_B_HDR_ADDR], bank_b_copy, 32U) == 0);
+    for (uint32_t a = 0x07C020U; a < 0x0D8000U; a++) assert(g_mock_flash[a] == 0x5AU);
+
+    free(enc_buf);
+    free(bnk_buf);
+    printf("[PASS] M3.4 Safe OTA (Bank-B Guard + 192B Preflight + Bit-Exact _bankA.bin Match)\n");
+}
+
+static void test_dual_edr_bond_and_xbox_02e0(void)
+{
+    /* 1. Dual-profile bt_bond_store: independent Switch (is_xbox=0) & Xbox (is_xbox=1) EDR MACs */
+    memset(g_mock_flash, 0xC3U, sizeof(g_mock_flash));
+    bt_bond_slot_t slots[BT_BOND_MAX_SLOTS];
+    memset(slots, 0, sizeof(slots));
+    assert(bt_bond_store_init(slots, BT_BOND_MAX_SLOTS) == 0);
+
+    const uint8_t sw_mac[6] = { 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U };
+    const uint8_t xb_mac[6] = { 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU, 0x01U };
+    assert(bt_bond_store_set_last_edr_ex(0U, sw_mac) == 1);
+    assert(bt_bond_store_set_last_edr_ex(1U, xb_mac) == 1);
+    slots[0].id = 15U; slots[0].len = 4U; slots[0].data[0] = 0x55U;
+    assert(bt_bond_store_save(slots, BT_BOND_MAX_SLOTS) == 0);
+    assert_sacred_regions_untouched(0xC3U);
+
+    memset(slots, 0, sizeof(slots));
+    assert(bt_bond_store_init(slots, BT_BOND_MAX_SLOTS) == 0);
+    uint8_t out_sw[6] = {0}, out_xb[6] = {0};
+    assert(bt_bond_store_get_last_edr_ex(0U, out_sw) == 1 && memcmp(out_sw, sw_mac, 6U) == 0);
+    assert(bt_bond_store_get_last_edr_ex(1U, out_xb) == 1 && memcmp(out_xb, xb_mac, 6U) == 0);
+
+    /* Clearing Xbox EDR bond leaves Switch EDR bond intact */
+    bt_bond_store_clear_last_edr_ex(1U);
+    assert(bt_bond_store_save(slots, BT_BOND_MAX_SLOTS) == 0);
+    assert(bt_bond_store_init(slots, BT_BOND_MAX_SLOTS) == 0);
+    assert(bt_bond_store_get_last_edr_ex(0U, out_sw) == 1 && memcmp(out_sw, sw_mac, 6U) == 0);
+    assert(bt_bond_store_get_last_edr_ex(1U, out_xb) == 0);
+
+    /* 2. Classic BT Xbox Wireless Controller (045E:02E0) SDP & HID Reports */
+    uint16_t hid_len = 0U, pnp_len = 0U;
+    const uint8_t *hid_rec = bt_edr_xbox_get_sdp_hid_record(&hid_len);
+    const uint8_t *pnp_rec = bt_edr_xbox_get_sdp_pnp_record(&pnp_len);
+    assert(hid_rec != NULL && hid_len == 548U);
+    assert(hid_rec[0] == 0x36U && (((uint16_t)hid_rec[1] << 8) | hid_rec[2]) + 5U == hid_len);
+    assert(pnp_rec != NULL && pnp_len == 72U);
+    assert(pnp_rec[0] == 0x36U && (((uint16_t)pnp_rec[1] << 8) | pnp_rec[2]) + 5U == pnp_len);
+    /* PnP VID=0x045E, PID=0x02E0 (consistent across all SDP queries) */
+    assert(pnp_rec[45] == 0x04U && pnp_rec[46] == 0x5EU && pnp_rec[51] == 0x02U && pnp_rec[52] == 0xE0U);
+
+    gp_state_t gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.lx = 0; gs.ly = 32767; gs.rx = -32768; gs.ry = -32768;
+    gs.lt = 1023U; gs.rt = 512U; gs.dpad = 2U; /* Right -> Hat=3 */
+    gs.buttons = GP_BTN_B | GP_BTN_X | GP_BTN_L | GP_BTN_PLUS | GP_BTN_RS | GP_BTN_HOME;
+
+    uint8_t rpt1[BT_EDR_XBOX_RPT1_PKT_LEN];
+    bt_edr_xbox_build_rpt1(&gs, rpt1);
+    assert(rpt1[0] == 0xA1U && rpt1[1] == 0x01U);
+    assert(((uint16_t)rpt1[2] | ((uint16_t)rpt1[3] << 8)) == 32768U); /* Center LX */
+    assert(((uint16_t)rpt1[4] | ((uint16_t)rpt1[5] << 8)) == 0U);     /* Stick Up -> HID Y=0 */
+    assert(((uint16_t)rpt1[6] | ((uint16_t)rpt1[7] << 8)) == 0U);     /* Left RX -> 0 */
+    assert(((uint16_t)rpt1[8] | ((uint16_t)rpt1[9] << 8)) == 65535U); /* Stick Down -> HID Y=65535 */
+    assert(((uint16_t)rpt1[10] | ((uint16_t)rpt1[11] << 8)) == 1023U);
+    assert(((uint16_t)rpt1[12] | ((uint16_t)rpt1[13] << 8)) == 512U);
+    assert(rpt1[14] == 3U);
+    uint16_t b10 = (uint16_t)rpt1[15] | ((uint16_t)rpt1[16] << 8);
+    /* A(bit0=GP_BTN_B), Y(bit3=GP_BTN_X), LB(bit4), Menu(bit7), RS(bit9) */
+    assert(b10 == ((1U << 0) | (1U << 3) | (1U << 4) | (1U << 7) | (1U << 9)));
+
+    uint8_t rpt2[BT_EDR_XBOX_RPT2_PKT_LEN], rpt4[BT_EDR_XBOX_RPT4_PKT_LEN];
+    bt_edr_xbox_build_rpt2_guide(&gs, rpt2);
+    assert(rpt2[0] == 0xA1U && rpt2[1] == 0x02U && rpt2[2] == 0x01U);
+    bt_edr_xbox_build_rpt4_battery(85U, 1U, rpt4);
+    assert(rpt4[0] == 0xA1U && rpt4[1] == 0x04U && rpt4[2] == 0x9BU);
+    bt_edr_xbox_build_rpt4_battery(85U, 0U, rpt4);
+    assert(rpt4[0] == 0xA1U && rpt4[1] == 0x04U && rpt4[2] == 0x8BU);
+
+    uint8_t out_rumble[10] = { 0xA2U, 0x03U, 0x03U, 0U, 0U, 100U, 50U, 25U, 0U, 1U };
+    uint8_t rl = 0U, rr = 0U, rlt = 0U, rrt = 0U;
+    uint32_t rdur = 0U;
+    assert(bt_edr_xbox_parse_output(out_rumble, 10U, &rl, &rr, &rlt, &rrt, &rdur) == 1);
+    assert(rl == 255U && rr >= 127U && rlt == 0U && rrt == 0U && rdur == 500U);
+
+    /* Control-channel SET_REPORT (0x52) must also parse identically */
+    uint8_t out_rumble_ctrl[10] = { 0x52U, 0x03U, 0x03U, 0U, 0U, 50U, 100U, 10U, 0U, 1U };
+    assert(bt_edr_xbox_parse_output(out_rumble_ctrl, 10U, &rl, &rr, &rlt, &rrt, &rdur) == 1);
+    assert(rl >= 127U && rr == 255U && rdur == 200U);
+
+    printf("[PASS] Dual-Profile Bond Store & Classic BT Xbox 045E:02E0 SDP/HID Reports\n");
+}
+
+static void test_stock022_parity_extensions(void)
+{
+    /* 1. Dynamic poll_rate_hz via 0x84/08 & 0x84/09 + consume_poll_rate handoff */
+    bt_ble_kr_on_connect(0x0040U);
+    uint8_t ccc_on[2] = { 0x01U, 0x00U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0, 0, ccc_on, 2U);
+    uint16_t polled_hz = 0U;
+    (void)bt_ble_kr_consume_poll_rate(&polled_hz);
+
+    uint8_t set_500[7] = { 0x07U, 0x84U, 0x08U, 0x03U, 0x01U, 0xF4U, 0x31U }; /* 500 Hz */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0, 0, set_500, sizeof(set_500));
+    assert(bt_ble_kr_consume_poll_rate(&polled_hz) == 1 && polled_hz == 500U);
+    assert(bt_ble_kr_consume_poll_rate(&polled_hz) == 0);
+    uint8_t set_1000[7] = { 0x07U, 0x84U, 0x08U, 0x03U, 0x03U, 0xE8U, 0x32U }; /* 1000 Hz */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0, 0, set_1000, sizeof(set_1000));
+    assert(bt_ble_kr_consume_poll_rate(&polled_hz) == 1 && polled_hz == 1000U);
+
+    /* 2. Switch Subcmd 0x38 Set HOME Light -> home_led_on toggle & reset clear */
+    switch1_proto_t sw;
+    switch1_proto_init(&sw, 1U);
+    assert(sw.home_led_on == 0U);
+    gp_state_t gs;
+    memset(&gs, 0, sizeof(gs));
+    uint8_t cmd38_on[16]  = { 0x01U, 0,0,0,0,0,0,0,0,0, 0x38U, 0x01U, 0xF0U, 0xF0U, 0x00U, 0x00U };
+    uint8_t cmd38_off[16] = { 0x01U, 0,0,0,0,0,0,0,0,0, 0x38U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U };
+    uint8_t rep[64];
+    assert(switch1_proto_handle_output(&sw, &gs, cmd38_on, sizeof(cmd38_on), rep, sizeof(rep)) == 1);
+    assert(rep[13] == 0x80U && rep[14] == 0x38U && sw.home_led_on == 1U);
+    assert(switch1_proto_handle_output(&sw, &gs, cmd38_off, sizeof(cmd38_off), rep, sizeof(rep)) == 1);
+    assert(sw.home_led_on == 0U);
+    assert(switch1_proto_handle_output(&sw, &gs, cmd38_on, sizeof(cmd38_on), rep, sizeof(rep)) == 1);
+    assert(sw.home_led_on == 1U);
+    switch1_proto_init(&sw, 1U);
+    assert(sw.home_led_on == 0U);
+
+    /* 3. Unsolicited BLE push events: 0x43 (IMU cal), 0x57 (Stick cal), 0x31 (Battery/Charge) */
+    g_cap_cnt = 0U;
+    uint8_t cal_imu_start[5] = { 0x05U, 0x41U, 0x01U, 0x00U, 0x40U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0, 0, cal_imu_start, sizeof(cal_imu_start));
+    kr_cal_cmd_t cc = KR_CAL_CMD_NONE;
+    assert(bt_ble_kr_consume_cal_cmd(&cc) == 1 && cc == KR_CAL_IMU_START);
+    g_cap_cnt = 0U;
+    bt_ble_kr_notify_imu_cal_done(1);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 6U
+           && g_cap_pkts[0].data[1] == 0x43U && g_cap_pkts[0].data[2] == 0x01U
+           && g_cap_pkts[0].data[4] == 0x01U);
+
+    uint8_t cal_stk_start[5] = { 0x05U, 0x41U, 0x02U, 0x00U, 0x41U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0, 0, cal_stk_start, sizeof(cal_stk_start));
+    assert(bt_ble_kr_consume_cal_cmd(&cc) == 1 && cc == KR_CAL_STICK_START);
+    g_cap_cnt = 0U;
+    bt_ble_kr_notify_stick_cal_done(1);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 7U
+           && g_cap_pkts[0].data[1] == 0x57U && g_cap_pkts[0].data[2] == 0x02U
+           && g_cap_pkts[0].data[4] == 0x01U);
+
+    /* Battery push: initial connect seeds baseline silently (no mid-handshake 0x31!),
+     * small 2% drift suppressed -> >=5% drop or charge edge pushes */
+    g_cap_cnt = 0U;
+    bt_ble_kr_set_battery(80U, 0U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 0U);
+    bt_ble_kr_set_battery(78U, 0U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 0U);
+    bt_ble_kr_set_battery(75U, 0U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x31U && g_cap_pkts[0].data[5] == 75U);
+    g_cap_cnt = 0U;
+    bt_ble_kr_set_battery(75U, 1U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x31U && g_cap_pkts[0].data[3] == 1U);
+
+    /* 4. Bidirectional USB `kr` tunnel (works with BLE completely disconnected!) */
+    bt_ble_kr_on_disconnect();
+    bt_ble_kr_reset_usb_tunnel();
+    uint8_t usb_q84[5] = { 0x05U, 0x84U, 0x01U, 0x01U, 0x77U };
+    bt_ble_kr_process_usb_packet(usb_q84, sizeof(usb_q84));
+    uint8_t ursp[20];
+    uint8_t ulen = 0U;
+    assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1);
+    assert(ulen == 18U && ursp[1] == 0x84U && ursp[2] == 0x01U && ursp[17] == 0x77U);
+    assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 0);
+
+    /* Multi-chunk 11-page 0x77/08 profile dump over USB `kr` tunnel */
+    uint8_t usb_q77[5] = { 0x05U, 0x77U, 0x08U, 0x01U, 0x88U };
+    bt_ble_kr_process_usb_packet(usb_q77, sizeof(usb_q77));
+    uint32_t usb_pages = 0U;
+    while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+        assert(ulen >= 6U && ursp[1] == 0x77U && ursp[2] == 0x08U);
+        usb_pages++;
+    }
+    assert(usb_pages == 11U);
+    bt_ble_kr_reset_usb_tunnel();
+
+    /* 5. Stock 0.22 per-chip IMU PCB orientation normalization (chip_id 1/13/19/21/22) */
+    {
+        int16_t s1[6]  = { 100, -200, 4096, 10, -20, 30 };
+        hw_imu_normalize_axes(1U, s1);   /* LSM330TR: ax'=-ay, ay'=ax, gx'=-gy, gy'=gx */
+        assert(s1[0] == 200 && s1[1] == 100 && s1[2] == 4096
+               && s1[3] == 20 && s1[4] == 10 && s1[5] == 30);
+
+        int16_t s13[6] = { -32768, -32768, 4096, 50, -32768, -60 };
+        hw_imu_normalize_axes(13U, s13); /* BMI160: saturates -(-32768) -> 32767 */
+        assert(s13[0] == 32767 && s13[1] == -32768 && s13[2] == 4096
+               && s13[3] == 32767 && s13[4] == 50 && s13[5] == -60);
+
+        int16_t s19[6] = { 100, -200, 4096, 10, -20, 30 };
+        hw_imu_normalize_axes(19U, s19); /* LSM6DS0: ax'=ay, ay'=-ax, gx'=gy, gy'=-gx */
+        assert(s19[0] == -200 && s19[1] == -100 && s19[2] == 4096
+               && s19[3] == -20 && s19[4] == -10 && s19[5] == 30);
+
+        int16_t s21[6] = { 100, -200, 4096, 10, -20, 30 };
+        hw_imu_normalize_axes(21U, s21); /* LSM6DSV16: swap accel X <-> Z */
+        assert(s21[0] == 4096 && s21[1] == -200 && s21[2] == 100
+               && s21[3] == 10 && s21[4] == -20 && s21[5] == 30);
+
+        int16_t s22[6] = { 100, -200, 4096, 10, -20, 30 };
+        hw_imu_normalize_axes(22U, s22); /* SC7I22: identity */
+        assert(s22[0] == 100 && s22[1] == -200 && s22[2] == 4096
+               && s22[3] == 10 && s22[4] == -20 && s22[5] == 30);
+
+        /* 22-chip gyro sensitivity scaling to Switch Pro standard 14.2857 LSB/dps */
+        assert(hw_imu_scale_gyro(14U, 1000) == 901);   /* QMI8658:  1000 * 230 / 255 = 901 */
+        assert(hw_imu_scale_gyro(13U, 1000) == 878);   /* BMI160:   1000 * 224 / 255 = 878 */
+        assert(hw_imu_scale_gyro(16U, 1000) == 996);   /* LSM6DS3:  1000 * 254 / 255 = 996 */
+        assert(hw_imu_scale_gyro(2U, -1000) == -886);  /* ICM20600: -1000 * 226 / 255 = -886 */
+
+        /* 90-deg CCW Switch Pro 0x30 IMU frame & 0x8026 user IMU cal */
+        switch1_proto_t sw_imu;
+        memset(&sw_imu, 0, sizeof(sw_imu));
+        switch1_proto_init(&sw_imu, 0U);
+        sw_imu.imu_enabled = 1U;
+
+        gp_state_t gst;
+        memset(&gst, 0, sizeof(gst));
+        gst.imu_seq     = 42U;
+        gst.imu_ring[0] = (gp_imu_sample_t){  100,  200, 4096,  300, -400,  500 };
+        gst.imu_ring[1] = (gp_imu_sample_t){ -150,  250, 4090, -350,  450, -550 };
+        gst.imu_ring[2] = (gp_imu_sample_t){ -32768, 0,  4096, -32768, 10,   20 };
+
+        uint8_t r30[SWITCH1_REPORT30_LEN];
+        switch1_proto_build_report30(&sw_imu, &gst, r30, sizeof(r30));
+        assert(r30[0] == 0x30U && r30[1] == 42U);
+        /* Sample 0: sw_ax=+ay(200), sw_ay=-ax(-100), sw_az=+az(4096), sw_gx=+gy(-400), sw_gy=-gx(-300), sw_gz=+gz(500) */
+        assert((int16_t)(r30[13] | (r30[14] << 8)) ==  200);
+        assert((int16_t)(r30[15] | (r30[16] << 8)) == -100);
+        assert((int16_t)(r30[17] | (r30[18] << 8)) ==  4096);
+        assert((int16_t)(r30[19] | (r30[20] << 8)) == -400);
+        assert((int16_t)(r30[21] | (r30[22] << 8)) == -300);
+        assert((int16_t)(r30[23] | (r30[24] << 8)) ==  500);
+        /* Sample 2 saturation guard: -(-32768) -> +32767 */
+        assert((int16_t)(r30[39] | (r30[40] << 8)) == 32767);
+        assert((int16_t)(r30[45] | (r30[46] << 8)) == 32767);
+
+        /* Switch System Settings user IMU cal @0x8026: default FF..FF -> writable via Subcmd 0x11 */
+        uint8_t rd_8026[16] = { 0x01U, 1U, 0,0,0,0,0,0,0,0, 0x10U, 0x26U, 0x80U, 0x00U, 0x00U, 26U };
+        uint8_t ack21[64];
+        assert(switch1_proto_handle_output(&sw_imu, &gst, rd_8026, 16U, ack21, 64U) == 1);
+        assert(ack21[13] == 0x90U && ack21[14] == 0x10U && ack21[20] == 0xFFU && ack21[21] == 0xFFU);
+
+        uint8_t wr_8026[20] = { 0x01U, 2U, 0,0,0,0,0,0,0,0, 0x11U, 0x26U, 0x80U, 0x00U, 0x00U, 4U,
+                                0xB2U, 0xA1U, 0x12U, 0x34U };
+        assert(switch1_proto_handle_output(&sw_imu, &gst, wr_8026, 20U, ack21, 64U) == 1);
+        assert(switch1_proto_handle_output(&sw_imu, &gst, rd_8026, 16U, ack21, 64U) == 1);
+        assert(ack21[20] == 0xB2U && ack21[21] == 0xA1U && ack21[22] == 0x12U && ack21[23] == 0x34U);
+
+        /* Zero-initialized .bss switch1_proto_t must NEVER trigger phantom Subcmd 0x06 HCI sleep */
+        switch1_proto_t sw_bss;
+        memset(&sw_bss, 0, sizeof(sw_bss));
+        uint8_t hci_req = 0xAAU;
+        assert(switch1_proto_consume_hci_state(&sw_bss, &hci_req) == 0);
+        assert(hci_req == 0xAAU);
+        uint8_t sub06_sleep[12] = { 0x01U, 3U, 0,0,0,0,0,0,0,0, 0x06U, 0x00U };
+        assert(switch1_proto_handle_output(&sw_bss, &gst, sub06_sleep, 12U, ack21, 64U) == 1);
+        assert(ack21[13] == 0x80U && ack21[14] == 0x06U);
+        assert(switch1_proto_consume_hci_state(&sw_bss, &hci_req) == 1 && hci_req == 0x00U);
+        assert(switch1_proto_consume_hci_state(&sw_bss, &hci_req) == 0);
+    }
+
+    printf("[PASS] Stock 0.22 Parity (1000Hz Poll, Switch 0x38 HOME LED, 0x43/0x57/0x31 Push, USB kr Tunnel, IMU Axis Norm)\n");
+}
+
+static void test_charging_dock_022_parity(void)
+{
+    /* 1. PA0 GPIO hardware config: floating digital input (DIE=1, DIR=1, PU=0, PD=0) */
+    memset(&g_mock_porta, 0, sizeof(g_mock_porta));
+    memset(&g_mock_portb, 0, sizeof(g_mock_portb));
+    g_mock_porta.PU = 1U;
+    g_mock_porta.PD = 1U;
+    hw_input_init();
+    assert((g_mock_porta.DIE & 1U) == 1U && (g_mock_porta.DIR & 1U) == 1U);
+    assert((g_mock_porta.PU  & 1U) == 0U && (g_mock_porta.PD  & 1U) == 0U);
+
+    /* 2. Mobapad `kr` 0x84/0A (SetChargingDockReq) & 0x84/0B (Query) & 0x55:
+     *    0x01 = ON; 0x02 (App OFF) & 0x00 MUST BOTH disable dock_wake! */
+    cfw_cfg_reset_defaults(0);
+    bt_ble_kr_sync_from_cfg();
+    bt_ble_kr_on_connect(0x0040U);
+    uint8_t ccc_on[2] = { 0x01U, 0x00U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+    g_cap_cnt = 0U;
+    uint8_t dock_off2[6] = { 0x06U, 0x84U, 0x0AU, 0x00U, 0x02U, 0x51U }; /* App OFF = 0x02 */
+    uint8_t dock_qry[5]  = { 0x05U, 0x84U, 0x0BU, 0x00U, 0x52U };
+    uint8_t q55[4]       = { 0x04U, 0x55U, 0x00U, 0x53U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, dock_off2, sizeof(dock_off2));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, dock_qry,  sizeof(dock_qry));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q55,       sizeof(q55));
+    assert(cfw_cfg_get()->dock_wake == 0U);
+    assert(g_cap_cnt == 3U);
+    assert(g_cap_pkts[1].data[1] == 0x84U && g_cap_pkts[1].data[2] == 0x0BU && g_cap_pkts[1].data[4] == 0x00U);
+    assert(g_cap_pkts[2].data[1] == 0x55U && g_cap_pkts[2].data[3] == 0x02U);
+
+    g_cap_cnt = 0U;
+    uint8_t dock_on[6] = { 0x06U, 0x84U, 0x0AU, 0x00U, 0x01U, 0x54U }; /* ON = 0x01 */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, dock_on,  sizeof(dock_on));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, dock_qry, sizeof(dock_qry));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q55,      sizeof(q55));
+    assert(cfw_cfg_get()->dock_wake == 1U);
+    assert(g_cap_pkts[1].data[4] == 0x01U && g_cap_pkts[2].data[3] == 0x01U);
+
+    uint8_t dock_off0[6] = { 0x06U, 0x84U, 0x0AU, 0x00U, 0x00U, 0x55U }; /* OFF = 0x00 */
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, dock_off0, sizeof(dock_off0));
+    assert(cfw_cfg_get()->dock_wake == 0U);
+
+    /* 3. Charging Dock Auto-Standby / Lift-Off Wake FSM */
+    hw_dock_t dk;
+    hw_dock_init(&dk, 0U);
+    hw_dock_in_t di = { .vbus_stable = 1U, .pa0_usb_vbus = 1U, .usb_active = 0U,
+                        .dock_wake_en = 1U, .is_off_switch = 0U };
+    /* USB-C cable (PA0=1) NEVER docks even after 1s */
+    assert(hw_dock_tick(&dk, 0U,    &di) == HW_DOCK_EV_NONE);
+    assert(hw_dock_tick(&dk, 1000U, &di) == HW_DOCK_EV_NONE);
+    assert(dk.docked == 0U && dk.dock_standby == 0U);
+
+    /* Active USB data session guard blocks false dock even if PA0=0 */
+    di.pa0_usb_vbus = 0U; di.usb_active = 1U;
+    assert(hw_dock_tick(&dk, 1200U, &di) == HW_DOCK_EV_NONE);
+    assert(hw_dock_tick(&dk, 1600U, &di) == HW_DOCK_EV_NONE);
+    assert(dk.docked == 0U && dk.dock_standby == 0U);
+
+    /* Seated on dock (PB5=1, PA0=0, !USB, dock_wake=1): debounces 200ms then enters standby */
+    di.usb_active = 0U;
+    assert(hw_dock_tick(&dk, 2000U, &di) == HW_DOCK_EV_NONE);
+    assert(hw_dock_tick(&dk, 2150U, &di) == HW_DOCK_EV_NONE);
+    assert(dk.docked == 0U);
+    assert(hw_dock_tick(&dk, 2200U, &di) == HW_DOCK_EV_ENTER_STANDBY);
+    assert(dk.docked == 1U && dk.dock_standby == 1U && dk.was_docked_active == 1U && dk.enter_cnt == 1U);
+    /* Steady on dock -> no repeated events */
+    assert(hw_dock_tick(&dk, 2500U, &di) == HW_DOCK_EV_NONE);
+
+    /* Lifted off dock in NS/PC mode (VBUS drops 1->0) -> instant LEAVE_WAKE + undocked */
+    di.vbus_stable = 0U;
+    assert(hw_dock_tick(&dk, 2700U, &di) == HW_DOCK_EV_LEAVE_WAKE);
+    assert(dk.docked == 0U && dk.dock_standby == 0U && dk.was_docked_active == 0U && dk.wake_cnt == 1U);
+
+    /* Seated on dock in OFF switch -> lifted off -> NO wake event (lets P33 sleep cleanly) */
+    di.vbus_stable = 1U; di.is_off_switch = 1U;
+    assert(hw_dock_tick(&dk, 3000U, &di) == HW_DOCK_EV_NONE);
+    assert(hw_dock_tick(&dk, 3200U, &di) == HW_DOCK_EV_ENTER_STANDBY);
+    di.vbus_stable = 0U;
+    assert(hw_dock_tick(&dk, 3400U, &di) == HW_DOCK_EV_NONE);
+    assert(dk.docked == 0U && dk.dock_standby == 0U && dk.wake_cnt == 1U);
+
+    /* Seated on dock with dock_wake=0 -> PA8 strip active (docked=1), NO standby */
+    di.vbus_stable = 1U; di.is_off_switch = 0U; di.dock_wake_en = 0U;
+    assert(hw_dock_tick(&dk, 4000U, &di) == HW_DOCK_EV_NONE);
+    assert(hw_dock_tick(&dk, 4200U, &di) == HW_DOCK_EV_NONE);
+    assert(dk.docked == 1U && dk.dock_standby == 0U);
+
+    /* Toggling dock_wake 0->1 then 1->0 while seated on dock */
+    di.dock_wake_en = 1U;
+    assert(hw_dock_tick(&dk, 4400U, &di) == HW_DOCK_EV_ENTER_STANDBY);
+    assert(dk.docked == 1U && dk.dock_standby == 1U);
+    di.dock_wake_en = 0U;
+    assert(hw_dock_tick(&dk, 4600U, &di) == HW_DOCK_EV_LEAVE_WAKE);
+    assert(dk.docked == 1U && dk.dock_standby == 0U && dk.wake_cnt == 2U);
+
+    /* 4. Dock-Standby Tier 6 LOGO (Red charging / OFF full) + PA8 Strip Modes 0..4 + Blank on Undock */
+    cfw_cfg_reset_defaults(0);
+    hw_led_init(96U);
+    hw_led_input_t li;
+    hw_led_status_t ls;
+    memset(&li, 0, sizeof(li));
+    li.mode         = (uint8_t)HW_LED_MODE_SWITCH1;
+    li.docked       = 1U;
+    li.dock_standby = 1U;
+    li.charging     = 1U;
+    li.charge_full  = 0U;
+
+    /* Mode 0: Solid Cyan (0x00, 0xC8, 0x64) @ 50% -> (0, 100, 50) across all 5 LEDs + Tier 6 Red LOGO */
+    uint8_t set_col[10] = { 0x0AU, 0x4EU, 0x01U, 0x06U, 0x00U, 0x00U, 0x00U, 0xC8U, 0x64U, 0x60U };
+    uint8_t set_eff[11] = { 0x0BU, 0x4FU, 0x01U, 0x06U, 0x00U, 0x01U, 50U, 40U, 0U, 0U, 0x61U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_col, sizeof(set_col));
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_eff, sizeof(set_eff));
+    hw_led_tick(5000U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.active_tier == 6U && ls.cur_r == 0xC0U && ls.cur_g == 0x00U && ls.cur_b == 0x00U && ls.cur_p4_mask == 0x00U);
+    assert(ls.strip_active == 1U);
+    for (uint32_t i = 0U; i < 5U; i++) {
+        assert(ls.strip_rgb[i][0] == 0U && ls.strip_rgb[i][1] == 100U && ls.strip_rgb[i][2] == 50U);
+    }
+
+    /* Full charge in dock_standby -> Tier 6 LOGO OFF while PA8 strip stays lit */
+    li.charging = 0U; li.charge_full = 1U;
+    hw_led_tick(5050U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.active_tier == 6U && ls.cur_r == 0U && ls.cur_g == 0U && ls.cur_b == 0U && ls.strip_active == 1U);
+
+    /* Mode 1: Single-Color Breathing dims smoothly across ticks */
+    cfw_cfg_mut()->strip.eff_type = 1U;
+    cfw_cfg_mut()->strip.speed    = 80U;
+    hw_led_tick(5100U, &li);
+    hw_led_get_status(&ls);
+    uint8_t b0 = ls.strip_rgb[0][1];
+    hw_led_tick(5150U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.strip_rgb[0][1] < b0);
+
+    /* Mode 2: Phased Rainbow Flow dir=0 vs dir=1 reverses 5-LED phase order */
+    cfw_cfg_mut()->strip.eff_type = 2U;
+    cfw_cfg_mut()->strip.eff_dir  = 0U;
+    cfw_cfg_mut()->strip.bright   = 100U;
+    hw_led_tick(5200U, &li);
+    hw_led_get_status(&ls);
+    uint8_t fwd_led0[3] = { ls.strip_rgb[0][0], ls.strip_rgb[0][1], ls.strip_rgb[0][2] };
+    uint8_t fwd_led4[3] = { ls.strip_rgb[4][0], ls.strip_rgb[4][1], ls.strip_rgb[4][2] };
+    assert(memcmp(fwd_led0, fwd_led4, 3U) != 0);
+
+    cfw_cfg_mut()->strip.eff_dir = 1U;
+    hw_led_tick(5250U, &li);
+    hw_led_get_status(&ls);
+    assert(memcmp(ls.strip_rgb[0], fwd_led4, 3U) == 0);
+    assert(memcmp(ls.strip_rgb[4], fwd_led0, 3U) == 0);
+
+    /* Mode 3: Synchronized 5-LED HSV Spectrum Cycle (all 5 LEDs identical, shifts hue on next tick) */
+    cfw_cfg_mut()->strip.eff_type = 3U;
+    cfw_cfg_mut()->strip.eff_dir  = 0U;
+    hw_led_tick(5300U, &li);
+    hw_led_get_status(&ls);
+    for (uint32_t i = 1U; i < 5U; i++) {
+        assert(memcmp(ls.strip_rgb[i], ls.strip_rgb[0], 3U) == 0);
+    }
+    uint8_t sync0[3] = { ls.strip_rgb[0][0], ls.strip_rgb[0][1], ls.strip_rgb[0][2] };
+    hw_led_tick(5350U, &li);
+    hw_led_get_status(&ls);
+    assert(memcmp(ls.strip_rgb[0], sync0, 3U) != 0);
+
+    /* Mode 4: Off -> all 5 LEDs zero */
+    cfw_cfg_mut()->strip.eff_type = 4U;
+    hw_led_tick(5400U, &li);
+    hw_led_get_status(&ls);
+    for (uint32_t i = 0U; i < 5U; i++) {
+        assert(ls.strip_rgb[i][0] == 0U && ls.strip_rgb[i][1] == 0U && ls.strip_rgb[i][2] == 0U);
+    }
+
+    /* Undock -> single 15B zero blank TX, then zero subsequent PA8 traffic */
+    cfw_cfg_mut()->strip.eff_type = 0U;
+    hw_led_tick(5450U, &li);
+    hw_led_get_status(&ls);
+    uint32_t tx_before_undock = ls.strip_tx_cnt;
+    li.docked = 0U; li.dock_standby = 0U;
+    hw_led_tick(5500U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.strip_active == 0U && ls.strip_tx_cnt == tx_before_undock + 1U);
+    for (uint32_t i = 0U; i < 5U; i++) {
+        assert(ls.strip_rgb[i][0] == 0U && ls.strip_rgb[i][1] == 0U && ls.strip_rgb[i][2] == 0U);
+    }
+    hw_led_tick(5550U, &li);
+    hw_led_get_status(&ls);
+    assert(ls.strip_tx_cnt == tx_before_undock + 1U);
+
+    printf("[PASS] Charging Dock 0.22 Parity (PA0 Init, 0x84/0A-0B, Standby/Wake FSM, Tier-6 & PA8 Modes 0..4)\n");
+}
+
+int main(int argc, char **argv)
+{
+    const char *enc_path   = (argc > 1) ? argv[1] : "build/pro2hd/chitu_pro2_pro2hd.enc.bin";
+    const char *banka_path = (argc > 2) ? argv[2] : "build/pro2hd/chitu_pro2_pro2hd_bankA.bin";
+
+    test_m25_cfg_and_calibration();
+    test_m31_input_and_kr_protocol();
+    test_m32_led_cascade_and_strip();
+    test_m33_nfc_and_switch_0x31();
+    test_m34_safe_ota_and_bank_b_protection(enc_path, banka_path);
+    test_dual_edr_bond_and_xbox_02e0();
+    test_stock022_parity_extensions();
+    test_charging_dock_022_parity();
+
+    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock) ===\n");
+    return 0;
+}

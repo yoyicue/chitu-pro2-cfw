@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.map
+*.lst
+*.bin
+*.ufw
+*.fw
+
+# Local machine overrides & auto-fetched third-party SDK/toolchain
+local.mk
+third_party/
+
+# Rust CLI artifacts
+tools/chitu-regress/target/
+
+# Python & OS
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/

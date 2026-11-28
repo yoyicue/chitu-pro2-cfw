@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# udev rules granting non-root user access (both desktop & headless SSH) to
+# chitu-pro2-cfw CDC, Switch Pro, Xbox (wired & Bluetooth), and BR23 UBOOT on Linux.
+#
+# Install:
+#   sudo cp 99-chitu-pro2.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# chitu-pro2-cfw USB CDC diagnostic console (1209:5242)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="5242", MODE="0666", TAG+="uaccess"
+
+# Switch Pro Controller USB (057E:2009)
+KERNEL=="hidraw*", ATTRS{idVendor}=="057e", ATTRS{idProduct}=="2009", MODE="0666", TAG+="uaccess"
+
+# Wired Xbox 360 (045E:028E) & Xbox Series GIP (045E:0B12)
+KERNEL=="hidraw*", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="0b12", MODE="0666", TAG+="uaccess"
+
+# Bluetooth HID (Switch Pro 057E:2009, Xbox Classic BT 045E:02E0, Xbox BLE HOGP 045E:0B13)
+KERNEL=="hidraw*", KERNELS=="*057E:2009*", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*045E:02E0*", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*045E:0B13*", MODE="0666", TAG+="uaccess"
+
+# JieLi BR23 UBOOT USB flasher (4C4A:2342)
+SUBSYSTEM=="usb", ATTR{idVendor}=="4c4a", ATTR{idProduct}=="2342", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="scsi_generic", ATTRS{vendor}=="JL*", MODE="0666", TAG+="uaccess"
