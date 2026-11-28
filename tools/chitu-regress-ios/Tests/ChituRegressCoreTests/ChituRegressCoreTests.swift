@@ -287,6 +287,10 @@ struct ChituRegressCoreTests {
         #expect((hResp as? HTTPURLResponse)?.statusCode == 200)
         let hObj = try #require(try JSONSerialization.jsonObject(with: hData) as? [String: Any])
         #expect(hObj["ok"] as? Bool == true)
+        #if os(iOS)
+        let audioEnabled = await server.diagnosticAudio.isEnabled
+        #expect(hObj["diagnostic_audio_playing"] as? Bool == audioEnabled)
+        #endif
 
         // 2. Unauthenticated POST /mcp -> 401
         let mcpURL = URL(string: "http://127.0.0.1:\(boundPort)/mcp")!

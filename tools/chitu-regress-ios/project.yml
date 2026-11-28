@@ -22,7 +22,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.chitupro2.regress
         PRODUCT_NAME: ChituRegressiOS
         MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "2"
+        CURRENT_PROJECT_VERSION: "3"
         INFOPLIST_FILE: AppSupport/Info.plist
         GENERATE_INFOPLIST_FILE: NO
     dependencies:

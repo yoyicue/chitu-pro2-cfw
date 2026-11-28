@@ -604,7 +604,7 @@ private struct DiagnosticAudioControl: View {
     var body: some View {
         Toggle(isOn: $track.isEnabled) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("后台诊断音轨")
+                Text("后台常驻（用音轨实现）")
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -615,8 +615,8 @@ private struct DiagnosticAudioControl: View {
     private var detail: String {
         guard track.isEnabled else { return "已关闭" }
         switch track.state {
-        case .idle: return "MCP 服务启动时自动播放"
-        case .playing: return "每秒一声 · 手柄连接时音高上升"
+        case .idle: return "随 MCP 服务启动 · 极轻的木鱼声"
+        case .playing: return "木鱼轻敲中 · 每秒一次"
         case .interrupted: return "播放被系统中断"
         case .paused: return "播放已暂停，可关闭再开启音轨恢复"
         case .failed(let reason): return "播放失败（\(reason)）"

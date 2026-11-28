@@ -81,7 +81,7 @@ public final class DiagnosticAudioTrack: ObservableObject {
             #else
             let bundle = Bundle.main
             #endif
-            let name = controllerConnected ? "pulse-connected" : "pulse-disconnected"
+            let name = controllerConnected ? "muyu-connected" : "muyu-disconnected"
             guard let url = bundle.url(forResource: name, withExtension: "wav") else {
                 throw CocoaError(.fileNoSuchFile)
             }

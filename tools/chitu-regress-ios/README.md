@@ -20,7 +20,7 @@
 - **内置局域网 MCP 远程控制服务**：
   - 基于苹果原生 `Network.framework` 提供标准 Streamable HTTP JSON-RPC 2.0 MCP 接口，并自动广播 Bonjour 服务 `_chitu-mcp._tcp`；用户只需在 iPhone / iPad 完成蓝牙配对并打开开关，电脑端 AI Agent 即可远程读取手柄状态、单独触发四马达震动、执行 `GC1–GC7` / `KR1–KR8` 并直接拉回报告与日志。
   - 开启期间自动阻止屏幕自动锁定，并默认启用随机 6 位 Bearer Token 认证，确保局域网安全。
-  - iPhone 和 iPad 上的「后台诊断音轨」默认开启，随 MCP 服务启动和停止，也可单独关闭。每秒一声轻响，手柄连接时音调升高，可与游戏声音混播。App 会记住音轨开关的选择。
+  - iPhone 和 iPad 上的「后台常驻（用音轨实现）」默认开启，随 MCP 服务启动和停止，也可单独关闭。每秒轻敲一次木鱼，手柄连接时音调略高，可以与游戏声音混播。两个音色的音源峰值均限制在 −54 dBFS，App 会记住开关的选择。木鱼采样来自 jonopodmore 以 CC0 发布的实录。[原始录音](https://freesound.org/people/jonopodmore/sounds/607215/)
 
 ## 远程 MCP 协同测试流程
 

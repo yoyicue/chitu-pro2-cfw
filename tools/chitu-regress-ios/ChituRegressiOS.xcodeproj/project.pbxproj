@@ -8,8 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		A100000A0000000000000001 /* DiagnosticAudioTrack.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000C0000000000000001 /* DiagnosticAudioTrack.swift */; };
-		A100000B0000000000000001 /* pulse-connected.wav in Resources */ = {isa = PBXBuildFile; fileRef = B100000D0000000000000001 /* pulse-connected.wav */; };
-		A100000C0000000000000001 /* pulse-disconnected.wav in Resources */ = {isa = PBXBuildFile; fileRef = B100000E0000000000000001 /* pulse-disconnected.wav */; };
+		A100000B0000000000000001 /* muyu-connected.wav in Resources */ = {isa = PBXBuildFile; fileRef = B100000D0000000000000001 /* muyu-connected.wav */; };
+		A100000C0000000000000001 /* muyu-disconnected.wav in Resources */ = {isa = PBXBuildFile; fileRef = B100000E0000000000000001 /* muyu-disconnected.wav */; };
 		A10000010000000000000001 /* ReportModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000001 /* ReportModel.swift */; };
 		A10000020000000000000001 /* KrProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000020000000000000001 /* KrProtocol.swift */; };
 		A10000030000000000000001 /* KrBleClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000030000000000000001 /* KrBleClient.swift */; };
@@ -23,8 +23,8 @@
 
 /* Begin PBXFileReference section */
 		B100000C0000000000000001 /* DiagnosticAudioTrack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DiagnosticAudioTrack.swift; path = Sources/ChituRegressCore/DiagnosticAudioTrack.swift; sourceTree = "<group>"; };
-		B100000D0000000000000001 /* pulse-connected.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "pulse-connected.wav"; path = "Sources/ChituRegressCore/Audio/pulse-connected.wav"; sourceTree = "<group>"; };
-		B100000E0000000000000001 /* pulse-disconnected.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "pulse-disconnected.wav"; path = "Sources/ChituRegressCore/Audio/pulse-disconnected.wav"; sourceTree = "<group>"; };
+		B100000D0000000000000001 /* muyu-connected.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "muyu-connected.wav"; path = "Sources/ChituRegressCore/Audio/muyu-connected.wav"; sourceTree = "<group>"; };
+		B100000E0000000000000001 /* muyu-disconnected.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "muyu-disconnected.wav"; path = "Sources/ChituRegressCore/Audio/muyu-disconnected.wav"; sourceTree = "<group>"; };
 		B10000010000000000000001 /* ReportModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ReportModel.swift; path = Sources/ChituRegressCore/ReportModel.swift; sourceTree = "<group>"; };
 		B10000020000000000000001 /* KrProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KrProtocol.swift; path = Sources/ChituRegressCore/KrProtocol.swift; sourceTree = "<group>"; };
 		B10000030000000000000001 /* KrBleClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KrBleClient.swift; path = Sources/ChituRegressCore/KrBleClient.swift; sourceTree = "<group>"; };
@@ -70,8 +70,8 @@
 				B100000A0000000000000001 /* McpProtocol.swift */,
 				B100000B0000000000000001 /* McpServer.swift */,
 				B100000C0000000000000001 /* DiagnosticAudioTrack.swift */,
-				B100000D0000000000000001 /* pulse-connected.wav */,
-				B100000E0000000000000001 /* pulse-disconnected.wav */,
+				B100000D0000000000000001 /* muyu-connected.wav */,
+				B100000E0000000000000001 /* muyu-disconnected.wav */,
 			);
 			name = ChituRegressCore;
 			sourceTree = "<group>";
@@ -146,8 +146,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A100000B0000000000000001 /* pulse-connected.wav in Resources */,
-				A100000C0000000000000001 /* pulse-disconnected.wav in Resources */,
+				A100000B0000000000000001 /* muyu-connected.wav in Resources */,
+				A100000C0000000000000001 /* muyu-disconnected.wav in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -203,7 +203,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AppSupport/Info.plist;
@@ -220,7 +220,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AppSupport/Info.plist;
