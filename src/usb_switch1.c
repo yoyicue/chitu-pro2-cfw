@@ -294,7 +294,7 @@ void usb_switch1_tick(const gp_state_t *st)
     if (!want_game_now || !g_prev_sent_kr_04) {
         uint8_t kr_rsp[20];
         uint8_t kr_len = 0U;
-        if (bt_ble_kr_pop_usb_reply(kr_rsp, &kr_len)) {
+        if (bt_ble_kr_peek_usb_reply(kr_rsp, &kr_len)) {
             uint8_t rep[64];
             for (uint32_t i = 0U; i < 64U; i++) {
                 rep[i] = 0U;
@@ -302,6 +302,7 @@ void usb_switch1_tick(const gp_state_t *st)
             rep[0] = 0x04U;
             memcpy(&rep[1], kr_rsp, kr_len);
             if (usb_core_ep_tx(NS_EP_IN, rep, sizeof(rep))) {
+                bt_ble_kr_consume_usb_reply();
                 g_prev_sent_kr_04 = 1U;
             }
             return;

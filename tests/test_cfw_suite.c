@@ -54,7 +54,17 @@ static uint8_t  g_mock_flash[MOCK_FLASH_SIZE];
 static uint32_t g_mock_ms = 1000U;
 static uint8_t  g_mock_master_vib = 66U;
 
-uint32_t br23_millis(void) { return g_mock_ms; }
+static void (*g_mock_millis_hook)(void);
+
+uint32_t br23_millis(void)
+{
+    if (g_mock_millis_hook != NULL) {
+        void (*fn)(void) = g_mock_millis_hook;
+        g_mock_millis_hook = NULL;
+        fn();
+    }
+    return g_mock_ms;
+}
 uint32_t br23_timer0_cnt(void) { return 0U; }
 uint32_t br23_timer0_span_us(uint32_t cnt_start, uint32_t cnt_end) { (void)cnt_start; (void)cnt_end; return 340U; }
 void     br23_delay_us(uint32_t us) { (void)us; }
@@ -129,6 +139,7 @@ int norflash_write(void *dev, void *buf, uint32_t len, uint32_t offset)
 static const usb_profile_t *g_mock_usb_profile;
 static uint8_t  g_mock_usb_configured;
 static uint8_t  g_mock_usb_tx_busy;
+static uint8_t  g_mock_usb_fail_next_tx;
 static uint32_t g_mock_usb_tx_cnt;
 static uint8_t  g_mock_usb_tx_ids[256];
 static uint8_t  g_mock_usb_tx_kr_cmds[256];
@@ -146,6 +157,10 @@ int usb_core_ep_tx_busy(uint8_t ep) { (void)ep; return g_mock_usb_tx_busy ? 1 : 
 int usb_core_ep_tx_locked(uint8_t ep, const void *data, uint16_t len)
 {
     (void)ep;
+    if (g_mock_usb_fail_next_tx) {
+        g_mock_usb_fail_next_tx = 0U;
+        return 0;
+    }
     if (!g_mock_usb_configured || g_mock_usb_tx_busy || data == NULL || len == 0U) {
         return 0;
     }
@@ -164,7 +179,7 @@ int usb_core_ep_tx(uint8_t ep, const void *data, uint16_t len)
 }
 
 /* Mock BLE ATT layer to capture FF02 & FF11 notifications */
-#define CAP_PKTS_MAX 128
+#define CAP_PKTS_MAX 256
 typedef struct {
     uint16_t handle;
     uint8_t  len;
@@ -1672,6 +1687,12 @@ static void hook_concurrent_ble_sleep_update(void)
     cfw_cfg_mark_dirty(5555U);
 }
 
+static void hook_ble_preempt_set_keytest(void)
+{
+    uint8_t ble_test[4] = { 0x04U, 0x01U, 0x02U, 0x66U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, ble_test, sizeof(ble_test));
+}
+
 static void test_review_regression_gates(void)
 {
     /* 1. [P1] USB `0x07` continuous stick sweep MUST NOT starve Switch wired `0x30` game input */
@@ -1924,9 +1945,70 @@ static void test_review_regression_gates(void)
         assert(ble_payload == 567U);
     }
 
-    /* 9. [P1] M3 Hold-to-Loop (trigger_method==2) held 6.5s MUST NOT enter record or wipe macros,
-     *    AND `CFG + M3` releasing CFG before M3 MUST NOT trigger default sleep macro / HOME! */
+    /* 9. [P1] 3 x 80-step full macro table (1701B = 122 pages) streams completely without 1536B truncation */
     {
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        static const uint32_t slot_btn[3] = { GP_BTN_A, GP_BTN_B, GP_BTN_X };
+        for (uint8_t m = 0U; m < 3U; m++) {
+            c->macro[m].enabled        = 1U;
+            c->macro[m].trigger_method = 1U;
+            c->macro[m].cycle_ms       = 800U + m * 100U;
+            c->macro[m].step_count     = CFW_MACRO_MAX_STEPS; /* 80 steps each = 240 steps total */
+            for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+                c->macro[m].steps[s] = (cfw_macro_step_t){ slot_btn[m], (uint16_t)(30U + s), 15U };
+            }
+        }
+
+        /* 9a. USB 122-page dump */
+        bt_ble_kr_on_disconnect();
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0x78U };
+        bt_ble_kr_process_usb_packet(q79, sizeof(q79));
+        uint8_t  reasm[2048];
+        uint32_t rpos  = 0U;
+        uint32_t pages = 0U;
+        uint8_t  ursp[20];
+        uint8_t  ulen = 0U;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            pages++;
+            assert(ulen >= 6U && ursp[1] == 0x79U && ursp[2] == 0x01U);
+            assert(ursp[3] == 122U && ursp[4] == pages);
+            uint8_t dlen = (uint8_t)(ulen - 6U);
+            assert(rpos + dlen <= sizeof(reasm));
+            memcpy(&reasm[rpos], &ursp[5], dlen);
+            rpos += dlen;
+        }
+        assert(pages == 122U && rpos == 1701U);
+        /* Verify slot 0 (M1), slot 1 (M2), AND slot 2 (M3) all emitted 80/80 steps intact */
+        assert(reasm[0] == KR_KEY_M1 && reasm[6] == 80U);
+        assert(reasm[567] == KR_KEY_M2 && reasm[567 + 6] == 80U);
+        assert(reasm[1134] == KR_KEY_M3 && reasm[1134 + 6] == 80U);
+        /* Check very last step (step 79 of M3): idx=79, hold=109 (0x006D), gap=15, kcnt=1, key=X(0xA2) */
+        uint32_t last_off = 1134U + 7U + 79U * 7U;
+        assert(reasm[last_off] == 79U && reasm[last_off + 2] == 109U
+               && reasm[last_off + 5] == 1U && reasm[last_off + 6] == KR_KEY_X);
+        bt_ble_kr_reset_usb_tunnel();
+
+        /* 9b. BLE 122-page dump */
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, sizeof(q79));
+        assert(g_cap_cnt == 122U);
+        uint32_t ble_bytes = 0U;
+        for (uint32_t i = 0U; i < 122U; i++) {
+            assert(g_cap_pkts[i].data[3] == 122U && g_cap_pkts[i].data[4] == (i + 1U));
+            ble_bytes += (uint32_t)(g_cap_pkts[i].len - 6U);
+        }
+        assert(ble_bytes == 1701U);
+    }
+
+    /* 10. [P1] M3 Hold-to-Loop (trigger_method==2) held 6.5s MUST NOT enter record or wipe macros,
+     *     AND `CFG + M3` releasing CFG before M3 MUST NOT trigger default sleep macro / HOME! */
+    {
+        /* 10a. Hold-to-Loop on M3 held past 3s and 6s */
         cfw_cfg_reset_defaults(0);
         cfw_input_engine_reset_state();
         cfw_cfg_t *c = cfw_cfg_mut();
@@ -1944,11 +2026,11 @@ static void test_review_regression_gates(void)
         raw.buttons = GP_BTN_M3;
         cfw_input_engine_tick(&raw, &out, 100U);
         assert((out.buttons & GP_BTN_Y) != 0U);
-        cfw_input_engine_tick(&raw, &out, 3200U);
+        cfw_input_engine_tick(&raw, &out, 3200U); /* Past 3.0s record hold */
         cfw_input_status_t ist;
         cfw_input_get_status(&ist);
         assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
-        cfw_input_engine_tick(&raw, &out, 6600U);
+        cfw_input_engine_tick(&raw, &out, 6600U); /* Past 6.0s clear hold */
         cfw_input_get_status(&ist);
         assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
         assert(c->macro[0].enabled == 1U && c->macro[1].enabled == 1U && c->macro[2].enabled == 1U);
@@ -1957,7 +2039,7 @@ static void test_review_regression_gates(void)
         cfw_input_engine_tick(&raw, &out, 6700U);
         assert(out.buttons == 0U);
 
-        /* `CFG + M3` releasing CFG BEFORE M3 must NOT fire default sleep macro (HOME) */
+        /* 10b. `CFG + M3` releasing CFG BEFORE M3 must NOT fire default sleep macro (HOME) */
         cfw_cfg_reset_defaults(0);
         cfw_input_engine_reset_state();
         raw.buttons = GP_BTN_CFG;
@@ -1965,14 +2047,15 @@ static void test_review_regression_gates(void)
         raw.buttons = GP_BTN_CFG | GP_BTN_M3;
         cfw_input_engine_tick(&raw, &out, 120U);
         assert(cfw_cfg_get()->macro[2].trigger_method == 0U);
-        raw.buttons = GP_BTN_M3;
+        raw.buttons = GP_BTN_M3; /* Release CFG first while M3 is still held! */
         cfw_input_engine_tick(&raw, &out, 160U);
         assert((out.buttons & GP_BTN_HOME) == 0U);
-        raw.buttons = 0U;
+        raw.buttons = 0U; /* Now release M3 (<800ms after CFG release) */
         cfw_input_engine_tick(&raw, &out, 240U);
         assert((out.buttons & GP_BTN_HOME) == 0U);
         cfw_input_engine_tick(&raw, &out, 280U);
         assert((out.buttons & GP_BTN_HOME) == 0U);
+        /* Subsequent fresh short tap of M3 still starts macro normally */
         raw.buttons = GP_BTN_M3;
         cfw_input_engine_tick(&raw, &out, 400U);
         raw.buttons = 0U;
@@ -1980,7 +2063,132 @@ static void test_review_regression_gates(void)
         assert((out.buttons & GP_BTN_HOME) != 0U);
     }
 
-    printf("[PASS] Review Regression Gates (USB 0x30/0x04 Fair Arb, M3 Remap Priority, M3 Loop Record Guard, BLE/USB Mode Isolation, Stack Bounds, Dirty-Seq Race, 3-Grp/0-DZ, 41-Page 80-Step Macro)\n");
+    /* 11. [P2] Concurrent BLE preemption during USB query MUST NOT cross-route replies/modes,
+     *     AND BLE disconnect MUST NOT stop active USB macro recording! */
+    {
+        /* 11a. BLE preempts mid-USB query */
+        cfw_cfg_reset_defaults(0);
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        bt_ble_kr_reset_usb_tunnel();
+        g_cap_cnt = 0U;
+
+        uint8_t usb_ver[5] = { 0x05U, 0x84U, 0x01U, 0x03U, 0x91U };
+        g_mock_millis_hook = hook_ble_preempt_set_keytest;
+        bt_ble_kr_process_usb_packet(usb_ver, sizeof(usb_ver));
+
+        /* BLE MUST have received its 0x01 ACK & changed ONLY BLE kb_mode -> 0x02 */
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x01U);
+        bt_ble_kr_stats_t ks;
+        bt_ble_kr_get_stats(&ks);
+        assert(ks.kb_mode == 0x02U);
+
+        /* USB MUST have received ONLY its 0x84/01 reply & kept USB kb_mode == 0x00 */
+        uint8_t ursp[20];
+        uint8_t ulen = 0U;
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x84U && ursp[2] == 0x01U);
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 0);
+        uint8_t usb_qmode[3] = { 0x03U, 0x02U, 0x92U };
+        bt_ble_kr_process_usb_packet(usb_qmode, sizeof(usb_qmode));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x02U && ursp[2] == 0x00U);
+
+        /* 11b. BLE disconnect while USB live macro recording is active */
+        cfw_input_engine_reset_state();
+        uint8_t rec_start[4] = { 0x04U, 0x46U, 0x00U, 0x93U };
+        uint8_t rec_stop[4]  = { 0x04U, 0x47U, 0x00U, 0x94U };
+        bt_ble_kr_process_usb_packet(rec_start, sizeof(rec_start));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x46U);
+        gp_state_t raw, out;
+        memset(&raw, 0, sizeof(raw));
+        raw.dpad = 8U;
+        uint32_t t0 = g_mock_ms;
+        cfw_input_engine_tick(&raw, &out, t0 + 100U); /* wait_release clears */
+        raw.buttons = GP_BTN_A;
+        cfw_input_engine_tick(&raw, &out, t0 + 150U);
+
+        bt_ble_kr_on_disconnect(); /* Phone disconnects BLE mid-USB recording! */
+        cfw_input_status_t ist;
+        cfw_input_get_status(&ist);
+        assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_BLE); /* MUST stay active! */
+        bt_ble_kr_tick(&out, &raw, t0 + 160U);
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 0); /* No spurious 0x49! */
+
+        g_mock_ms = t0 + 200U;
+        bt_ble_kr_process_usb_packet(rec_stop, sizeof(rec_stop));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x47U);
+        bt_ble_kr_tick(&out, &raw, t0 + 200U);
+        int saw_48 = 0, saw_49 = 0;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            if (ursp[1] == 0x48U) saw_48 = 1;
+            if (ursp[1] == 0x49U) saw_49 = 1;
+        }
+        assert(saw_48 && saw_49);
+        bt_ble_kr_reset_usb_tunnel();
+    }
+
+    /* 12. [P2] Back-to-back USB paged queries (41-page 0x79/01 + 11-page 0x77/08) preserve ALL 52 pages,
+     *     AND Switch EP1 IN TX failure retries the peeked USB kr reply on the next poll! */
+    {
+        /* 12a. Back-to-back 0x79/01 (41 pages) + 0x77/08 (11 pages) */
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        c->macro[0].enabled = 1U; c->macro[0].step_count = CFW_MACRO_MAX_STEPS;
+        c->macro[2].enabled = 0U;
+        for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+            c->macro[0].steps[s] = (cfw_macro_step_t){ GP_BTN_A, 50U, 20U };
+        }
+        bt_ble_kr_on_disconnect();
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0xA1U };
+        uint8_t q77[5] = { 0x05U, 0x77U, 0x08U, 0x03U, 0xA2U };
+        bt_ble_kr_process_usb_packet(q79, sizeof(q79));
+        bt_ble_kr_process_usb_packet(q77, sizeof(q77)); /* Sent immediately before draining q79! */
+        uint8_t  ursp[20];
+        uint8_t  ulen = 0U;
+        uint32_t cnt_79 = 0U, cnt_77 = 0U;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            if (ursp[1] == 0x79U && ursp[2] == 0x01U) {
+                cnt_79++;
+                assert(cnt_77 == 0U && ursp[3] == 41U && ursp[4] == cnt_79);
+            } else if (ursp[1] == 0x77U && ursp[2] == 0x08U) {
+                cnt_77++;
+                assert(cnt_79 == 41U && ursp[3] == 11U && ursp[4] == cnt_77);
+            } else {
+                assert(0);
+            }
+        }
+        assert(cnt_79 == 41U && cnt_77 == 11U);
+        bt_ble_kr_reset_usb_tunnel();
+
+        /* 12b. EP1 IN preemption fails usb_core_ep_tx once -> peeked kr reply MUST retry & succeed */
+        const usb_profile_t *prof = usb_switch1_profile();
+        g_mock_usb_profile      = prof;
+        g_mock_usb_configured   = 1U;
+        g_mock_usb_tx_busy      = 0U;
+        g_mock_usb_fail_next_tx = 0U;
+        g_mock_usb_tx_cnt       = 0U;
+        prof->on_reset();
+        prof->on_configured(1U);
+        uint8_t usb_ver[6] = { 0x05U, 0x05U, 0x84U, 0x01U, 0x03U, 0xA3U };
+        prof->on_ep_rx(1U, usb_ver, sizeof(usb_ver));
+
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad = 8U;
+        g_mock_usb_fail_next_tx = 1U; /* Simulate Switch control reply preempting EP1 IN */
+        usb_switch1_tick(&st);
+        assert(g_mock_usb_tx_cnt == 0U);
+
+        g_mock_usb_tx_busy = 0U;
+        usb_switch1_tick(&st); /* Next poll MUST retransmit the exact 0x04 0x84/01 reply! */
+        assert(g_mock_usb_tx_cnt == 1U
+               && g_mock_usb_tx_ids[0] == 0x04U
+               && g_mock_usb_tx_kr_cmds[0] == 0x84U);
+        prof->on_reset();
+    }
+
+    printf("[PASS] Review Regression Gates (USB 0x30/0x04 Fair Arb, M3 Remap/Hold-Loop/CFG+M3 Guard, BLE/USB Preempt & Macro Owner, Stack Bounds, Dirty-Seq Race, 3-Grp/0-DZ, 122-Page 3x80 Macro, Back-to-Back USB Paging & EP1 Retry)\n");
 }
 
 int main(int argc, char **argv)

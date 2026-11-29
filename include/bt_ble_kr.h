@@ -60,6 +60,8 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len);
 
 /* Bidirectional USB HID `0x05` OUT -> `0x04` IN `kr` tunnel (call from app_core, NOT USB ISR) */
 void bt_ble_kr_process_usb_packet(const uint8_t *buf, uint16_t len);
+int  bt_ble_kr_peek_usb_reply(uint8_t out20[20], uint8_t *len_out);
+void bt_ble_kr_consume_usb_reply(void);
 int  bt_ble_kr_pop_usb_reply(uint8_t out20[20], uint8_t *len_out);
 void bt_ble_kr_reset_usb_tunnel(void);
 
