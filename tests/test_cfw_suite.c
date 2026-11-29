@@ -179,7 +179,7 @@ int usb_core_ep_tx(uint8_t ep, const void *data, uint16_t len)
 }
 
 /* Mock BLE ATT layer to capture FF02 & FF11 notifications */
-#define CAP_PKTS_MAX 256
+#define CAP_PKTS_MAX 300
 typedef struct {
     uint16_t handle;
     uint8_t  len;
@@ -195,7 +195,8 @@ void     stack_run_loop_resume(void) { g_run_loop_resumes++; }
 void     att_ccc_config_init(void) { memset(g_ccc_map, 0, sizeof(g_ccc_map)); }
 void     att_set_ccc_config(uint16_t h, uint16_t v) { if (h < 128U) g_ccc_map[h] = v; }
 uint16_t att_get_ccc_config(uint16_t h) { return (h < 128U) ? g_ccc_map[h] : 0U; }
-int      ble_op_att_get_remain(int *rem) { *rem = 512; return 0; }
+static int g_mock_att_remain = 512;
+int      ble_op_att_get_remain(int *rem) { *rem = g_mock_att_remain; return 0; }
 
 int ble_op_att_send_data(uint16_t hdl, uint8_t *data, uint16_t len, uint8_t op)
 {
@@ -2188,7 +2189,294 @@ static void test_review_regression_gates(void)
         prof->on_reset();
     }
 
-    /* 13. [P2] Shutdown `cfw_cfg_flush_until_clean()` drains mid-flush concurrent write before poweroff */
+    /* 13. [P1] 255-page `0x79/01` macro ceiling terminates cleanly without uint8_t wrap (USB & BLE) */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        /* 3 slots x 80 steps x 9 keys (15B/step -> >3570B -> clamps cleanly at 255 pages) */
+        uint32_t mask9 = GP_BTN_A | GP_BTN_B | GP_BTN_X | GP_BTN_Y
+                       | GP_BTN_L | GP_BTN_R | GP_BTN_ZL | GP_BTN_ZR | GP_BTN_PLUS;
+        for (uint8_t m = 0U; m < 3U; m++) {
+            c->macro[m].enabled        = 1U;
+            c->macro[m].trigger_method = 1U;
+            c->macro[m].cycle_ms       = 800U;
+            c->macro[m].step_count     = CFW_MACRO_MAX_STEPS;
+            for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+                c->macro[m].steps[s] = (cfw_macro_step_t){ mask9, 40U, 20U };
+            }
+        }
+        /* 13a. USB 255-page dump followed immediately by `0x02` mode query */
+        bt_ble_kr_on_disconnect();
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t q79[5]   = { 0x05U, 0x79U, 0x01U, 0x03U, 0xB1U };
+        uint8_t qmode[3] = { 0x03U, 0x02U, 0xB2U };
+        bt_ble_kr_process_usb_packet(q79, sizeof(q79));
+        bt_ble_kr_process_usb_packet(qmode, sizeof(qmode));
+        uint8_t  ursp[20];
+        uint8_t  ulen = 0U;
+        uint32_t cnt_79 = 0U, cnt_02 = 0U, guard = 0U;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen) && guard < 300U) {
+            guard++;
+            if (ursp[1] == 0x79U && ursp[2] == 0x01U) {
+                cnt_79++;
+                assert(ursp[3] == 255U && ursp[4] == cnt_79);
+            } else if (ursp[1] == 0x02U) {
+                cnt_02++;
+                assert(cnt_79 == 255U);
+            } else {
+                assert(0);
+            }
+        }
+        assert(cnt_79 == 255U && cnt_02 == 1U && guard == 256U);
+        bt_ble_kr_reset_usb_tunnel();
+
+        /* 13b. BLE 255-page dump followed by `0x02` mode query */
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        g_cap_cnt = 0U;
+        g_mock_att_remain = 512;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, sizeof(q79));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qmode, sizeof(qmode));
+        assert(g_cap_cnt == 256U);
+        for (uint32_t i = 0U; i < 255U; i++) {
+            assert(g_cap_pkts[i].data[1] == 0x79U && g_cap_pkts[i].data[3] == 255U
+                   && g_cap_pkts[i].data[4] == (i + 1U));
+        }
+        assert(g_cap_pkts[255].data[1] == 0x02U);
+    }
+
+    /* 14. [P2] USB `0x79/01` uses frozen snapshot: concurrent BLE edit mid-export cannot desync steps */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        c->macro[0].enabled = 1U; c->macro[0].step_count = CFW_MACRO_MAX_STEPS;
+        c->macro[2].enabled = 0U;
+        for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+            c->macro[0].steps[s] = (cfw_macro_step_t){ GP_BTN_A, 50U, 20U };
+        }
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0xB3U };
+        bt_ble_kr_process_usb_packet(q79, sizeof(q79));
+        uint8_t  ursp[20], reasm[640];
+        uint8_t  ulen = 0U;
+        uint32_t rpos = 0U, pages = 0U;
+        while (pages < 5U && bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            pages++;
+            memcpy(&reasm[rpos], &ursp[5], (size_t)(ulen - 6U));
+            rpos += (uint32_t)(ulen - 6U);
+        }
+        /* Mutate M1 step 70 via BLE 0x3A into a 4-key chord while USB is still streaming! */
+        uint8_t edit70[14] = {
+            14U, 0x3AU, KR_KEY_M1, 1U, 70U, 0U, 50U, 0U, 20U,
+            KR_KEY_A, KR_KEY_B, KR_KEY_X, KR_KEY_Y, 0xB4U
+        };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, edit70, sizeof(edit70));
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            pages++;
+            memcpy(&reasm[rpos], &ursp[5], (size_t)(ulen - 6U));
+            rpos += (uint32_t)(ulen - 6U);
+        }
+        /* Snapshot stream MUST remain exact 41 pages = 567B with 80 single-key steps! */
+        assert(pages == 41U && rpos == 567U && reasm[6] == 80U);
+        assert(reasm[7U + 70U * 7U + 5U] == 1U && reasm[7U + 70U * 7U + 6U] == KR_KEY_A);
+        /* Live config MUST reflect the BLE 4-key edit */
+        assert(cfw_cfg_get()->macro[0].steps[70].key_mask == (GP_BTN_A | GP_BTN_B | GP_BTN_X | GP_BTN_Y));
+        bt_ble_kr_reset_usb_tunnel();
+    }
+
+    /* 15. [P2] 22-byte BLE `0x6C/10` 3x3 remap queued in `g_ble_defer_q` preserves all 3x3 keys + SN */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        c->macro[0].enabled = 1U; c->macro[0].step_count = CFW_MACRO_MAX_STEPS;
+        c->macro[1].enabled = 1U; c->macro[1].step_count = CFW_MACRO_MAX_STEPS;
+        c->macro[2].enabled = 0U;
+        for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+            c->macro[0].steps[s] = (cfw_macro_step_t){ GP_BTN_A, 50U, 20U };
+            c->macro[1].steps[s] = (cfw_macro_step_t){ GP_BTN_B, 50U, 20U };
+        }
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        g_cap_cnt = 0U;
+        g_mock_att_remain = 0; /* Stall BLE drain so 82-page 0x79/01 keeps g_ble_pg.active = 1 */
+        uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0xB5U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, sizeof(q79));
+        uint8_t map22[22] = {
+            22U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 3U,
+            0x00U, 3U, KR_KEY_A, KR_KEY_B, KR_KEY_X,
+            0x01U, 3U, 0x01U, 0x02U, 0x03U,
+            0x02U, 3U, 0x04U, 0x05U, 0x06U,
+            0x52U
+        };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, map22, sizeof(map22));
+        g_mock_att_remain = 512;
+        bt_ble_kr_run_in_btstack();
+        int m3_idx = cfw_cfg_find_remap_idx(KR_KEY_M3);
+        assert(m3_idx >= 0);
+        const cfw_remap_slot_t *m3s = &cfw_cfg_get()->remap[m3_idx];
+        assert(m3s->grp_cnt == 3U && m3s->grp[0].cnt == 3U
+               && m3s->grp[1].cnt == 3U && m3s->grp[2].cnt == 3U
+               && m3s->grp[2].codes[2] == 0x06U);
+        /* Last BLE reply MUST be 0x6C/10 ACK with exact SN 0x52 (2*567B = 1134B = 81 pages + 1 ACK) */
+        assert(g_cap_cnt == 81U + 1U);
+        assert(g_cap_pkts[81].data[1] == 0x6CU && g_cap_pkts[81].data[2] == 0x10U
+               && g_cap_pkts[81].data[4] == 0x00U && g_cap_pkts[81].data[5] == 0x52U);
+    }
+
+    /* 16. [P2] USB 31-page query filling all 31 TX slots + immediate `0x01 0x02` preserves ACK */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        c->macro[0].enabled = 1U; c->macro[0].step_count = 60U; /* 7 + 60*7 = 427B = EXACTLY 31 pages! */
+        c->macro[2].enabled = 0U;
+        for (uint8_t s = 0U; s < 60U; s++) {
+            c->macro[0].steps[s] = (cfw_macro_step_t){ GP_BTN_A, 50U, 20U };
+        }
+        bt_ble_kr_on_disconnect();
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t q79[5]   = { 0x05U, 0x79U, 0x01U, 0x03U, 0xC1U };
+        uint8_t mode2[4] = { 0x04U, 0x01U, 0x02U, 0xC2U };
+        bt_ble_kr_process_usb_packet(q79, sizeof(q79));
+        bt_ble_kr_process_usb_packet(mode2, sizeof(mode2)); /* Arrives when TX ring has 0 free slots! */
+        uint8_t  ursp[20];
+        uint8_t  ulen = 0U;
+        uint32_t cnt_79 = 0U, cnt_01 = 0U;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            if (ursp[1] == 0x79U && ursp[2] == 0x01U) {
+                cnt_79++;
+            } else if (ursp[1] == 0x01U && ursp[3] == 0xC2U) {
+                cnt_01++;
+                assert(cnt_79 == 31U);
+            } else {
+                assert(0);
+            }
+        }
+        assert(cnt_79 == 31U && cnt_01 == 1U);
+        bt_ble_kr_reset_usb_tunnel();
+    }
+
+    /* 17. [P2] Concurrent BLE `0x46`/`0x47` MUST NOT clobber or fake-stop active USB recording */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        bt_ble_kr_reset_usb_tunnel();
+        g_cap_cnt = 0U;
+
+        uint8_t rec_start[4] = { 0x04U, 0x46U, 0x00U, 0xD1U };
+        uint8_t rec_stop[4]  = { 0x04U, 0x47U, 0x00U, 0xD2U };
+        uint8_t ursp[20];
+        uint8_t ulen = 0U;
+        bt_ble_kr_process_usb_packet(rec_start, sizeof(rec_start));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x46U && ursp[2] == 0x00U);
+
+        gp_state_t raw, out;
+        memset(&raw, 0, sizeof(raw));
+        raw.dpad = 8U;
+        uint32_t t0 = g_mock_ms;
+        cfw_input_engine_tick(&raw, &out, t0 + 50U);
+        raw.buttons = GP_BTN_A;
+        cfw_input_engine_tick(&raw, &out, t0 + 100U);
+
+        /* BLE attempts to hijack recording (0x46) & stop recording (0x47) -> BOTH rejected with 0x01! */
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, rec_start, sizeof(rec_start));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, rec_stop, sizeof(rec_stop));
+        assert(g_cap_cnt == 2U && g_cap_pkts[0].data[1] == 0x46U && g_cap_pkts[0].data[2] == 0x01U);
+        assert(g_cap_pkts[1].data[1] == 0x47U && g_cap_pkts[1].data[2] == 0x01U);
+
+        /* USB stops recording cleanly & receives its original recorded step A (not wiped!) */
+        g_mock_ms = t0 + 160U;
+        bt_ble_kr_process_usb_packet(rec_stop, sizeof(rec_stop));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x47U && ursp[2] == 0x00U);
+        bt_ble_kr_tick(&out, &raw, t0 + 160U);
+        int saw_48_a = 0, saw_49 = 0;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            if (ursp[1] == 0x48U && ursp[7] == KR_KEY_A) saw_48_a = 1;
+            if (ursp[1] == 0x49U) saw_49 = 1;
+        }
+        assert(saw_48_a && saw_49);
+        bt_ble_kr_reset_usb_tunnel();
+    }
+
+    /* 18. [P1/P2] `0x53/13` capability flags, atomic `0x2E` M3 re-enable, & `0x6C/10` 254B budget */
+    {
+        cfw_cfg_reset_defaults(0);
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        g_cap_cnt = 0U;
+
+        uint8_t qcaps[5] = { 0x05U, 0x53U, 0x13U, 0x00U, 0xE1U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qcaps, sizeof(qcaps));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 8U
+               && g_cap_pkts[0].data[1] == 0x53U && g_cap_pkts[0].data[2] == 0x13U
+               && g_cap_pkts[0].data[4] == 0x00U && g_cap_pkts[0].data[5] == 0x03U);
+
+        /* Disable default 5-step M3 macro via `0x6C/10` -> restore remap -> atomic `0x2E` re-enables all 5 steps! */
+        uint8_t map_m3[11] = { 11U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 1U, 0U, 2U, KR_KEY_L, KR_KEY_R, 0xE2U };
+        uint8_t clr_m3[7]  = { 7U,  0x6CU, 0x10U, 0x00U, KR_KEY_M3, 0U, 0xE3U };
+        uint8_t ren_m3[7]  = { 7U,  0x2EU, 0x00U, 0x00U, KR_KEY_M3, 1U, 0xE4U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, map_m3, sizeof(map_m3));
+        assert(cfw_cfg_get()->macro[2].enabled == 0U && cfw_cfg_get()->macro[2].step_count == 5U);
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, clr_m3, sizeof(clr_m3));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, ren_m3, sizeof(ren_m3));
+        assert(cfw_cfg_get()->macro[2].enabled == 1U && cfw_cfg_get()->macro[2].step_count == 5U);
+
+        /* Enforce `0x6C/11` 254B table ceiling in `0x6C/10`: overfilling rejects with status 0x04
+         * and `0x6C/11` ALWAYS exports all 20 slots cleanly without dropping tail slots! */
+        uint32_t accepted = 0U, rejected = 0U;
+        for (uint32_t i = 0U; i < CFW_REMAP_SLOTS; i++) {
+            uint8_t set19[19] = {
+                19U, 0x6CU, 0x10U, 0x00U, g_cfw_remap_key_order[i], 3U,
+                0x00U, 2U, KR_KEY_A, KR_KEY_B,
+                0x01U, 2U, 0x01U, 0x02U,
+                0x02U, 2U, 0x04U, 0x05U,
+                (uint8_t)(0x10U + i)
+            };
+            g_cap_cnt = 0U;
+            bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set19, sizeof(set19));
+            assert(g_cap_cnt == 1U);
+            if (g_cap_pkts[0].data[4] == 0x00U) {
+                accepted++;
+            } else {
+                assert(g_cap_pkts[0].data[4] == 0x04U);
+                rejected++;
+            }
+        }
+        assert(accepted >= 16U && rejected > 0U);
+        /* Reassemble `0x6C/11` and confirm ALL 20 slots are present! */
+        g_cap_cnt = 0U;
+        uint8_t q6c11[5] = { 0x05U, 0x6CU, 0x11U, 0x03U, 0xE5U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q6c11, sizeof(q6c11));
+        uint8_t r6c[300];
+        uint32_t rlen = 0U;
+        for (uint32_t i = 0U; i < g_cap_cnt; i++) {
+            uint8_t dlen = (uint8_t)(g_cap_pkts[i].len - 7U);
+            memcpy(&r6c[rlen], &g_cap_pkts[i].data[6], dlen);
+            rlen += dlen;
+        }
+        assert(rlen >= 2U && (uint32_t)r6c[0] + 1U == rlen && r6c[0] <= 254U);
+        uint32_t pos = 1U, parsed_slots = 0U;
+        while (pos < rlen) {
+            uint8_t gc = r6c[pos + 1U];
+            pos += 2U;
+            for (uint8_t g = 0U; g < gc; g++) {
+                uint8_t kc = r6c[pos + 1U];
+                pos += 2U + kc;
+            }
+            parsed_slots++;
+        }
+        assert(parsed_slots == 20U);
+    }
+
+    /* 19. [P2] Shutdown `cfw_cfg_flush_until_clean()` drains mid-flush concurrent write before poweroff */
     {
         memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
         assert(cfw_cfg_store_init() == 0);
@@ -2203,7 +2491,7 @@ static void test_review_regression_gates(void)
         assert(cfw_cfg_get()->sleep_min == 25U);
     }
 
-    printf("[PASS] Review Regression Gates (13/13: USB 0x30/0x04 Fair Arb, M3 Remap/Hold-Loop/CFG+M3 Guard, BLE/USB Preempt & Macro Owner, Stack Bounds, Dirty-Seq & Shutdown Flush, 3-Grp/0-DZ, 122-Page 3x80 Macro, Back-to-Back USB Paging & EP1 Retry)\n");
+    printf("[PASS] Review Regression Gates (19/19: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Shutdown Flush, 122/255-Page Macro Snapshot, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E & 254B 0x6C/11 Budget)\n");
 }
 
 int main(int argc, char **argv)

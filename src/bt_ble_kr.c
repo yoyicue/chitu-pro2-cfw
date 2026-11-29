@@ -140,6 +140,11 @@ typedef enum {
 #define KR_PAGED_MAX_PAGES    255U
 #define KR_MACRO_79_MAX_BYTES (KR_PAGED_MAX_PAGES * 14U) /* 3570B: fits 3 x 80 single-key slots (1701B) */
 #define KR_DEFER_Q_SLOTS      8U
+#define KR_DEFER_MAX_CMD_LEN  32U /* Covers BLE long writes e.g. 22B..25B 3-group 0x6C/10 */
+
+/* Capability bits returned by CFW `0x53/13` QueryCfwCapabilities */
+#define KR_CAP_FULL_MACRO_EXPORT  0x0001U /* 255-page on-demand 0x79/01 without 1536B cap */
+#define KR_CAP_ATOMIC_2E_REENABLE 0x0002U /* 0x2E method 0..2 re-enables untouched macro steps */
 
 typedef struct {
     volatile uint8_t active;
@@ -149,12 +154,12 @@ typedef struct {
     uint8_t          slot;
     uint8_t          trail;
     uint8_t          total_pages;
-    uint8_t          next_page;     /* 1..total_pages */
+    uint16_t         next_page;     /* 1..total_pages (uint16_t avoids 255->0 wrap!) */
     uint16_t         plen;
     uint8_t          staged_len;    /* Non-zero if staged_pkt awaits TX ring space */
     uint8_t          staged_pkt[20];
     uint8_t          buf[KR_PAGED_BUF_CAP];
-    /* Streaming cursor for fmt == 3 (`0x79/01` on-demand encoder) */
+    /* Streaming cursor for fmt == 3 (`0x79/01` frozen-snapshot encoder) */
     uint8_t          m79_slot_steps[CFW_MACRO_SLOTS];
     uint8_t          m79_m;
     uint8_t          m79_stage;     /* 0=7B slot header, 1=step record */
@@ -166,11 +171,13 @@ typedef struct {
 
 typedef struct {
     uint8_t len;
-    uint8_t data[20];
+    uint8_t data[KR_DEFER_MAX_CMD_LEN];
 } kr_defer_cmd_t;
 
 static kr_paged_stream_t g_ble_pg;
 static kr_paged_stream_t g_usb_pg;
+static cfw_macro_slot_t  g_m79_snap[CFW_MACRO_SLOTS];
+static volatile uint8_t  g_m79_snap_owner; /* 0=free, 1=BLE, 2=USB */
 static kr_defer_cmd_t    g_ble_defer_q[KR_DEFER_Q_SLOTS];
 static volatile uint8_t  g_ble_defer_head;
 static volatile uint8_t  g_ble_defer_tail;
@@ -232,11 +239,14 @@ static void kr_drain_tx_q_btstack(void)
 {
     if (g_kr.con_handle == 0U) {
         local_irq_disable();
-        g_tx_tail        = g_tx_head;
-        g_ble_pg.active  = 0U;
+        g_tx_tail           = g_tx_head;
+        g_ble_pg.active     = 0U;
         g_ble_pg.staged_len = 0U;
-        g_ble_defer_head = 0U;
-        g_ble_defer_tail = 0U;
+        if (g_m79_snap_owner == 1U) {
+            g_m79_snap_owner = 0U;
+        }
+        g_ble_defer_head    = 0U;
+        g_ble_defer_tail    = 0U;
         local_irq_enable();
         return;
     }
@@ -382,7 +392,44 @@ static void kr_notify_ff11(const uint8_t *pkt, uint16_t len)
     kr_notify_handle(KR_H_FF11_VAL, pkt, len);
 }
 
-static uint8_t kr_macro_79_next_byte(kr_paged_stream_t *ps, const cfw_cfg_t *cfg)
+static void kr_m79_snap_release(kr_tx_dst_t dst)
+{
+    uint8_t owner = (dst == KR_DST_USB) ? 2U : 1U;
+    int wake_ble  = 0;
+    local_irq_disable();
+    if (g_m79_snap_owner == owner) {
+        g_m79_snap_owner = 0U;
+        if (dst == KR_DST_USB && g_ble_defer_tail != g_ble_defer_head) {
+            wake_ble = 1;
+        }
+    }
+    local_irq_enable();
+    if (wake_ble && g_kr.con_handle != 0U) {
+        stack_run_loop_resume();
+    }
+}
+
+static void kr_defer_push(kr_tx_dst_t dst, const uint8_t *buf, uint16_t len)
+{
+    uint8_t clen = (len > KR_DEFER_MAX_CMD_LEN) ? (uint8_t)KR_DEFER_MAX_CMD_LEN : (uint8_t)len;
+    if (dst == KR_DST_USB) {
+        uint8_t next = (uint8_t)((g_usb_defer_head + 1U) % KR_DEFER_Q_SLOTS);
+        if (next != g_usb_defer_tail) {
+            g_usb_defer_q[g_usb_defer_head].len = clen;
+            memcpy(g_usb_defer_q[g_usb_defer_head].data, buf, clen);
+            g_usb_defer_head = next;
+        }
+    } else {
+        uint8_t next = (uint8_t)((g_ble_defer_head + 1U) % KR_DEFER_Q_SLOTS);
+        if (next != g_ble_defer_tail) {
+            g_ble_defer_q[g_ble_defer_head].len = clen;
+            memcpy(g_ble_defer_q[g_ble_defer_head].data, buf, clen);
+            g_ble_defer_head = next;
+        }
+    }
+}
+
+static uint8_t kr_macro_79_next_byte(kr_paged_stream_t *ps)
 {
     while (ps->m79_m < CFW_MACRO_SLOTS) {
         uint8_t m   = ps->m79_m;
@@ -395,7 +442,7 @@ static uint8_t kr_macro_79_next_byte(kr_paged_stream_t *ps, const cfw_cfg_t *cfg
             ps->m79_step_len = 0U;
             continue;
         }
-        const cfw_macro_slot_t *ms = &cfg->macro[m];
+        const cfw_macro_slot_t *ms = &g_m79_snap[m];
         if (ps->m79_stage == 0U) {
             uint8_t hdr[7] = {
                 (uint8_t)(m + 1U),
@@ -458,14 +505,13 @@ static uint8_t kr_paged_format_page(kr_paged_stream_t *ps, uint8_t page, uint8_t
         uint16_t off  = (uint16_t)(page - 1U) * 14U;
         uint16_t rem  = (off < ps->plen) ? (uint16_t)(ps->plen - off) : 0U;
         uint8_t  dlen = (rem > 14U) ? 14U : (uint8_t)rem;
-        const cfw_cfg_t *cfg = cfw_cfg_get();
         pkt[0] = (uint8_t)(dlen + 6U);
         pkt[1] = ps->cmd;
         pkt[2] = ps->sub;
         pkt[3] = ps->total_pages;
         pkt[4] = page;
         for (uint8_t i = 0U; i < dlen; i++) {
-            pkt[5U + i] = kr_macro_79_next_byte(ps, cfg);
+            pkt[5U + i] = kr_macro_79_next_byte(ps);
         }
         pkt[5U + dlen] = ps->trail;
         return pkt[0];
@@ -523,19 +569,22 @@ static void kr_paged_pump_ble_only(void)
     if (g_kr.con_handle == 0U || (g_kr.ccc_ff02 & 0x01U) == 0U) {
         g_ble_pg.active     = 0U;
         g_ble_pg.staged_len = 0U;
+        kr_m79_snap_release(KR_DST_BLE);
         return;
     }
-    while (g_ble_pg.active && g_ble_pg.next_page <= g_ble_pg.total_pages) {
+    while (g_ble_pg.active && g_ble_pg.next_page <= (uint16_t)g_ble_pg.total_pages) {
         if (g_ble_pg.staged_len == 0U) {
-            g_ble_pg.staged_len = kr_paged_format_page(&g_ble_pg, g_ble_pg.next_page, g_ble_pg.staged_pkt);
+            g_ble_pg.staged_len = kr_paged_format_page(&g_ble_pg, (uint8_t)g_ble_pg.next_page, g_ble_pg.staged_pkt);
         }
         if (!kr_ble_tx_try_push(KR_H_FF02_VAL, g_ble_pg.staged_pkt, g_ble_pg.staged_len)) {
             break;
         }
         g_ble_pg.staged_len = 0U;
-        g_ble_pg.next_page++;
-        if (g_ble_pg.next_page > g_ble_pg.total_pages) {
+        if (g_ble_pg.next_page >= (uint16_t)g_ble_pg.total_pages) {
             g_ble_pg.active = 0U;
+            kr_m79_snap_release(KR_DST_BLE);
+        } else {
+            g_ble_pg.next_page++;
         }
     }
 }
@@ -545,7 +594,12 @@ static void kr_paged_pump_ble(void)
     kr_paged_pump_ble_only();
     while (!g_ble_pg.active && g_ble_defer_tail != g_ble_defer_head && kr_ble_tx_free_slots() >= 2U) {
         uint8_t idx = g_ble_defer_tail;
-        kr_defer_cmd_t cmd = g_ble_defer_q[idx];
+        const kr_defer_cmd_t *peek = &g_ble_defer_q[idx];
+        if (peek->len >= 3U && peek->data[1] == 0x79U && peek->data[2] == 0x01U
+            && g_m79_snap_owner != 0U && g_m79_snap_owner != 1U) {
+            break;
+        }
+        kr_defer_cmd_t cmd = *peek;
         g_ble_defer_tail = (uint8_t)((idx + 1U) % KR_DEFER_Q_SLOTS);
         kr_process_packet_dst(cmd.data, cmd.len, KR_DST_BLE);
         kr_paged_pump_ble_only();
@@ -560,19 +614,22 @@ static void kr_paged_pump_usb_only(void)
     if (!g_usb_kr_active) {
         g_usb_pg.active     = 0U;
         g_usb_pg.staged_len = 0U;
+        kr_m79_snap_release(KR_DST_USB);
         return;
     }
-    while (g_usb_pg.active && g_usb_pg.next_page <= g_usb_pg.total_pages) {
+    while (g_usb_pg.active && g_usb_pg.next_page <= (uint16_t)g_usb_pg.total_pages) {
         if (g_usb_pg.staged_len == 0U) {
-            g_usb_pg.staged_len = kr_paged_format_page(&g_usb_pg, g_usb_pg.next_page, g_usb_pg.staged_pkt);
+            g_usb_pg.staged_len = kr_paged_format_page(&g_usb_pg, (uint8_t)g_usb_pg.next_page, g_usb_pg.staged_pkt);
         }
         if (!kr_usb_tx_try_push(g_usb_pg.staged_pkt, g_usb_pg.staged_len)) {
             break;
         }
         g_usb_pg.staged_len = 0U;
-        g_usb_pg.next_page++;
-        if (g_usb_pg.next_page > g_usb_pg.total_pages) {
+        if (g_usb_pg.next_page >= (uint16_t)g_usb_pg.total_pages) {
             g_usb_pg.active = 0U;
+            kr_m79_snap_release(KR_DST_USB);
+        } else {
+            g_usb_pg.next_page++;
         }
     }
 }
@@ -582,7 +639,12 @@ static void kr_paged_pump_usb(void)
     kr_paged_pump_usb_only();
     while (!g_usb_pg.active && g_usb_defer_tail != g_usb_defer_head && kr_usb_tx_free_slots() >= 2U) {
         uint8_t idx = g_usb_defer_tail;
-        kr_defer_cmd_t cmd = g_usb_defer_q[idx];
+        const kr_defer_cmd_t *peek = &g_usb_defer_q[idx];
+        if (peek->len >= 3U && peek->data[1] == 0x79U && peek->data[2] == 0x01U
+            && g_m79_snap_owner != 0U && g_m79_snap_owner != 2U) {
+            break;
+        }
+        kr_defer_cmd_t cmd = *peek;
         g_usb_defer_tail = (uint8_t)((idx + 1U) % KR_DEFER_Q_SLOTS);
         kr_process_packet_dst(cmd.data, cmd.len, KR_DST_USB);
         kr_paged_pump_usb_only();
@@ -759,6 +821,43 @@ static void kr_send_77_08_dump(kr_tx_dst_t dst, const cfw_cfg_t *cfg)
     kr_send_paged_sub_ex(dst, 0x77U, 0x08U, d, 142U, 0x01U);
 }
 
+/* Measure exact byte count of one `0x6C/11` slot record */
+static uint16_t kr_6c_11_slot_bytes(const cfw_remap_slot_t *rs)
+{
+    if (rs->grp_cnt == 0U || rs->grp[0].cnt == 0U) {
+        return 2U;
+    }
+    uint8_t  gc   = (rs->grp_cnt <= CFW_REMAP_GROUPS) ? rs->grp_cnt : CFW_REMAP_GROUPS;
+    uint16_t need = 2U;
+    for (uint8_t g = 0U; g < gc; g++) {
+        uint8_t kc = (rs->grp[g].cnt <= CFW_REMAP_MAX_TARGETS)
+                   ? rs->grp[g].cnt : CFW_REMAP_MAX_TARGETS;
+        need = (uint16_t)(need + 2U + kc);
+    }
+    return need;
+}
+
+/* Measure total `0x6C/11` payload bytes (excluding leading 1B length) with optional candidate override */
+static uint16_t kr_6c_11_total_bytes(const cfw_cfg_t *cfg, int override_idx,
+                                     const cfw_remap_slot_t *override_rs,
+                                     int override_gidx, uint8_t override_gdst)
+{
+    uint16_t tot = 0U;
+    for (uint32_t i = 0U; i < CFW_REMAP_SLOTS; i++) {
+        const cfw_remap_slot_t *rs = ((int)i == override_idx && override_rs != NULL)
+                                   ? override_rs : &cfg->remap[i];
+        tot = (uint16_t)(tot + kr_6c_11_slot_bytes(rs));
+    }
+    static const uint8_t grp_keys[3] = { KR_KEY_DPAD, KR_KEY_LSTICK, KR_KEY_RSTICK };
+    for (uint32_t g = 0U; g < 3U; g++) {
+        uint8_t gdst = ((int)g == override_gidx) ? override_gdst : cfg->stick_group_map[g];
+        if (gdst != 0U && gdst != grp_keys[g]) {
+            tot = (uint16_t)(tot + 5U);
+        }
+    }
+    return tot;
+}
+
 /* Build & stream `0x6C/11` multi-key remap query (QueryMultiMappingKeyReq layout) */
 static void kr_send_6c_11_remap(kr_tx_dst_t dst, uint8_t slot, const cfw_cfg_t *cfg)
 {
@@ -816,17 +915,33 @@ static void kr_send_6c_11_remap(kr_tx_dst_t dst, uint8_t slot, const cfw_cfg_t *
     kr_send_paged_slot13(dst, 0x6CU, 0x11U, slot, buf, pos);
 }
 
-/* Build & stream `0x79/01` macro steps query on demand (no 1536B static cap; up to 255 pages / 3570B) */
+/* Build & stream `0x79/01` macro steps query from a frozen snapshot (up to 255 pages / 3570B) */
 static void kr_send_79_01_macro(kr_tx_dst_t dst, const cfw_cfg_t *cfg, uint8_t sn)
 {
     if (dst == KR_DST_BLE && (g_kr.ccc_ff02 & 0x01U) == 0U) {
         return;
     }
+    uint8_t my_owner = (dst == KR_DST_USB) ? 2U : 1U;
+    int busy = 0;
+    local_irq_disable();
+    if (g_m79_snap_owner != 0U && g_m79_snap_owner != my_owner) {
+        busy = 1;
+    } else {
+        g_m79_snap_owner = my_owner;
+        memcpy(g_m79_snap, cfg->macro, sizeof(g_m79_snap));
+    }
+    local_irq_enable();
+    if (busy) {
+        uint8_t req5[5] = { 0x05U, 0x79U, 0x01U, 0x03U, sn };
+        kr_defer_push(dst, req5, sizeof(req5));
+        return;
+    }
+
     uint16_t total_len = 0U;
     uint8_t  slot_steps[CFW_MACRO_SLOTS] = { 0U, 0U, 0U };
 
     for (uint8_t m = 0U; m < CFW_MACRO_SLOTS; m++) {
-        const cfw_macro_slot_t *ms = &cfg->macro[m];
+        const cfw_macro_slot_t *ms = &g_m79_snap[m];
         uint8_t cnt = (ms->enabled && ms->step_count <= CFW_MACRO_MAX_STEPS)
                     ? ms->step_count : 0U;
         if (cnt == 0U) {
@@ -854,6 +969,7 @@ static void kr_send_79_01_macro(kr_tx_dst_t dst, const cfw_cfg_t *cfg, uint8_t s
     }
 
     if (total_len == 0U) {
+        kr_m79_snap_release(dst);
         uint8_t empty1[1] = { 0x00U };
         kr_send_paged_sub_ex(dst, 0x79U, 0x01U, empty1, 1U, sn);
         return;
@@ -1051,6 +1167,9 @@ static void kr_process_packet_dst(const uint8_t *buf, uint16_t len, kr_tx_dst_t 
                 cfg->macro[m_idx].enabled = 0U;
             } else {
                 cfg->macro[m_idx].trigger_method = (buf[5] <= 2U) ? buf[5] : 1U;
+                if (cfg->macro[m_idx].step_count > 0U) {
+                    cfg->macro[m_idx].enabled = 1U;
+                }
             }
             cfw_cfg_mark_dirty(now);
         }
@@ -1087,6 +1206,18 @@ static void kr_process_packet_dst(const uint8_t *buf, uint16_t len, kr_tx_dst_t 
             if (rc == (uint8_t)CFW_OTA_OK) {
                 cfw_ota_request_reboot(now);
             }
+        } else if (sub == 0x13U) {
+            /* QueryCfwCapabilities: [08][53][13][00][status=00][cap_lo][cap_hi][SN] */
+            uint16_t caps = KR_CAP_FULL_MACRO_EXPORT | KR_CAP_ATOMIC_2E_REENABLE;
+            rsp[0] = 0x08U;
+            rsp[1] = 0x53U;
+            rsp[2] = 0x13U;
+            rsp[3] = buf[3];
+            rsp[4] = 0x00U;
+            rsp[5] = (uint8_t)(caps & 0xFFU);
+            rsp[6] = (uint8_t)((caps >> 8) & 0xFFU);
+            rsp[7] = sn;
+            kr_send_pkt(dst, rsp, 8U);
         } else {
             kr_send_ack6(dst, 0x53U, sub, buf[3], 0x04U, sn);
         }
@@ -1273,15 +1404,22 @@ static void kr_process_packet_dst(const uint8_t *buf, uint16_t len, kr_tx_dst_t 
         uint8_t slot    = buf[3];
         uint8_t src_k   = buf[4];
         uint8_t grp_cnt = (len >= 7U) ? buf[5] : 0U;
+        uint8_t status  = 0x00U;
         if (src_k == KR_KEY_DPAD || src_k == KR_KEY_LSTICK || src_k == KR_KEY_RSTICK) {
-            uint8_t dst = (len >= 10U && grp_cnt >= 1U) ? buf[8] : src_k;
-            (void)cfw_cfg_set_single_remap(src_k, dst ? dst : src_k);
-            cfw_cfg_mark_dirty(now);
+            uint8_t gidx    = (src_k == KR_KEY_DPAD) ? 0U : ((src_k == KR_KEY_LSTICK) ? 1U : 2U);
+            uint8_t grp_dst = (len >= 10U && grp_cnt >= 1U && buf[8] != 0U) ? buf[8] : src_k;
+            if (kr_6c_11_total_bytes(cfg, -1, NULL, (int)gidx, grp_dst) > 254U) {
+                status = 0x04U;
+            } else {
+                (void)cfw_cfg_set_single_remap(src_k, grp_dst);
+                cfw_cfg_mark_dirty(now);
+            }
         } else {
             int idx = cfw_cfg_find_remap_idx(src_k);
             if (idx >= 0) {
-                cfw_remap_slot_t *rs = &cfg->remap[idx];
-                memset(rs->grp, 0, sizeof(rs->grp));
+                cfw_remap_slot_t cand;
+                memset(&cand, 0, sizeof(cand));
+                cand.src_kr    = cfg->remap[idx].src_kr;
                 uint16_t off   = 6U;
                 uint8_t  out_g = 0U;
                 for (uint8_t g = 0U; g < grp_cnt && out_g < CFW_REMAP_GROUPS && (off + 1U) < (len - 1U); g++) {
@@ -1291,24 +1429,31 @@ static void kr_process_packet_dst(const uint8_t *buf, uint16_t len, kr_tx_dst_t 
                     uint8_t stored = 0U;
                     for (uint8_t k = 0U; k < kcnt && off < (len - 1U); k++, off++) {
                         if (buf[off] != KR_KEY_NONE && stored < CFW_REMAP_MAX_TARGETS) {
-                            rs->grp[out_g].codes[stored++] = buf[off];
+                            cand.grp[out_g].codes[stored++] = buf[off];
                         }
                     }
                     if (stored > 0U) {
-                        rs->grp[out_g].type = gtype;
-                        rs->grp[out_g].cnt  = stored;
+                        cand.grp[out_g].type = gtype;
+                        cand.grp[out_g].cnt  = stored;
                         out_g++;
                     }
                 }
-                rs->grp_cnt = out_g;
-                int m_idx = find_macro_slot_idx(src_k);
-                if (m_idx >= 0 && out_g > 0U) {
-                    cfg->macro[m_idx].enabled = 0U;
+                cand.grp_cnt = out_g;
+                /* Enforce the 1-byte `0x6C/11` wire length ceiling (<= 254B) at write time
+                 * so every accepted mapping is guaranteed to export without dropping slots. */
+                if (kr_6c_11_total_bytes(cfg, idx, &cand, -1, 0U) > 254U) {
+                    status = 0x04U;
+                } else {
+                    cfg->remap[idx] = cand;
+                    int m_idx = find_macro_slot_idx(src_k);
+                    if (m_idx >= 0 && out_g > 0U) {
+                        cfg->macro[m_idx].enabled = 0U;
+                    }
+                    cfw_cfg_mark_dirty(now);
                 }
-                cfw_cfg_mark_dirty(now);
             }
         }
-        kr_send_ack6(dst, 0x6CU, 0x10U, slot, 0x00U, sn);
+        kr_send_ack6(dst, 0x6CU, 0x10U, slot, status, sn);
     } else if (cmd == 0x6CU && len >= 4U && buf[2] == 0x11U) {
         uint8_t slot = (len >= 5U) ? buf[3] : 0x03U;
         kr_send_6c_11_remap(dst, slot, cfg);
@@ -1419,15 +1564,22 @@ static void kr_process_packet_dst(const uint8_t *buf, uint16_t len, kr_tx_dst_t 
     } else if (cmd == 0x3CU) {
         kr_send_ack4(dst, 0x3CU, 0x00U, sn);
     } else if (cmd == 0x46U) {
-        g_macro_rec_owner = (dst == KR_DST_USB) ? 2U : 1U;
-        cfw_input_ble_macro_start(now);
-        kr_send_ack4(dst, 0x46U, 0x00U, sn);
+        uint8_t my_owner = (dst == KR_DST_USB) ? 2U : 1U;
+        if (g_macro_rec_owner != 0U && g_macro_rec_owner != my_owner) {
+            kr_send_ack4(dst, 0x46U, 0x01U, sn);
+        } else {
+            g_macro_rec_owner = my_owner;
+            cfw_input_ble_macro_start(now);
+            kr_send_ack4(dst, 0x46U, 0x00U, sn);
+        }
     } else if (cmd == 0x47U) {
         uint8_t my_owner = (dst == KR_DST_USB) ? 2U : 1U;
-        if (g_macro_rec_owner == my_owner || g_macro_rec_owner == 0U) {
+        if (g_macro_rec_owner != 0U && g_macro_rec_owner != my_owner) {
+            kr_send_ack4(dst, 0x47U, 0x01U, sn);
+        } else {
             cfw_input_ble_macro_stop(now);
+            kr_send_ack4(dst, 0x47U, 0x00U, sn);
         }
-        kr_send_ack4(dst, 0x47U, 0x00U, sn);
     } else if (cmd == 0x4DU) {
         /* QueryMacroKeyNumRep */
         rsp[0] = 0x07U; rsp[1] = 0x4DU; rsp[2] = 0x01U;
@@ -1985,14 +2137,10 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
     if (buf == NULL || len < 3U) {
         return;
     }
-    if (g_ble_pg.active || g_ble_defer_tail != g_ble_defer_head) {
-        uint8_t clen = (len > 20U) ? 20U : (uint8_t)len;
-        uint8_t next = (uint8_t)((g_ble_defer_head + 1U) % KR_DEFER_Q_SLOTS);
-        if (next != g_ble_defer_tail) {
-            g_ble_defer_q[g_ble_defer_head].len = clen;
-            memcpy(g_ble_defer_q[g_ble_defer_head].data, buf, clen);
-            g_ble_defer_head = next;
-        }
+    int tx_low = (g_kr.con_handle != 0U && (g_kr.ccc_ff02 & 0x01U) != 0U
+                  && kr_ble_tx_free_slots() < 2U) ? 1 : 0;
+    if (g_ble_pg.active || g_ble_defer_tail != g_ble_defer_head || tx_low) {
+        kr_defer_push(KR_DST_BLE, buf, len);
         return;
     }
     kr_process_packet_dst(buf, len, KR_DST_BLE);
@@ -2096,6 +2244,9 @@ void bt_ble_kr_on_connect(uint16_t con_handle)
     g_tx_tail           = 0U;
     g_ble_pg.active     = 0U;
     g_ble_pg.staged_len = 0U;
+    if (g_m79_snap_owner == 1U) {
+        g_m79_snap_owner = 0U;
+    }
     g_ble_defer_head    = 0U;
     g_ble_defer_tail    = 0U;
     g_ota_rx_head       = 0U;
@@ -2122,6 +2273,9 @@ void bt_ble_kr_on_disconnect(void)
     g_tx_tail           = 0U;
     g_ble_pg.active     = 0U;
     g_ble_pg.staged_len = 0U;
+    if (g_m79_snap_owner == 1U) {
+        g_m79_snap_owner = 0U;
+    }
     g_ble_defer_head    = 0U;
     g_ble_defer_tail    = 0U;
     g_ota_rx_head       = 0U;
@@ -2135,15 +2289,9 @@ void bt_ble_kr_process_usb_packet(const uint8_t *buf, uint16_t len)
         return;
     }
     g_usb_kr_active = 1U;
-    if (g_usb_pg.active || g_usb_defer_tail != g_usb_defer_head) {
-        uint8_t clen = (len > 20U) ? 20U : (uint8_t)len;
-        uint8_t next = (uint8_t)((g_usb_defer_head + 1U) % KR_DEFER_Q_SLOTS);
-        if (next != g_usb_defer_tail) {
-            g_usb_defer_q[g_usb_defer_head].len = clen;
-            memcpy(g_usb_defer_q[g_usb_defer_head].data, buf, clen);
-            g_usb_defer_head = next;
-        }
-        kr_paged_pump_usb();
+    kr_paged_pump_usb();
+    if (g_usb_pg.active || g_usb_defer_tail != g_usb_defer_head || kr_usb_tx_free_slots() < 2U) {
+        kr_defer_push(KR_DST_USB, buf, len);
         return;
     }
     kr_process_packet_dst(buf, len, KR_DST_USB);
@@ -2190,10 +2338,17 @@ int bt_ble_kr_pop_usb_reply(uint8_t out20[20], uint8_t *len_out)
 
 void bt_ble_kr_reset_usb_tunnel(void)
 {
+    int wake_ble = 0;
     local_irq_disable();
     if (g_macro_rec_owner == 2U) {
         cfw_input_ble_macro_stop(br23_millis());
         g_macro_rec_owner = 0U;
+    }
+    if (g_m79_snap_owner == 2U) {
+        g_m79_snap_owner = 0U;
+        if (g_ble_defer_tail != g_ble_defer_head) {
+            wake_ble = 1;
+        }
     }
     g_usb_tx_head       = 0U;
     g_usb_tx_tail       = 0U;
@@ -2204,6 +2359,9 @@ void bt_ble_kr_reset_usb_tunnel(void)
     g_usb_kr_active     = 0U;
     g_usb_kb_mode       = 0U;
     local_irq_enable();
+    if (wake_ble && g_kr.con_handle != 0U) {
+        stack_run_loop_resume();
+    }
 }
 
 void bt_ble_kr_notify_imu_cal_done(int ok)
