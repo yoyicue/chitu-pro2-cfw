@@ -14,11 +14,14 @@ Enforces hardware safety invariants before touching SPI NOR Flash:
 """
 import argparse
 import os
+import queue
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -103,7 +106,7 @@ def validate_backup_1m(path: str) -> dict:
     return validate_bank_b_bytes(raw[BANK_B_ADDR:BANK_B_END_LIMIT])
 
 
-def run_uboot(args: argparse.Namespace, commands: list[str]) -> None:
+def _build_uboot_cmd(args: argparse.Namespace, commands: list[str] | None, unbuffered: bool = False) -> list[str]:
     if sys.platform == "darwin":
         raise RuntimeError(
             "macOS kernel driver `IOUSBMassStorageDriver` exclusively locks BR23UBOOT1.00 (4c4a:2342, "
@@ -112,19 +115,170 @@ def run_uboot(args: argparse.Namespace, commands: list[str]) -> None:
             "  - For 1 MiB backup / Bank-A flash (`flash_safe.py` / `jl-uboot-tool`), please run on Linux, Windows,\n"
             "    or a macOS Linux VM (UTM / Parallels / VMware) with USB passthrough (plug directly into a native Mac USB-C port, avoiding Hubs)."
         )
-    tool = find_uboot_tool(args.uboot_tool)
+    tool = list(find_uboot_tool(args.uboot_tool))
     if sys.platform == "win32":
         # Defensively ensure upstream jl-uboot-tool/scsiio/win32port.py has 64-bit Win32 ctypes prototypes
         # before opening \\.\HardDiskVolume* (prevents 64-bit HANDLE truncation / WDF handle leaks).
         tool_script = tool[-1] if len(tool) >= 1 else ""
         if tool_script and os.path.exists(tool_script):
             fetch_deps.patch_uboot_tool_win32(os.path.dirname(os.path.abspath(tool_script)))
+    if unbuffered and len(tool) >= 2 and os.path.basename(tool[0]).lower().startswith("python"):
+        tool = [tool[0], "-u"] + tool[1:]
     cmd = ([] if not args.sudo else ["sudo"]) + tool
     if args.device:
         cmd += ["--device", args.device]
-    cmd += ["--chip", "BR23"] + commands
+    cmd += ["--chip", "BR23"]
+    if commands:
+        cmd += commands
+    return cmd
+
+
+def run_uboot(args: argparse.Namespace, commands: list[str]) -> None:
+    cmd = _build_uboot_cmd(args, commands, unbuffered=False)
     print("Running:", " ".join(cmd))
     subprocess.run(cmd, check=True)
+
+
+class UbootSession:
+    """Single-process interactive jluboottool session bound to ONE opened device handle.
+
+    Prevents device drift across multi-step operations (read Bank B -> verify CRC -> erase Bank A)
+    even when `--device` is omitted, because jluboottool opens `JL_MSCDevice(devpath)` once and
+    keeps that exact OS handle open across every command in `DasShell.cmdloop()`.
+    """
+
+    PROMPT = b"=>JL: "
+    MULTI_DEV_MARKERS = (b"please choose", b"[0..")
+    ERROR_MARKERS = (
+        "Traceback (most recent call last)",
+        "SCSIException",
+        "Can't open file",
+        "Failed",
+        "Not enough arguments",
+        "is not a number",
+    )
+
+    def __init__(self, args: argparse.Namespace, startup_timeout: float = 60.0) -> None:
+        self._args = args
+        self._startup_timeout = startup_timeout
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._q: queue.Queue[bytes | None] = queue.Queue()
+        self._buf = bytearray()
+
+    def _reader_loop(self, stream) -> None:
+        try:
+            while True:
+                chunk = stream.read(256)
+                if not chunk:
+                    break
+                self._q.put(chunk)
+        finally:
+            self._q.put(None)
+
+    def _read_until_prompt(self, timeout: float) -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            idx = self._buf.find(self.PROMPT)
+            if idx != -1:
+                out = bytes(self._buf[:idx])
+                del self._buf[: idx + len(self.PROMPT)]
+                return out.decode("utf-8", errors="replace")
+            for marker in self.MULTI_DEV_MARKERS:
+                if marker in self._buf:
+                    text = bytes(self._buf).decode("utf-8", errors="replace")
+                    self._abort_proc()
+                    raise RuntimeError(
+                        "Multiple BR23 UBOOT devices detected; pass `--device` explicitly "
+                        f"to bind rollback to one controller.\n{text}"
+                    )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                text = bytes(self._buf).decode("utf-8", errors="replace")
+                self._abort_proc()
+                raise TimeoutError(f"Timed out waiting for UBOOT shell prompt (=>JL: ). Output:\n{text}")
+            try:
+                chunk = self._q.get(timeout=min(rem, 0.25))
+            except queue.Empty:
+                continue
+            if chunk is None:
+                rc = self._proc.wait(timeout=5) if self._proc is not None else -1
+                text = bytes(self._buf).decode("utf-8", errors="replace")
+                raise RuntimeError(
+                    f"UBOOT session exited unexpectedly (rc={rc}) before prompt.\n{text}"
+                )
+            self._buf.extend(chunk)
+
+    def _abort_proc(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.stdin is not None and not self._proc.stdin.closed:
+                try:
+                    self._proc.stdin.write(b"q\nexit\n")
+                    self._proc.stdin.flush()
+                except OSError:
+                    pass
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        if self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=2)
+
+    def __enter__(self) -> "UbootSession":
+        cmd = _build_uboot_cmd(self._args, None, unbuffered=True)
+        print("Starting single-device UBOOT session:", " ".join(cmd))
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        t = threading.Thread(target=self._reader_loop, args=(self._proc.stdout,), daemon=True)
+        t.start()
+        self._read_until_prompt(self._startup_timeout)
+        return self
+
+    def run_cmd(self, command: str, timeout: float = 120.0) -> str:
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.write((command + "\n").encode("utf-8"))
+        self._proc.stdin.flush()
+        out = self._read_until_prompt(timeout)
+        for err in self.ERROR_MARKERS:
+            if err in out:
+                raise RuntimeError(f"UBOOT command `{command}` failed:\n{out}")
+        return out
+
+    def finish_with_reset(self, timeout: float = 15.0) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        try:
+            self._proc.stdin.write(b"reset\nexit\n")
+            self._proc.stdin.flush()
+            self._proc.stdin.close()
+        except OSError:
+            pass
+        rc = self._proc.wait(timeout=timeout)
+        if rc != 0:
+            rem = bytes(self._buf).decode("utf-8", errors="replace")
+            raise RuntimeError(f"UBOOT session reset exited with rc={rc}:\n{rem}")
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._proc is None:
+            return
+        if self._proc.poll() is None:
+            try:
+                if self._proc.stdin is not None and not self._proc.stdin.closed:
+                    self._proc.stdin.write(b"exit\n")
+                    self._proc.stdin.flush()
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                self._proc.kill()
+                self._proc.wait(timeout=2)
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
@@ -166,26 +320,32 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 
 def cmd_rollback(args: argparse.Namespace) -> int:
-    print("Step 1/3: Reading live Bank B header (0x07C000) from device before touching Bank A...")
-    with tempfile.TemporaryDirectory(prefix="chitu_rollback_") as tmpdir:
+    print("Step 1/3: Opening single-device UBOOT session & reading live Bank B header (0x07C000)...")
+    with tempfile.TemporaryDirectory(prefix="chitu_rollback_") as tmpdir, UbootSession(args) as sess:
         hdr_path = os.path.join(tmpdir, "bank_b_hdr.bin")
-        run_uboot(args, [f"read 0x{BANK_B_ADDR:x} 0x1000 {hdr_path}"])
+        sess.run_cmd(f"read 0x{BANK_B_ADDR:x} 0x1000 {hdr_path}")
+        if not os.path.exists(hdr_path):
+            raise RuntimeError("UBOOT session did not produce Bank B header file!")
         seq, sz, _ = parse_bank_b_header(open(hdr_path, "rb").read())
 
         read_len = ((32 + sz + 0xFFF) // 0x1000) * 0x1000
         if BANK_B_ADDR + read_len > BANK_B_END_LIMIT:
             read_len = BANK_B_END_LIMIT - BANK_B_ADDR
-        print(f"Step 2/3: Reading & CRC-verifying live Bank B ({32 + sz} B, seq={seq})...")
+        print(f"Step 2/3: Reading & CRC-verifying live Bank B on the SAME device ({32 + sz} B, seq={seq})...")
         bank_path = os.path.join(tmpdir, "bank_b_live.bin")
-        run_uboot(args, [f"read 0x{BANK_B_ADDR:x} 0x{read_len:x} {bank_path}"])
+        sess.run_cmd(f"read 0x{BANK_B_ADDR:x} 0x{read_len:x} {bank_path}")
+        if not os.path.exists(bank_path):
+            raise RuntimeError("UBOOT session did not produce live Bank B image file!")
         info = validate_bank_b_bytes(open(bank_path, "rb").read())
         print(
             f"  [OK] Live Bank B verified healthy: seq={info['bank_b_seq']}, "
             f"size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}"
         )
 
-    print("Step 3/3: Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) & resetting...")
-    run_uboot(args, [f"erase 0x{BANK_A_ADDR:x} 0x1000", "reset"])
+        print("Step 3/3: Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) & resetting...")
+        sess.run_cmd(f"erase 0x{BANK_A_ADDR:x} 0x1000")
+        sess.finish_with_reset()
+
     print("[DONE] Rolled back to verified Bank B image!")
     return 0
 
