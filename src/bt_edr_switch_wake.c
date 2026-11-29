@@ -137,11 +137,11 @@ extern void     __real_lmp_acl_c_handler(void *conn, uint8_t *rx_bulk,
 #define SW_SEC_WAIT_DISC     4U
 #define SW_SEC_PAGE_DELAY    5U
 
-#define SW_WAKE_L2CAP_TRIES        3U
+#define SW_WAKE_L2CAP_TRIES        2U
 #define SW_WAKE_L2CAP_FIRST_MS     40U
-#define SW_WAKE_L2CAP_STEP_MS      160U
-#define SW_WAKE_DISC_HOLD_MS       100U
-#define SW_WAKE_PAGE_DELAY_MS      100U
+#define SW_WAKE_L2CAP_STEP_MS      560U
+#define SW_WAKE_DISC_HOLD_MS       900U
+#define SW_WAKE_PAGE_DELAY_MS      80U
 
 typedef struct {
     int (*resume)(void *task);
@@ -168,6 +168,7 @@ _Static_assert(sizeof(sw_link_task_t) == 28U, "sw_link_task_t ABI size");
 typedef struct {
     uint8_t        rx_buf[32];    /* Exchange-memory RX target */
     uint8_t        tx_buf[24];    /* Exchange-memory TX payload (18B) */
+    uint8_t        fhs_buf[18];   /* Snapshot of verified 0x8F FHS payload */
     uint8_t        remote_mac[6]; /* Target console BD_ADDR (LE) */
     uint8_t        local_mac[6];  /* Bonded local Pro Controller BD_ADDR (LE) */
     uint8_t        wake_bch[5];   /* Inverted-prefix BCH access code */
@@ -179,12 +180,17 @@ typedef struct {
     volatile uint8_t finish_req;  /* 1 when ISR requests task-context teardown */
     volatile uint8_t task_unlinked; /* 1 when link_task_del() already ran before handoff */
     uint8_t        agc_idx;       /* Cycles RX AGC gain across resumes */
+    uint16_t       fhs_bo;        /* Snapshot of RX bit-offset at 0x8F FHS arrival */
+    uint32_t       fhs_clkn;      /* Snapshot of RX CLKN at 0x8F FHS arrival */
     uint32_t       deadline_clkn;
     void          *frame;
     sw_link_task_t task;
 } sw_wake_ctx_t;
 
-static const uint8_t k_wake_ch[3]  = { 0U, 0U, 78U };
+/* Channel 0 (2402 MHz, unwhitened) yields 100% 32 ms Slave ACL handoff on
+ * Switch 1 consoles; staying on channel 0 avoids 5.2 s handoff timeouts seen
+ * on channel 78 while preserving the 3-slot AGC rotation cadence. */
+static const uint8_t k_wake_ch[3]  = { 0U, 0U, 0U };
 static const uint8_t k_wake_agc[6] = { 8U, 8U, 21U, 21U, 27U, 27U };
 
 static sw_wake_ctx_t *volatile g_wake_ctx;
@@ -262,9 +268,9 @@ static void sw_wake_acl_reset(void)
 static int sw_wake_handoff_slave_acl(sw_wake_ctx_t *ctx)
 {
     uint8_t *f       = (uint8_t *)ctx->frame;
-    uint8_t  lt_addr = (uint8_t)(ctx->rx_buf[0] & 0x07U);
+    uint8_t  lt_addr = (uint8_t)(ctx->fhs_buf[0] & 0x07U);
     uint8_t  peer_mac[6];
-    memcpy(peer_mac, &ctx->rx_buf[1], 6U);
+    memcpy(peer_mac, &ctx->fhs_buf[1], 6U);
 
     if (lt_addr == 0U || memcmp(peer_mac, ctx->remote_mac, 6U) != 0) {
         g_wake_stats.rx_mismatch_cnt++;
@@ -275,15 +281,15 @@ static int sw_wake_handoff_slave_acl(sw_wake_ctx_t *ctx)
     bredr_bd_frame_disable(f);
     bb_timer_clear();
 
-    uint32_t sw_clk = (((uint32_t)(ctx->rx_buf[16] & 0x1FU) << 24)
-                     | ((uint32_t)ctx->rx_buf[15] << 16)
-                     | ((uint32_t)ctx->rx_buf[14] << 8)
-                     |  (uint32_t)ctx->rx_buf[13]) >> 2;
-    uint32_t cur_clkn = __read_reg_clkn(f);
+    uint32_t sw_clk = (((uint32_t)(ctx->fhs_buf[16] & 0x1FU) << 24)
+                     | ((uint32_t)ctx->fhs_buf[15] << 16)
+                     | ((uint32_t)ctx->fhs_buf[14] << 8)
+                     |  (uint32_t)ctx->fhs_buf[13]) >> 2;
+    uint32_t cur_clkn = ctx->fhs_clkn;
     int32_t  clk_off  = (int32_t)(sw_clk - cur_clkn);
 
     *(volatile uint16_t *)(f + 16U) = (uint16_t)BB_RXWIN_CFG_REG;
-    uint16_t raw_bo = *(volatile uint16_t *)(f + 58U);
+    uint16_t raw_bo = ctx->fhs_bo;
     uint16_t bo_lo  = (uint16_t)(raw_bo & 0x03F8U);
     uint16_t adj    = (bo_lo >= 88U) ? 936U : 537U;
     uint16_t new_bo = (uint16_t)((raw_bo + adj) & 0x03FFU);
@@ -434,7 +440,15 @@ void __wrap_bredr_link_rx_irq_handler(void *frame)
         return;
     }
 
-    if (ctx->rx_stage == 0U) {
+    if (bredr_clkn_after(READ_SLOT_CLK(), ctx->deadline_clkn)) {
+        sw_wake_stop_hw_in_irq(ctx);
+        __clean_reg_rxfull(frame, 0U);
+        __clean_reg_rxfull(frame, 1U);
+        stack_run_loop_resume();
+        return;
+    }
+
+    if (ctx->rx_stage == 0U && ctx->step != 4U) {
         g_wake_stats.rx1_cnt++;
         ctx->rx_stage = 1U;
 
@@ -448,7 +462,7 @@ void __wrap_bredr_link_rx_irq_handler(void *frame)
         *(volatile uint16_t *)(f + 56U) = adj_bo;
         bredr_bd_frame_enable(frame, mode, 1U);
 
-        if (ctx->ch_idx == 2U) {
+        if (k_wake_ch[ctx->ch_idx] == 78U) {
             __write_reg_clkoffset(frame, (int32_t)(0x0BU - READ_SLOT_CLK()));
         } else {
             __write_reg_clkoffset(frame, 0);
@@ -466,7 +480,12 @@ void __wrap_bredr_link_rx_irq_handler(void *frame)
     } else if (ctx->rx_stage == 1U) {
         if ((rxhdr >> 8) == SW_WAKE_ACK_HDR_HI) {
             g_wake_stats.rx_ack_cnt++;
-            bt_edr_trace_push(7U, ctx->ch_idx, rxhdr, ctx->rx_buf, 18U);
+            /* Snapshot FHS payload, RX CLKN, and RX bit-offset immediately before
+             * any subsequent RX burst during the 8-slot delay can overwrite them. */
+            ctx->fhs_clkn = __read_reg_clkn(f);
+            ctx->fhs_bo   = *(volatile uint16_t *)(f + 58U);
+            memcpy(ctx->fhs_buf, ctx->rx_buf, 18U);
+            bt_edr_trace_push(7U, ctx->ch_idx, rxhdr, ctx->fhs_buf, 18U);
             ctx->step = 5U;
             bb_timer_arm(8U);
         }
@@ -501,7 +520,7 @@ void __wrap_bredr_link_timeout_irq_handler(void)
         ctx->step = 2U;
         *(volatile uint16_t *)(f + 56U) = 0x4000U;
         bredr_bd_frame_enable(f, 2U, 1U);
-        if (ctx->ch_idx == 2U) {
+        if (k_wake_ch[ctx->ch_idx] == 78U) {
             BB_CON0_REG &= ~BB_CON0_NO_WHITE;
             __write_reg_clkoffset(f, (int32_t)(0x0DU - READ_SLOT_CLK()));
         } else {
@@ -526,7 +545,7 @@ void __wrap_bredr_link_timeout_irq_handler(void)
         BB_CON0_REG |= BB_CON0_ABORT_SLOT;
         bb_timer_arm(64U);
     } else if (ctx->step == 4U) {
-        if (ctx->ch_idx == 2U) {
+        if (k_wake_ch[ctx->ch_idx] == 78U) {
             __write_reg_clkoffset(f, (int32_t)(0x0AU - READ_SLOT_CLK()));
         } else {
             __write_reg_clkoffset(f, 0);
@@ -819,6 +838,14 @@ int bt_edr_switch_wake_start(const uint8_t peer_mac_le[6],
 void bt_edr_switch_wake_poll(void)
 {
     sw_wake_ctx_t *ctx = g_wake_ctx;
+    if (ctx != NULL && !ctx->finish_req && ctx->state == 2U
+        && bredr_clkn_after(READ_SLOT_CLK(), ctx->deadline_clkn)) {
+        local_irq_disable();
+        if (g_wake_ctx == ctx && !ctx->finish_req) {
+            sw_wake_stop_hw_in_irq(ctx);
+        }
+        local_irq_enable();
+    }
     if (ctx != NULL && ctx->finish_req) {
         sw_wake_teardown(1U);
     }

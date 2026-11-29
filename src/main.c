@@ -47,6 +47,7 @@
 
 extern uint16_t chip_crc16(const void *ptr, uint32_t len);
 extern void    *memcpy(void *dst, const void *src, size_t n);
+extern void     os_time_dly(int time_tick);
 
 extern void    wdt_close(void);
 extern void    wdt_clear(void);
@@ -1728,9 +1729,10 @@ void cfw_main(void)
 
     board_usb_dp_pullup(0);
     board_leds_init();
+    uint32_t pb11_on_ms = br23_millis();
     hw_led_init(g_cpu_mhz);
-    br23_delay_ms(10U);
 #if !defined(BOARD_PRO2HD)
+    br23_delay_ms(10U);
     set_leds(0x0FU);
     br23_delay_ms(50U);
 #endif
@@ -1763,9 +1765,63 @@ void cfw_main(void)
 
     hw_input_init();
     cfw_input_engine_init();
-    /* Allow PB11 3.3V sensor rail >=45ms cold-boot POR settle BEFORE probing IMU & NFC */
-    br23_delay_ms(45U);
-    /* Shift a clean (0,0,0) WS2812 reset frame while PA7 stays LOW before any scan/mode LED */
+
+    /* Early passive switch/VBUS snapshot (P33 IO latch already released; PC3/PA3/PB5/PB4
+     * are passive and do not wait on PB11 sensor rail POR). Sample PB4 battery BEFORE
+     * launching BT RF calibration so SARADC never contends with btctrler init. */
+    {
+        uint8_t prev_sw = 0xFFU;
+        for (uint32_t s = 0U; s < 4U; s++) {
+            hw_input_scan_buttons(&g_raw_state, &g_raw);
+            if (s >= 1U && g_raw.mode_switch == prev_sw) {
+                break;
+            }
+            prev_sw = g_raw.mode_switch;
+            br23_delay_ms(2U);
+        }
+    }
+
+    hw_power_init(g_raw.vbus_present);
+    hw_power_set_sleep_min(cfw_cfg_get()->sleep_min);
+    bt_ble_kr_set_sleep_min(hw_power_get_sleep_min());
+
+    cfw_usb_mode_t init_mode        = CFW_USB_CDC;
+    uint8_t        cdc_unlocked     = 0U;
+    uint8_t        bt_auto_pending  = (g_raw.mode_switch != MODE_SW_OFF) ? 1U : 0U;
+    uint32_t       bt_boot_delay_ms = g_raw.vbus_present ? 1200U : 0U;
+    uint8_t        bt_init_arb_done = 0U;
+
+#if defined(BOARD_PRO2HD)
+    if (g_raw.mode_switch == MODE_SW_OFF && !g_raw.vbus_present) {
+        (void)hw_power_enter_soft_poweroff(HW_SLEEP_SWITCH_OFF, 0);
+    }
+    if (g_raw.mode_switch != MODE_SW_OFF) {
+        bt_core_set_edr_profile((g_raw.mode_switch == MODE_SW_PC_BT)
+                                ? BT_EDR_PROF_XBOX : BT_EDR_PROF_SWITCH1);
+#if CF_XBOX_BT_BLE
+        bt_core_set_ble_mode((g_raw.mode_switch == MODE_SW_PC_BT && !g_raw.vbus_present)
+                             ? BT_BLE_MODE_XBOX_HOGP : BT_BLE_MODE_MOBAPAD_KR);
+#else
+        bt_core_set_ble_mode(BT_BLE_MODE_MOBAPAD_KR);
+#endif
+        if (!g_raw.vbus_present) {
+            /* Unplugged wireless cold wake: start BT stack + RF calibration right now so it
+             * runs in parallel with the 55 ms PB11 sensor rail settle and IMU/NFC bring-up. */
+            (void)bt_sdk_bond_init();
+            bt_core_start_async(g_nvram.mac_valid ? g_nvram.mac_le : 0);
+            bt_auto_pending = 0U;
+        }
+    } else {
+        bt_core_set_ble_mode(BT_BLE_MODE_OFF);
+        bt_core_set_edr_mode(BT_EDR_MODE_OFF);
+    }
+#endif
+
+    /* Allow PB11 3.3V sensor rail >=55ms cold-boot POR settle while yielding CPU to bt_init */
+    while ((uint32_t)(br23_millis() - pb11_on_ms) < 55U) {
+        os_time_dly(1);
+    }
+    /* Shift a clean (0,0,0) WS2812 reset frame while PA7 stays LOW before any mode LED */
     hw_led_blank_boot();
     (void)hw_imu_init();
     hw_haptics_init(g_nvram.vm92_valid ? g_nvram.dac_trim_l : 0,
@@ -1777,35 +1833,17 @@ void cfw_main(void)
         hw_input_auto_center_boot();
     }
 
-    /* Settled peripheral snapshot (3x 5ms) so PC3/PA3 mode switch & VBUS never misread on cold wake */
-    {
-        uint8_t prev_sw = 0xFFU;
-        for (uint32_t s = 0U; s < 5U; s++) {
-            hw_input_scan_buttons(&g_raw_state, &g_raw);
-            if (s >= 2U && g_raw.mode_switch == prev_sw) {
-                break;
-            }
-            prev_sw = g_raw.mode_switch;
-            br23_delay_ms(5U);
-        }
-    }
+    /* Post-POR button/stick/IMU snapshot for boot calibration combos */
+    hw_input_scan_buttons(&g_raw_state, &g_raw);
+    br23_delay_ms(2U);
+    hw_input_scan_buttons(&g_raw_state, &g_raw);
     (void)hw_input_read_sticks(&g_raw_state, &g_raw);
     (void)hw_imu_read(&g_raw_state.imu_ring[0]);
     g_raw_state.imu_ring[1] = g_raw_state.imu_ring[0];
     g_raw_state.imu_ring[2] = g_raw_state.imu_ring[0];
     cfw_input_engine_tick(&g_raw_state, &g_state, br23_millis());
 
-    /* Stage 4: Power manager & boot USB profile */
-    hw_power_init(g_raw.vbus_present);
-    hw_power_set_sleep_min(cfw_cfg_get()->sleep_min);
-    bt_ble_kr_set_sleep_min(hw_power_get_sleep_min());
-
-    cfw_usb_mode_t init_mode    = CFW_USB_CDC;
-    uint8_t        cdc_unlocked = 0U;
 #if defined(BOARD_PRO2HD)
-    if (g_raw.mode_switch == MODE_SW_OFF && !g_raw.vbus_present) {
-        (void)hw_power_enter_soft_poweroff(HW_SLEEP_SWITCH_OFF, 0);
-    }
     init_mode = mode_from_switch(g_raw.mode_switch, 0U);
     if (g_raw.mode_switch != MODE_SW_OFF) {
         /* Power-on calibration combos:
@@ -1818,15 +1856,6 @@ void cfw_main(void)
         }
         bt_core_set_edr_profile((g_raw.mode_switch == MODE_SW_PC_BT)
                                 ? BT_EDR_PROF_XBOX : BT_EDR_PROF_SWITCH1);
-#if CF_XBOX_BT_BLE
-        bt_core_set_ble_mode((g_raw.mode_switch == MODE_SW_PC_BT && !g_raw.vbus_present)
-                             ? BT_BLE_MODE_XBOX_HOGP : BT_BLE_MODE_MOBAPAD_KR);
-#else
-        bt_core_set_ble_mode(BT_BLE_MODE_MOBAPAD_KR);
-#endif
-    } else {
-        bt_core_set_ble_mode(BT_BLE_MODE_OFF);
-        bt_core_set_edr_mode(BT_EDR_MODE_OFF);
     }
 #else
     init_mode    = CFW_USB_CDC;
@@ -1835,10 +1864,6 @@ void cfw_main(void)
 
     cfw_arb_init(&g_arb);
     switch_usb_mode(init_mode, g_raw.vbus_present);
-
-    uint8_t  bt_auto_pending  = (g_raw.mode_switch != MODE_SW_OFF) ? 1U : 0U;
-    uint32_t bt_boot_delay_ms = g_raw.vbus_present ? 1200U : 0U;
-    uint8_t  bt_init_arb_done = 0U;
 
     char     cmd_buf[48];
     uint32_t cmd_len          = 0U;

@@ -192,6 +192,8 @@ CFW_SDP_REGISTER(cfw_switch_pnp_sdp_item) = {
 static switch1_proto_t        g_sw_edr;
 static bt_edr_switch1_stats_t g_edr_st;
 static gp_state_t             g_last_gp;
+static uint8_t                g_saved_spi_colors[13];
+static uint8_t                g_saved_spi_colors_valid;
 
 #if !CF_XBOX_BT_BLE
 /* Xbox Classic BT (045E:02E0) runtime state */
@@ -703,6 +705,9 @@ void bt_edr_switch1_init(const uint8_t *factory_mac_le)
     g_edr_st.led_mask = 0x01U;
     bt_edr_set_profile(saved_prof);
     switch1_proto_init(&g_sw_edr, 0U);
+    if (g_saved_spi_colors_valid) {
+        switch1_proto_set_colors(&g_sw_edr, g_saved_spi_colors);
+    }
     if (factory_mac_le != NULL) {
         switch1_proto_set_mac(&g_sw_edr, factory_mac_le);
     }
@@ -1127,6 +1132,10 @@ uint8_t bt_edr_switch1_get_home_led(void)
 
 void bt_edr_switch1_set_colors(const uint8_t colors13[13])
 {
+    if (colors13 != NULL) {
+        memcpy(g_saved_spi_colors, colors13, sizeof(g_saved_spi_colors));
+        g_saved_spi_colors_valid = 1U;
+    }
     switch1_proto_set_colors(&g_sw_edr, colors13);
 }
 
