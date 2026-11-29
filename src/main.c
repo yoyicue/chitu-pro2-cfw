@@ -179,7 +179,7 @@ static void flush_all_nv_stores(void)
     cfw_cfg_stats_t cs;
     cfw_cfg_get_stats(&cs);
     if (cs.dirty) {
-        (void)cfw_cfg_flush_now();
+        (void)cfw_cfg_flush_until_clean();
     }
 }
 
@@ -521,7 +521,7 @@ static void cdc_cmd_cfg(const char *arg)
         arg++;
     }
     if (str_eq(arg, "save")) {
-        int rc = cfw_cfg_flush_now();
+        int rc = cfw_cfg_flush_until_clean();
         cfw_cfg_stats_t cs;
         cfw_cfg_get_stats(&cs);
         usb_cdc_puts("Cfg save  : rc="); cdc_put_i32(rc);
@@ -547,7 +547,7 @@ static void cdc_cmd_cfg(const char *arg)
                 mc->remap[i].grp[0]  = (cfw_remap_grp_t){ 0U, 1U, { src, 0U, 0U, 0U } };
             }
         }
-        int rc = cfw_cfg_flush_now();
+        int rc = cfw_cfg_flush_until_clean();
         usb_cdc_puts("Cfg remap : 20-key remap restored to defaults, flush rc=");
         cdc_put_i32(rc); usb_cdc_puts("\r\n");
         return;
@@ -557,7 +557,7 @@ static void cdc_cmd_cfg(const char *arg)
         cfw_input_engine_reset_state();
         g_pc_use_x360 = cfw_cfg_get()->pc_use_x360;
         apply_runtime_cfg();
-        int rc = cfw_cfg_flush_now();
+        int rc = cfw_cfg_flush_until_clean();
         usb_cdc_puts("Cfg reset : defaults restored (cal preserved), flush rc=");
         cdc_put_i32(rc); usb_cdc_puts("\r\n");
         return;

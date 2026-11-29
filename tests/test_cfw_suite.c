@@ -2188,7 +2188,22 @@ static void test_review_regression_gates(void)
         prof->on_reset();
     }
 
-    printf("[PASS] Review Regression Gates (USB 0x30/0x04 Fair Arb, M3 Remap/Hold-Loop/CFG+M3 Guard, BLE/USB Preempt & Macro Owner, Stack Bounds, Dirty-Seq Race, 3-Grp/0-DZ, 122-Page 3x80 Macro, Back-to-Back USB Paging & EP1 Retry)\n");
+    /* 13. [P2] Shutdown `cfw_cfg_flush_until_clean()` drains mid-flush concurrent write before poweroff */
+    {
+        memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+        assert(cfw_cfg_store_init() == 0);
+        cfw_cfg_mut()->sleep_min = 15U;
+        cfw_cfg_mark_dirty(1000U);
+        g_mock_flash_write_hook = hook_concurrent_ble_sleep_update;
+        assert(cfw_cfg_flush_until_clean() == 0);
+        cfw_cfg_stats_t cs;
+        cfw_cfg_get_stats(&cs);
+        assert(cs.dirty == 0U);
+        assert(cfw_cfg_store_init() == 0);
+        assert(cfw_cfg_get()->sleep_min == 25U);
+    }
+
+    printf("[PASS] Review Regression Gates (13/13: USB 0x30/0x04 Fair Arb, M3 Remap/Hold-Loop/CFG+M3 Guard, BLE/USB Preempt & Macro Owner, Stack Bounds, Dirty-Seq & Shutdown Flush, 3-Grp/0-DZ, 122-Page 3x80 Macro, Back-to-Back USB Paging & EP1 Retry)\n");
 }
 
 int main(int argc, char **argv)

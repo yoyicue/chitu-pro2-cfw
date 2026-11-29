@@ -456,7 +456,14 @@ int hw_power_enter_soft_poweroff(hw_sleep_reason_t reason, int force_with_vbus)
     (void)force_with_vbus;
 #endif
 
-    /* Step 0: Flush any pending Flash BT bonds & CFW user config, then drop BT links */
+    /* Step 0: Drop BT/BLE radios first so no concurrent wireless write can race the final
+     * Flash flush, then drain all pending BT bonds & CFW user config until clean. */
+    bt_core_edr_disconnect();
+    bt_core_ble_disconnect();
+    bt_core_set_ble_mode(BT_BLE_MODE_OFF);
+    bt_core_set_edr_mode(BT_EDR_MODE_OFF);
+    br23_delay_ms(60U);
+
     bt_bond_store_stats_t bs;
     bt_sdk_bond_get_stats(&bs);
     if (bs.dirty) {
@@ -465,13 +472,8 @@ int hw_power_enter_soft_poweroff(hw_sleep_reason_t reason, int force_with_vbus)
     cfw_cfg_stats_t cs;
     cfw_cfg_get_stats(&cs);
     if (cs.dirty) {
-        (void)cfw_cfg_flush_now();
+        (void)cfw_cfg_flush_until_clean();
     }
-    bt_core_edr_disconnect();
-    bt_core_ble_disconnect();
-    bt_core_set_ble_mode(BT_BLE_MODE_OFF);
-    bt_core_set_edr_mode(BT_EDR_MODE_OFF);
-    br23_delay_ms(60U);
 
     /* Step 1: Turn off LOGO WS2812 & single-color P1-P4 LEDs (PA7 LOW) */
     hw_led_poweroff_blank();

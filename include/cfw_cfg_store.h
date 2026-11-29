@@ -261,6 +261,7 @@ cfw_cfg_t       *cfw_cfg_mut(void);
 void             cfw_cfg_mark_dirty(uint32_t now_ms);
 void             cfw_cfg_poll(uint32_t now_ms);
 int              cfw_cfg_flush_now(void);
+int              cfw_cfg_flush_until_clean(void);
 void             cfw_cfg_reset_defaults(int keep_calibration);
 int              cfw_cfg_erase_all(void);
 void             cfw_cfg_get_stats(cfw_cfg_stats_t *out);

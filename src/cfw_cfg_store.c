@@ -394,6 +394,20 @@ int cfw_cfg_flush_now(void)
     return 0;
 }
 
+int cfw_cfg_flush_until_clean(void)
+{
+    for (uint32_t attempt = 0U; attempt < 4U; attempt++) {
+        int rc = cfw_cfg_flush_now();
+        if (rc != 0) {
+            return rc;
+        }
+        if (!g_dirty) {
+            return 0;
+        }
+    }
+    return -5;
+}
+
 void cfw_cfg_poll(uint32_t now_ms)
 {
     if (!g_dirty) {
