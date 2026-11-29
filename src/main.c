@@ -2193,7 +2193,7 @@ void cfw_main(void)
             if (g_usb_mode == CFW_USB_SWITCH1) {
                 usb_switch1_tick(&g_state);
             }
-            bt_ble_kr_tick(&g_raw_state, now);
+            bt_ble_kr_tick(&g_state, &g_raw_state, now);
         }
 
         /* 5. Rear 3-position switch (150 ms) & VBUS (250 ms) debounce */

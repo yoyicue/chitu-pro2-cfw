@@ -73,6 +73,7 @@ static uint8_t          g_hid_zero_byte[1];
 static uint8_t          g_hid_proto_byte[1] = { 0x01U };
 static gp_state_t       g_last_st;
 static uint32_t         g_last_31_ms;
+static uint8_t          g_prev_sent_kr_04;
 
 static void ns_kick_tx_locked(void)
 {
@@ -117,11 +118,12 @@ static void ns_on_ep_tx_done(uint8_t ep)
 
 static void ns_on_reset(void)
 {
-    g_hid_active = 0U;
-    g_q_head     = 0U;
-    g_q_tail     = 0U;
-    g_kr_rx_head = 0U;
-    g_kr_rx_tail = 0U;
+    g_hid_active      = 0U;
+    g_q_head          = 0U;
+    g_q_tail          = 0U;
+    g_kr_rx_head      = 0U;
+    g_kr_rx_tail      = 0U;
+    g_prev_sent_kr_04 = 0U;
     bt_ble_kr_reset_usb_tunnel();
     switch1_proto_init(&g_sw_usb, 1U);
     g_sw_usb.rumble_dirty = 1U;
@@ -259,40 +261,51 @@ void usb_switch1_tick(const gp_state_t *st)
         bt_ble_kr_process_usb_packet(kbuf, klen);
     }
 
-    /* 2. Drain bidirectional `kr` replies into 64B USB HID `0x04` IN reports
-     *    (Mobapad USB HID framing: [0x04, len, cmd, ...]) */
-    for (;;) {
-        local_irq_disable();
-        uint8_t free_n = ns_queue_free_slots();
-        local_irq_enable();
-        if (free_n == 0U) {
-            break;
-        }
-        uint8_t kr_rsp[20];
-        uint8_t kr_len = 0U;
-        if (!bt_ble_kr_pop_usb_reply(kr_rsp, &kr_len)) {
-            break;
-        }
-        uint8_t rep[64];
-        for (uint32_t i = 0U; i < 64U; i++) {
-            rep[i] = 0U;
-        }
-        rep[0] = 0x04U;
-        memcpy(&rep[1], kr_rsp, kr_len);
-        local_irq_disable();
-        ns_queue_push_len(rep, 64U);
-        local_irq_enable();
-    }
-
+    /* 2. Do not touch EP1 IN while a previous USB packet is still in flight */
     if (usb_core_ep_tx_busy(NS_EP_IN)) {
         return;
     }
 
+    /* 3. Switch protocol control replies (`0x81`, `0x21`) and `0x31` chunks always go first */
     if (g_q_tail != g_q_head) {
         local_irq_disable();
         ns_kick_tx_locked();
         local_irq_enable();
+        g_prev_sent_kr_04 = 0U;
         return;
+    }
+
+    /* 4. Fairly arbitrate bidirectional `kr` (`0x04`) vs Switch game input (`0x30`/`0x31`):
+     *    When Switch HID streaming is active (`g_hid_active`), never send two consecutive
+     *    `0x04` packets back-to-back without yielding at least one slot to game input so
+     *    continuous `0x07` stick telemetry or long `0x79/01` dumps can never starve `0x30`. */
+    uint8_t want_game_now = 0U;
+    if (g_hid_active) {
+        if (g_sw_usb.report_mode == 0x31U) {
+            uint32_t now_chk = br23_millis();
+            if ((uint32_t)(now_chk - g_last_31_ms) >= 16U) {
+                want_game_now = 1U;
+            }
+        } else {
+            want_game_now = 1U;
+        }
+    }
+
+    if (!want_game_now || !g_prev_sent_kr_04) {
+        uint8_t kr_rsp[20];
+        uint8_t kr_len = 0U;
+        if (bt_ble_kr_pop_usb_reply(kr_rsp, &kr_len)) {
+            uint8_t rep[64];
+            for (uint32_t i = 0U; i < 64U; i++) {
+                rep[i] = 0U;
+            }
+            rep[0] = 0x04U;
+            memcpy(&rep[1], kr_rsp, kr_len);
+            if (usb_core_ep_tx(NS_EP_IN, rep, sizeof(rep))) {
+                g_prev_sent_kr_04 = 1U;
+            }
+            return;
+        }
     }
 
     if (!g_hid_active) {
@@ -311,7 +324,8 @@ void usb_switch1_tick(const gp_state_t *st)
         if (free_n < 6U) {
             return;
         }
-        g_last_31_ms = now;
+        g_last_31_ms      = now;
+        g_prev_sent_kr_04 = 0U;
 
         static uint8_t rpt31[SWITCH1_REPORT31_LEN];
         switch1_proto_build_report31(&g_sw_usb, st, rpt31, now);
@@ -330,7 +344,9 @@ void usb_switch1_tick(const gp_state_t *st)
 
     uint8_t rpt[64];
     switch1_proto_build_report30(&g_sw_usb, st, rpt, 64U);
-    (void)usb_core_ep_tx(NS_EP_IN, rpt, sizeof(rpt));
+    if (usb_core_ep_tx(NS_EP_IN, rpt, sizeof(rpt))) {
+        g_prev_sent_kr_04 = 0U;
+    }
 }
 
 uint8_t usb_switch1_is_hid_active(void)

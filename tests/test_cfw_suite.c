@@ -38,6 +38,8 @@
 #include "hw_led.h"
 #include "hw_nfc.h"
 #include "switch1_proto.h"
+#include "usb_core.h"
+#include "usb_switch1.h"
 
 /* ---- Mock Hardware / SDK Primitives for Host Execution ---- */
 JL_PORT_FLASH_TypeDef g_mock_porta, g_mock_portb, g_mock_portc, g_mock_portd;
@@ -121,6 +123,44 @@ int norflash_write(void *dev, void *buf, uint32_t len, uint32_t offset)
         fn();
     }
     return (int)len;
+}
+
+/* Mock USB SIE core for host testing of usb_switch1.c EP1 IN arbitration */
+static const usb_profile_t *g_mock_usb_profile;
+static uint8_t  g_mock_usb_configured;
+static uint8_t  g_mock_usb_tx_busy;
+static uint32_t g_mock_usb_tx_cnt;
+static uint8_t  g_mock_usb_tx_ids[256];
+static uint8_t  g_mock_usb_tx_kr_cmds[256];
+
+const usb_profile_t *usb_core_active_profile(void) { return g_mock_usb_profile; }
+int  usb_core_is_configured(void) { return g_mock_usb_configured ? 1 : 0; }
+void usb_core_ep_config_in(uint8_t ep, uint8_t intr_en) { (void)ep; (void)intr_en; }
+void usb_core_ep_config_out(uint8_t ep, uint8_t intr_en) { (void)ep; (void)intr_en; }
+void usb_core_ep0_ack(void) {}
+void usb_core_ep0_send(const void *data, uint16_t len, uint16_t wLength)
+{
+    (void)data; (void)len; (void)wLength;
+}
+int usb_core_ep_tx_busy(uint8_t ep) { (void)ep; return g_mock_usb_tx_busy ? 1 : 0; }
+int usb_core_ep_tx_locked(uint8_t ep, const void *data, uint16_t len)
+{
+    (void)ep;
+    if (!g_mock_usb_configured || g_mock_usb_tx_busy || data == NULL || len == 0U) {
+        return 0;
+    }
+    const uint8_t *b = (const uint8_t *)data;
+    if (g_mock_usb_tx_cnt < 256U) {
+        g_mock_usb_tx_ids[g_mock_usb_tx_cnt]     = b[0];
+        g_mock_usb_tx_kr_cmds[g_mock_usb_tx_cnt] = (len >= 3U) ? b[2] : 0U;
+    }
+    g_mock_usb_tx_cnt++;
+    g_mock_usb_tx_busy = 1U;
+    return 1;
+}
+int usb_core_ep_tx(uint8_t ep, const void *data, uint16_t len)
+{
+    return usb_core_ep_tx_locked(ep, data, len);
 }
 
 /* Mock BLE ATT layer to capture FF02 & FF11 notifications */
@@ -280,7 +320,7 @@ static void test_m31_input_and_kr_protocol(void)
     uint8_t q84_01[5] = { 0x05U, 0x84U, 0x01U, 0x00U, 0x08U };
     bt_ble_kr_process_packet(q84_01, 5U);
     assert(g_cap_cnt == 0U);
-    bt_ble_kr_tick(&raw, 1210U); /* app_core must NOT call ble_op_att_send_data directly, only resume btstack! */
+    bt_ble_kr_tick(&raw, &raw, 1210U); /* app_core must NOT call ble_op_att_send_data directly, only resume btstack! */
     assert(g_cap_cnt == 0U && g_run_loop_resumes == 1U);
     bt_ble_kr_run_in_btstack();
     assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 18U);
@@ -1401,6 +1441,231 @@ static void test_switch_wake_helpers(void)
     printf("[PASS] Switch 1 Sleep Remote Wake-Up & Power-Off Helpers (RF Chan Map, Inverted BCH, MAC Sum8, 625us Align, Sleep-on-Disc & Boot Blank)\n");
 }
 
+/* Clean-room reference decoder matching Mobapad App TestModeKeyEventRsp (40-bit bitmask -> App key IDs) */
+static uint8_t decode_app_07_keys(const uint8_t pkt[17], uint8_t out_codes[32])
+{
+    static const struct { uint8_t bit; uint8_t app_code; } app_bit_map[] = {
+        {  0U, KR_KEY_A       }, {  1U, KR_KEY_B       }, {  2U, KR_KEY_X       }, {  3U, KR_KEY_Y       },
+        {  6U, KR_KEY_LEFT    }, {  7U, KR_KEY_RIGHT   }, {  8U, KR_KEY_UP      }, {  9U, KR_KEY_DOWN    },
+        { 11U, KR_KEY_PLUS    }, { 12U, KR_KEY_L       }, { 13U, KR_KEY_ZL      }, { 14U, KR_KEY_L3      },
+        { 15U, KR_KEY_R       }, { 16U, KR_KEY_ZR      }, { 17U, KR_KEY_R3      }, { 20U, KR_KEY_MINUS   },
+        { 21U, KR_KEY_CAPTURE }, { 22U, KR_KEY_TURBO   }, { 23U, KR_KEY_HOME    },
+        { 24U, KR_KEY_M1      }, { 25U, KR_KEY_M2      }, { 26U, KR_KEY_M3      },
+    };
+    uint64_t mask = ((uint64_t)pkt[6])
+                  | ((uint64_t)pkt[7]  << 8)
+                  | ((uint64_t)pkt[8]  << 16)
+                  | ((uint64_t)pkt[9]  << 24)
+                  | ((uint64_t)pkt[12] << 32);
+    uint8_t cnt = 0U;
+    for (uint32_t i = 0U; i < (sizeof(app_bit_map) / sizeof(app_bit_map[0])); i++) {
+        if (mask & (1ULL << app_bit_map[i].bit)) {
+            out_codes[cnt++] = app_bit_map[i].app_code;
+        }
+    }
+    /* Reject any stray/unrecognized bits outside the known 22-button table */
+    uint64_t known = 0ULL;
+    for (uint32_t i = 0U; i < (sizeof(app_bit_map) / sizeof(app_bit_map[0])); i++) {
+        known |= (1ULL << app_bit_map[i].bit);
+    }
+    assert((mask & ~known) == 0ULL);
+    return cnt;
+}
+
+static void test_kr_app_parity_matrix(void)
+{
+    uint8_t pkt[17];
+    uint8_t codes[32];
+
+    /* 1. Neutral rest packet: sticks MUST be exact 0x80 (128) so App isEnd() returns true */
+    gp_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.dpad = 8U;
+    bt_ble_kr_build_07_test_pkt(&st, &st, NULL, pkt);
+    assert(pkt[0] == 0x11U && pkt[1] == 0x07U);
+    assert(pkt[2] == 0x80U && pkt[3] == 0x80U && pkt[4] == 0x80U && pkt[5] == 0x80U);
+    assert(pkt[6] == 0U && pkt[7] == 0U && pkt[8] == 0U && pkt[9] == 0U);
+    assert(pkt[10] == 0U && pkt[11] == 0U && pkt[12] == 0U);
+    assert(decode_app_07_keys(pkt, codes) == 0U);
+
+    /* 2. Stick 4-axis extremes & Y-axis inversion (Up=+32767 -> 0x00, Down=-32768 -> 0xFF) */
+    st.lx = -32768; st.ly =  32767; st.rx =  32767; st.ry = -32768;
+    bt_ble_kr_build_07_test_pkt(&st, &st, NULL, pkt);
+    assert(pkt[2] == 0x00U && pkt[3] == 0x00U && pkt[4] == 0xFFU && pkt[5] == 0xFFU);
+    st.lx =  32767; st.ly = -32768; st.rx = -32768; st.ry =  32767;
+    bt_ble_kr_build_07_test_pkt(&st, &st, NULL, pkt);
+    assert(pkt[2] == 0xFFU && pkt[3] == 0xFFU && pkt[4] == 0x00U && pkt[5] == 0x00U);
+
+    /* 3. Exhaustive 22-button single-bit golden matrix (every physical key -> exact unique App code) */
+    static const struct {
+        uint32_t btn;
+        uint8_t  dpad;
+        uint8_t  expected_kr;
+        uint8_t  exp_l2;
+        uint8_t  exp_r2;
+    } k_matrix[22] = {
+        { GP_BTN_A,       8U, KR_KEY_A,       0x00U, 0x00U },
+        { GP_BTN_B,       8U, KR_KEY_B,       0x00U, 0x00U },
+        { GP_BTN_X,       8U, KR_KEY_X,       0x00U, 0x00U },
+        { GP_BTN_Y,       8U, KR_KEY_Y,       0x00U, 0x00U },
+        { GP_BTN_L,       8U, KR_KEY_L,       0x00U, 0x00U },
+        { GP_BTN_ZL,      8U, KR_KEY_ZL,      0xFFU, 0x00U },
+        { GP_BTN_LS,      8U, KR_KEY_L3,      0x00U, 0x00U },
+        { GP_BTN_R,       8U, KR_KEY_R,       0x00U, 0x00U },
+        { GP_BTN_ZR,      8U, KR_KEY_ZR,      0x00U, 0xFFU },
+        { GP_BTN_RS,      8U, KR_KEY_R3,      0x00U, 0x00U },
+        { GP_BTN_MINUS,   8U, KR_KEY_MINUS,   0x00U, 0x00U },
+        { GP_BTN_PLUS,    8U, KR_KEY_PLUS,    0x00U, 0x00U },
+        { GP_BTN_CAPTURE, 8U, KR_KEY_CAPTURE, 0x00U, 0x00U },
+        { GP_BTN_HOME,    8U, KR_KEY_HOME,    0x00U, 0x00U },
+        { GP_BTN_CFG,     8U, KR_KEY_TURBO,   0x00U, 0x00U },
+        { 0U,             6U, KR_KEY_LEFT,    0x00U, 0x00U },
+        { 0U,             2U, KR_KEY_RIGHT,   0x00U, 0x00U },
+        { 0U,             0U, KR_KEY_UP,      0x00U, 0x00U },
+        { 0U,             4U, KR_KEY_DOWN,    0x00U, 0x00U },
+        { GP_BTN_M1,      8U, KR_KEY_M1,      0x00U, 0x00U },
+        { GP_BTN_M2,      8U, KR_KEY_M2,      0x00U, 0x00U },
+        { GP_BTN_M3,      8U, KR_KEY_M3,      0x00U, 0x00U },
+    };
+    for (uint32_t i = 0U; i < 22U; i++) {
+        memset(&st, 0, sizeof(st));
+        st.buttons = k_matrix[i].btn;
+        st.dpad    = k_matrix[i].dpad;
+        bt_ble_kr_build_07_test_pkt(&st, &st, NULL, pkt);
+        uint8_t n = decode_app_07_keys(pkt, codes);
+        assert(n == 1U && codes[0] == k_matrix[i].expected_kr);
+        assert(pkt[10] == k_matrix[i].exp_l2 && pkt[11] == k_matrix[i].exp_r2);
+    }
+
+    /* 4. Factory default M1(GL->B), M2(GR->A), and M3(Switch one-key sleep 5-step macro) end-to-end */
+    cfw_cfg_reset_defaults(0);
+    cfw_input_engine_reset_state();
+    gp_state_t raw, out;
+    memset(&raw, 0, sizeof(raw));
+    raw.dpad = 8U;
+
+    /* Default GL -> B (only B lights up, NOT raw GL) */
+    raw.buttons = GP_BTN_M1;
+    cfw_input_engine_tick(&raw, &out, 100U);
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_B);
+
+    /* Default GR -> A (only A lights up, NOT raw GR) */
+    raw.buttons = GP_BTN_M2;
+    cfw_input_engine_tick(&raw, &out, 120U);
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_A);
+
+    /* Default M3 short tap (press 200ms -> release 300ms): fires 5-step macro HOME -> D -> D -> R -> A */
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 150U);
+    raw.buttons = GP_BTN_M3;
+    cfw_input_engine_tick(&raw, &out, 200U);
+    assert(out.buttons == 0U && out.dpad == 8U); /* Must NOT fire while held (protects 3s record hold) */
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 300U); /* Step 0: HOME hold 200ms */
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_HOME);
+    cfw_input_engine_tick(&raw, &out, 500U); /* Step 0 gap starts (600ms) */
+    assert(out.buttons == 0U && out.dpad == 8U);
+    cfw_input_engine_tick(&raw, &out, 1100U); /* Step 1: DOWN hold 200ms */
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_DOWN);
+    cfw_input_engine_tick(&raw, &out, 1300U); /* Step 1 gap (100ms) */
+    cfw_input_engine_tick(&raw, &out, 1400U); /* Step 2: DOWN hold 200ms */
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_DOWN);
+    cfw_input_engine_tick(&raw, &out, 1600U); /* Step 2 gap (100ms) */
+    cfw_input_engine_tick(&raw, &out, 1700U); /* Step 3: RIGHT hold 200ms */
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_RIGHT);
+    cfw_input_engine_tick(&raw, &out, 1900U); /* Step 3 gap (100ms) */
+    cfw_input_engine_tick(&raw, &out, 2000U); /* Step 4: A hold 200ms */
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_A);
+    cfw_input_engine_tick(&raw, &out, 2200U); /* Step 4 gap (100ms) */
+    cfw_input_engine_tick(&raw, &out, 2300U); /* Done -> idle */
+    assert(out.buttons == 0U && out.dpad == 8U);
+
+    /* Default M3 3.0s hold -> enters on-controller macro recording WITHOUT firing HOME */
+    raw.buttons = GP_BTN_M3;
+    cfw_input_engine_tick(&raw, &out, 3000U);
+    assert(out.buttons == 0U);
+    cfw_input_engine_tick(&raw, &out, 6010U);
+    cfw_input_status_t ist;
+    cfw_input_get_status(&ist);
+    assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL);
+    assert(out.buttons == 0U);
+    /* Cancel recording cleanly */
+    raw.buttons = 0U;
+    cfw_input_engine_tick(&raw, &out, 6050U);
+    raw.buttons = GP_BTN_M3;
+    cfw_input_engine_tick(&raw, &out, 6100U);
+    cfw_input_get_status(&ist);
+    assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
+
+    /* Unmapped GL/GR/M -> emit raw M1/M2/M3 bits in pkt[9] */
+    (void)cfw_cfg_set_single_remap(KR_KEY_M1, KR_KEY_NONE);
+    (void)cfw_cfg_set_single_remap(KR_KEY_M2, KR_KEY_NONE);
+    cfw_cfg_mut()->macro[2].enabled = 0U;
+    raw.buttons = GP_BTN_M1;
+    cfw_input_engine_tick(&raw, &out, 7000U);
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_M1);
+    raw.buttons = GP_BTN_M2;
+    cfw_input_engine_tick(&raw, &out, 7020U);
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_M2);
+    raw.buttons = GP_BTN_M3;
+    cfw_input_engine_tick(&raw, &out, 7040U);
+    bt_ble_kr_build_07_test_pkt(&out, &raw, cfw_cfg_get(), pkt);
+    assert(decode_app_07_keys(pkt, codes) == 1U && codes[0] == KR_KEY_M3);
+
+    /* 5. Live 0x07 streaming over BOTH BLE GATT and USB HID `kr` tunnel (`0x01 02` -> `0x07` -> `0x01 04`) */
+    bt_ble_kr_on_connect(0x0040U);
+    uint8_t ccc_on[2] = { 0x01U, 0x00U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+    uint8_t mode_test[4] = { 0x04U, 0x01U, 0x02U, 0x60U };
+    uint8_t mode_norm[4] = { 0x04U, 0x01U, 0x04U, 0x61U };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, mode_test, 4U);
+    g_cap_cnt = 0U;
+    memset(&st, 0, sizeof(st));
+    st.dpad = 8U;
+    st.buttons = GP_BTN_L | GP_BTN_PLUS;
+    bt_ble_kr_tick(&st, &st, 8000U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 17U && g_cap_pkts[0].data[1] == 0x07U);
+    assert(decode_app_07_keys(g_cap_pkts[0].data, codes) == 2U
+           && codes[0] == KR_KEY_PLUS && codes[1] == KR_KEY_L);
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, mode_norm, 4U);
+    g_cap_cnt = 0U;
+    st.buttons = GP_BTN_R;
+    bt_ble_kr_tick(&st, &st, 8200U);
+    bt_ble_kr_run_in_btstack();
+    assert(g_cap_cnt == 0U);
+
+    /* USB HID `kr` tunnel 0x07 streaming with BLE disconnected */
+    bt_ble_kr_on_disconnect();
+    bt_ble_kr_reset_usb_tunnel();
+    bt_ble_kr_process_usb_packet(mode_test, 4U);
+    uint8_t ursp[20];
+    uint8_t ulen = 0U;
+    assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x01U);
+    st.buttons = GP_BTN_CAPTURE | GP_BTN_MINUS;
+    bt_ble_kr_tick(&st, &st, 9000U);
+    assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ulen == 17U && ursp[1] == 0x07U);
+    assert(decode_app_07_keys(ursp, codes) == 2U
+           && codes[0] == KR_KEY_MINUS && codes[1] == KR_KEY_CAPTURE);
+    bt_ble_kr_process_usb_packet(mode_norm, 4U);
+    assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x01U);
+    st.buttons = GP_BTN_X;
+    bt_ble_kr_tick(&st, &st, 9200U);
+    assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 0);
+    bt_ble_kr_reset_usb_tunnel();
+
+    printf("[PASS] Mobapad App kr Parity Matrix (22-Key 0x07 Bitmask, Stick 0x80 Rest, Default M3 Macro & BLE/USB 0x07 Stream)\n");
+}
+
 static void hook_concurrent_ble_sleep_update(void)
 {
     cfw_cfg_mut()->sleep_min = 25U;
@@ -1409,6 +1674,54 @@ static void hook_concurrent_ble_sleep_update(void)
 
 static void test_review_regression_gates(void)
 {
+    /* 1. [P1] USB `0x07` continuous stick sweep MUST NOT starve Switch wired `0x30` game input */
+    {
+        const usb_profile_t *prof = usb_switch1_profile();
+        cfw_cfg_reset_defaults(0);
+        bt_ble_kr_on_disconnect();
+        g_mock_usb_profile    = prof;
+        g_mock_usb_configured = 1U;
+        g_mock_usb_tx_busy    = 0U;
+        g_mock_usb_tx_cnt     = 0U;
+        prof->on_reset();
+        prof->on_configured(1U);
+
+        /* Enable Switch USB HID streaming (`0x80 0x04`) and USB `kr` Key Test (`0x05, 0x04, 0x01, 0x02, SN`) */
+        uint8_t sw_en[2] = { 0x80U, 0x04U };
+        prof->on_ep_rx(1U, sw_en, sizeof(sw_en));
+        uint8_t usb_kr_on[5] = { 0x05U, 0x04U, 0x01U, 0x02U, 0x11U };
+        prof->on_ep_rx(1U, usb_kr_on, sizeof(usb_kr_on));
+
+        /* Drain initial ACK packet so the 64-tick window tests pure steady-state arbitration */
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad = 8U;
+        g_mock_usb_tx_busy = 0U;
+        usb_switch1_tick(&st);
+        g_mock_usb_tx_busy = 0U;
+        g_mock_usb_tx_cnt  = 0U;
+
+        uint32_t cnt_30 = 0U, cnt_04_07 = 0U;
+        for (uint32_t t = 0U; t < 64U; t++) {
+            uint32_t now = 10000U + t * 8U;
+            st.lx = (int16_t)((t * 900U) % 30000U - 15000);
+            st.ly = (int16_t)((t * 700U) % 30000U - 15000);
+            bt_ble_kr_tick(&st, &st, now);
+            g_mock_usb_tx_busy = 0U;
+            usb_switch1_tick(&st);
+        }
+        assert(g_mock_usb_tx_cnt == 64U);
+        for (uint32_t i = 0U; i < g_mock_usb_tx_cnt; i++) {
+            if (g_mock_usb_tx_ids[i] == 0x30U) {
+                cnt_30++;
+            } else if (g_mock_usb_tx_ids[i] == 0x04U && g_mock_usb_tx_kr_cmds[i] == 0x07U) {
+                cnt_04_07++;
+            }
+        }
+        assert(cnt_30 >= 32U && cnt_04_07 >= 16U);
+        prof->on_reset();
+    }
+
     /* Factory default M3 explicit remap (`0x6C/10` -> X) overrides default sleep macro immediately */
     {
         cfw_cfg_reset_defaults(0);
@@ -1458,6 +1771,35 @@ static void test_review_regression_gates(void)
         cfw_input_status_t ist;
         cfw_input_get_status(&ist);
         assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL && out.buttons == 0U);
+    }
+
+    /* Phone BLE connect/disconnect MUST NOT cancel active USB Key Test (`0x01 0x02`) */
+    {
+        cfw_cfg_reset_defaults(0);
+        bt_ble_kr_on_disconnect();
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t mode_test[4] = { 0x04U, 0x01U, 0x02U, 0x41U };
+        uint8_t q_mode[3]    = { 0x03U, 0x02U, 0x42U };
+        uint8_t ursp[20];
+        uint8_t ulen = 0U;
+
+        bt_ble_kr_process_usb_packet(mode_test, sizeof(mode_test));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x01U);
+
+        /* Phone connects and disconnects BLE while USB Key Test is active */
+        bt_ble_kr_on_connect(0x0041U);
+        bt_ble_kr_on_disconnect();
+
+        bt_ble_kr_process_usb_packet(q_mode, sizeof(q_mode));
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ursp[1] == 0x02U && ursp[2] == 0x02U);
+
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad = 8U;
+        st.buttons = GP_BTN_Y;
+        bt_ble_kr_tick(&st, &st, 5000U);
+        assert(bt_ble_kr_pop_usb_reply(ursp, &ulen) == 1 && ulen == 17U && ursp[1] == 0x07U);
+        bt_ble_kr_reset_usb_tunnel();
     }
 
     /* Macro readback stack bounds guard: cfw_macro_mask_to_keys honors max_keys strictly */
@@ -1518,6 +1860,7 @@ int main(int argc, char **argv)
     test_charging_dock_022_parity();
     test_usb_bt_arbitration();
     test_switch_wake_helpers();
+    test_kr_app_parity_matrix();
     test_review_regression_gates();
 
     printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock + Arb + SW Wake) ===\n");

@@ -129,13 +129,16 @@ static volatile uint8_t  g_usb_tx_head;
 static volatile uint8_t  g_usb_tx_tail;
 static uint8_t           g_kr_reply_to_usb;
 static uint8_t           g_usb_kr_active;
+static uint8_t           g_usb_kb_mode;
 
 static ota_rx_pkt_t      g_ota_rx_q[OTA_RX_Q_SLOTS];
 static volatile uint8_t  g_ota_rx_head;
 static volatile uint8_t  g_ota_rx_tail;
 
-static uint8_t           g_prev_test_pkt[17];
-static uint32_t          g_last_test_ms;
+static uint8_t           g_ble_prev_test_pkt[17];
+static uint32_t          g_ble_last_test_ms;
+static uint8_t           g_usb_prev_test_pkt[17];
+static uint32_t          g_usb_last_test_ms;
 
 static volatile uint8_t  g_sleep_min_dirty;
 static volatile uint8_t  g_poll_rate_dirty;
@@ -225,11 +228,12 @@ void bt_ble_kr_run_in_btstack(void)
     kr_drain_tx_q_btstack();
 }
 
-static void kr_notify_handle(uint16_t att_handle, const uint8_t *pkt, uint16_t len)
+static int kr_ble_tx_try_push(uint16_t att_handle, const uint8_t *pkt, uint16_t len)
 {
     if (g_kr.con_handle == 0U || pkt == NULL || len == 0U || len > 20U) {
-        return;
+        return 0;
     }
+    int ok = 0;
     local_irq_disable();
     uint8_t next = (uint8_t)((g_tx_head + 1U) % KR_TX_Q_SLOTS);
     if (next != g_tx_tail) {
@@ -237,15 +241,23 @@ static void kr_notify_handle(uint16_t att_handle, const uint8_t *pkt, uint16_t l
         g_tx_q[g_tx_head].len        = (uint8_t)len;
         memcpy(g_tx_q[g_tx_head].data, pkt, len);
         g_tx_head = next;
+        ok = 1;
     }
     local_irq_enable();
+    return ok;
 }
 
-static void kr_usb_tx_push(const uint8_t *pkt, uint16_t len)
+static void kr_notify_handle(uint16_t att_handle, const uint8_t *pkt, uint16_t len)
+{
+    (void)kr_ble_tx_try_push(att_handle, pkt, len);
+}
+
+static int kr_usb_tx_try_push(const uint8_t *pkt, uint16_t len)
 {
     if (pkt == NULL || len == 0U || len > 20U) {
-        return;
+        return 0;
     }
+    int ok = 0;
     local_irq_disable();
     uint8_t next = (uint8_t)((g_usb_tx_head + 1U) % KR_USB_TX_Q_SLOTS);
     if (next != g_usb_tx_tail) {
@@ -253,8 +265,15 @@ static void kr_usb_tx_push(const uint8_t *pkt, uint16_t len)
         memcpy(g_usb_tx_q[g_usb_tx_head], pkt, len);
         g_usb_tx_head = next;
         g_kr.tx_rsp_cnt++;
+        ok = 1;
     }
     local_irq_enable();
+    return ok;
+}
+
+static void kr_usb_tx_push(const uint8_t *pkt, uint16_t len)
+{
+    (void)kr_usb_tx_try_push(pkt, len);
 }
 
 static void kr_notify_ff02(const uint8_t *pkt, uint16_t len)
@@ -588,48 +607,121 @@ static void kr_send_79_01_macro(const cfw_cfg_t *cfg, uint8_t sn)
     }
 }
 
-/* Build 17B `0x07` active Key Test packet (`kb_mode == 0x02`) */
-static void kr_build_07_test_pkt(const gp_state_t *st, uint8_t pkt[17])
+static uint8_t kr_s16_to_u8(int16_t v)
+{
+    int32_t u = ((int32_t)v + 32768) >> 8;
+    if (u < 0) {
+        u = 0;
+    } else if (u > 255) {
+        u = 255;
+    }
+    return (uint8_t)u;
+}
+
+static uint8_t kr_s16_inv_to_u8(int16_t v)
+{
+    int32_t u = (32768 - (int32_t)v) >> 8;
+    if (u < 0) {
+        u = 0;
+    } else if (u > 255) {
+        u = 255;
+    }
+    return (uint8_t)u;
+}
+
+static int kr_aux_slot_is_unmapped(const cfw_cfg_t *cfg, uint8_t macro_idx, uint8_t kr_key)
+{
+    if (cfg == NULL) {
+        return 1;
+    }
+    if (macro_idx < CFW_MACRO_SLOTS
+        && cfg->macro[macro_idx].enabled
+        && cfg->macro[macro_idx].step_count > 0U) {
+        return 0;
+    }
+    for (uint32_t i = 0U; i < CFW_REMAP_SLOTS; i++) {
+        if (cfg->remap[i].src_kr == kr_key) {
+            const cfw_remap_slot_t *rs = &cfg->remap[i];
+            if (rs->grp_cnt == 0U || rs->grp[0].cnt == 0U) {
+                return 1;
+            }
+            if (rs->grp_cnt == 1U && rs->grp[0].type == 0U
+                && rs->grp[0].cnt == 1U && rs->grp[0].codes[0] == kr_key) {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Build 17B `0x07` active Key Test packet (`kb_mode == 0x02`) matching Mobapad App 40-bit layout:
+ *   pkt[2..5] : LX, LY(up=0x00, center=0x80, down=0xFF), RX, RY(up=0x00, center=0x80, down=0xFF)
+ *   pkt[6]    : bit0=A, bit1=B, bit2=X, bit3=Y, bit6=DPAD_LEFT, bit7=DPAD_RIGHT
+ *   pkt[7]    : bit0=DPAD_UP, bit1=DPAD_DOWN, bit3=PLUS, bit4=L, bit5=ZL, bit6=L3, bit7=R
+ *   pkt[8]    : bit0=ZR, bit1=R3, bit4=MINUS, bit5=CAPTURE, bit6=CFG(T), bit7=HOME
+ *   pkt[9]    : bit0=M1(GL), bit1=M2(GR), bit2=M3(M) (emitted only when slot is unmapped)
+ *   pkt[10..11]: analog L2/R2 (0x00 or 0xFF) */
+void bt_ble_kr_build_07_test_pkt(const gp_state_t *out_st, const gp_state_t *raw_st,
+                                 const cfw_cfg_t *cfg, uint8_t pkt[17])
 {
     memset(pkt, 0, 17U);
     pkt[0] = 0x11U;
     pkt[1] = 0x07U;
-    pkt[2] = (uint8_t)(((int32_t)st->lx + 32768) >> 8);
-    pkt[3] = (uint8_t)(((int32_t)(-st->ly) + 32767) >> 8);
-    pkt[4] = (uint8_t)(((int32_t)st->rx + 32768) >> 8);
-    pkt[5] = (uint8_t)(((int32_t)(-st->ry) + 32767) >> 8);
+    if (out_st == NULL) {
+        pkt[2] = 0x80U;
+        pkt[3] = 0x80U;
+        pkt[4] = 0x80U;
+        pkt[5] = 0x80U;
+        return;
+    }
 
-    uint32_t b = st->buttons;
-    uint8_t  u = hw_input_dpad_to_udlr(st->dpad);
-    uint8_t m0 = 0U, m1 = 0U, m2 = 0U;
-    if (b & GP_BTN_A)       m0 |= 0x01U;
-    if (b & GP_BTN_B)       m0 |= 0x02U;
-    if (b & GP_BTN_X)       m0 |= 0x04U;
-    if (b & GP_BTN_Y)       m0 |= 0x08U;
-    if (b & GP_BTN_L)       m0 |= 0x10U;
-    if (b & GP_BTN_R)       m0 |= 0x20U;
-    if (b & GP_BTN_ZL)      m0 |= 0x40U;
-    if (b & GP_BTN_ZR)      m0 |= 0x80U;
+    pkt[2] = kr_s16_to_u8(out_st->lx);
+    pkt[3] = kr_s16_inv_to_u8(out_st->ly);
+    pkt[4] = kr_s16_to_u8(out_st->rx);
+    pkt[5] = kr_s16_inv_to_u8(out_st->ry);
 
-    if (b & GP_BTN_MINUS)   m1 |= 0x01U;
-    if (b & GP_BTN_PLUS)    m1 |= 0x02U;
-    if (b & GP_BTN_LS)      m1 |= 0x04U;
-    if (b & GP_BTN_RS)      m1 |= 0x08U;
-    if (b & GP_BTN_HOME)    m1 |= 0x10U;
-    if (b & GP_BTN_CAPTURE) m1 |= 0x20U;
-    if (b & GP_BTN_CFG)     m1 |= 0x40U;
+    uint32_t b    = out_st->buttons;
+    uint32_t rawb = (raw_st != NULL) ? raw_st->buttons : out_st->buttons;
+    uint8_t  u    = hw_input_dpad_to_udlr(out_st->dpad);
+    uint8_t  m0   = 0U, m1 = 0U, m2 = 0U, m3 = 0U;
 
-    if (u & 0x01U)          m2 |= 0x01U; /* UP */
-    if (u & 0x02U)          m2 |= 0x02U; /* DOWN */
-    if (u & 0x04U)          m2 |= 0x04U; /* LEFT */
-    if (u & 0x08U)          m2 |= 0x08U; /* RIGHT */
-    if (b & GP_BTN_M1)      m2 |= 0x10U; /* GL */
-    if (b & GP_BTN_M2)      m2 |= 0x20U; /* GR */
-    if (b & GP_BTN_M3)      m2 |= 0x40U; /* M */
+    if (b & GP_BTN_A)       m0 |= 0x01U; /* bit 0  -> 160 A */
+    if (b & GP_BTN_B)       m0 |= 0x02U; /* bit 1  -> 161 B */
+    if (b & GP_BTN_X)       m0 |= 0x04U; /* bit 2  -> 162 X */
+    if (b & GP_BTN_Y)       m0 |= 0x08U; /* bit 3  -> 163 Y */
+    if (u & 0x04U)          m0 |= 0x40U; /* bit 6  -> 209 LEFT */
+    if (u & 0x08U)          m0 |= 0x80U; /* bit 7  -> 210 RIGHT */
+
+    if (u & 0x01U)          m1 |= 0x01U; /* bit 8  -> 211 UP */
+    if (u & 0x02U)          m1 |= 0x02U; /* bit 9  -> 212 DOWN */
+    if (b & GP_BTN_PLUS)    m1 |= 0x08U; /* bit 11 -> 171 PLUS */
+    if (b & GP_BTN_L)       m1 |= 0x10U; /* bit 12 -> 164 L */
+    if (b & GP_BTN_ZL)      m1 |= 0x20U; /* bit 13 -> 165 ZL */
+    if (b & GP_BTN_LS)      m1 |= 0x40U; /* bit 14 -> 166 L3 */
+    if (b & GP_BTN_R)       m1 |= 0x80U; /* bit 15 -> 167 R */
+
+    if (b & GP_BTN_ZR)      m2 |= 0x01U; /* bit 16 -> 168 ZR */
+    if (b & GP_BTN_RS)      m2 |= 0x02U; /* bit 17 -> 169 R3 */
+    if (b & GP_BTN_MINUS)   m2 |= 0x10U; /* bit 20 -> 170 MINUS */
+    if (b & GP_BTN_CAPTURE) m2 |= 0x20U; /* bit 21 -> 172 CAPTURE */
+    if (rawb & GP_BTN_CFG)  m2 |= 0x40U; /* bit 22 -> 174 TURBO/CFG */
+    if (b & GP_BTN_HOME)    m2 |= 0x80U; /* bit 23 -> 173 HOME */
+
+    if ((rawb & GP_BTN_M1) && kr_aux_slot_is_unmapped(cfg, 0U, KR_KEY_M1)) {
+        m3 |= 0x01U; /* bit 24 -> 1 GL (M1) */
+    }
+    if ((rawb & GP_BTN_M2) && kr_aux_slot_is_unmapped(cfg, 1U, KR_KEY_M2)) {
+        m3 |= 0x02U; /* bit 25 -> 2 GR (M2) */
+    }
+    if ((rawb & GP_BTN_M3) && kr_aux_slot_is_unmapped(cfg, 2U, KR_KEY_M3)) {
+        m3 |= 0x04U; /* bit 26 -> 3 M  (M3) */
+    }
 
     pkt[6]  = m0;
     pkt[7]  = m1;
     pkt[8]  = m2;
+    pkt[9]  = m3;
     pkt[10] = (b & GP_BTN_ZL) ? 0xFFU : 0x00U;
     pkt[11] = (b & GP_BTN_ZR) ? 0xFFU : 0x00U;
 }
@@ -651,12 +743,19 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
     memset(rsp, 0, sizeof(rsp));
 
     if (cmd == 0x01U && len >= 4U) {
-        /* SetKeyBoardModeReq: 0x00=Normal, 0x02=KeyTest(0x07), 0x10=MacroRec */
-        g_kr.kb_mode = buf[2];
-        memset(g_prev_test_pkt, 0xFF, sizeof(g_prev_test_pkt));
+        /* SetKeyBoardModeReq: per-transport mode (0x00/0x04=Normal, 0x02=KeyTest, 0x10=MacroRec) */
+        if (g_kr_reply_to_usb) {
+            g_usb_kb_mode = buf[2];
+            memset(g_usb_prev_test_pkt, 0xFF, sizeof(g_usb_prev_test_pkt));
+            g_usb_last_test_ms = 0U;
+        } else {
+            g_kr.kb_mode = buf[2];
+            memset(g_ble_prev_test_pkt, 0xFF, sizeof(g_ble_prev_test_pkt));
+            g_ble_last_test_ms = 0U;
+        }
         kr_send_ack4(0x01U, 0x00U, sn);
     } else if (cmd == 0x02U) {
-        kr_send_ack4(0x02U, g_kr.kb_mode, sn);
+        kr_send_ack4(0x02U, g_kr_reply_to_usb ? g_usb_kb_mode : g_kr.kb_mode, sn);
     } else if (cmd == 0x05U && len >= 4U && buf[2] == 0x01U) {
         uint8_t slot = (len >= 5U) ? buf[3] : 0x03U;
         cfw_cfg_reset_defaults(1);
@@ -1731,6 +1830,7 @@ void bt_ble_kr_reset_usb_tunnel(void)
     g_usb_tx_head   = 0U;
     g_usb_tx_tail   = 0U;
     g_usb_kr_active = 0U;
+    g_usb_kb_mode   = 0U;
     local_irq_enable();
 }
 
@@ -1869,12 +1969,13 @@ static void kr_process_ota_rx_q(uint32_t now_ms)
     }
 }
 
-void bt_ble_kr_tick(const gp_state_t *raw_st, uint32_t now_ms)
+void bt_ble_kr_tick(const gp_state_t *out_st, const gp_state_t *raw_st, uint32_t now_ms)
 {
     kr_process_ota_rx_q(now_ms);
 
-    if (g_kr.con_handle != 0U && (g_kr.ccc_ff02 & 0x01U) != 0U) {
-        /* 1. Stream live BLE macro recording steps (`0x48`) & end marker (`0x49`) */
+    int ble_notify_on = (g_kr.con_handle != 0U && (g_kr.ccc_ff02 & 0x01U) != 0U) ? 1 : 0;
+    if (ble_notify_on || g_usb_kr_active) {
+        /* 1. Stream live macro recording steps (`0x48`) & end marker (`0x49`) */
         cfw_ble_macro_step_t mst;
         while (cfw_input_pop_ble_macro_step(&mst)) {
             uint8_t pkt[20];
@@ -1891,22 +1992,40 @@ void bt_ble_kr_tick(const gp_state_t *raw_st, uint32_t now_ms)
                 memcpy(&pkt[7], mst.keys, kc);
             }
             pkt[7U + kc] = 0x00U;
-            kr_notify_ff02(pkt, pkt[0]);
+            kr_push_event(pkt, pkt[0]);
         }
         if (cfw_input_consume_ble_macro_done()) {
             uint8_t done_pkt[4] = { 0x04U, 0x49U, 0x00U, 0x00U };
-            kr_notify_ff02(done_pkt, 4U);
+            kr_push_event(done_pkt, 4U);
         }
 
-        /* 2. Stream active Key Test telemetry (`0x07`) when `kb_mode == 0x02` */
-        if (g_kr.kb_mode == 0x02U && raw_st != NULL) {
+        /* 2. Stream active Key Test telemetry (`0x07`) independently per transport */
+        int want_ble_07 = (ble_notify_on && g_kr.kb_mode == 0x02U) ? 1 : 0;
+        int want_usb_07 = (g_usb_kr_active && g_usb_kb_mode == 0x02U) ? 1 : 0;
+        if ((want_ble_07 || want_usb_07) && out_st != NULL) {
             uint8_t tpkt[17];
-            kr_build_07_test_pkt(raw_st, tpkt);
-            if (memcmp(tpkt, g_prev_test_pkt, 17U) != 0
-                || (uint32_t)(now_ms - g_last_test_ms) >= 120U) {
-                memcpy(g_prev_test_pkt, tpkt, 17U);
-                g_last_test_ms = now_ms;
-                kr_notify_ff02(tpkt, 17U);
+            bt_ble_kr_build_07_test_pkt(out_st, raw_st, cfw_cfg_get(), tpkt);
+            if (want_ble_07) {
+                int btn_diff = (memcmp(&tpkt[6], &g_ble_prev_test_pkt[6], 6U) != 0) ? 1 : 0;
+                int any_diff = (memcmp(tpkt, g_ble_prev_test_pkt, 17U) != 0) ? 1 : 0;
+                uint32_t dt  = (uint32_t)(now_ms - g_ble_last_test_ms);
+                if (btn_diff || (any_diff && dt >= 16U) || dt >= 120U) {
+                    if (kr_ble_tx_try_push(KR_H_FF02_VAL, tpkt, 17U)) {
+                        memcpy(g_ble_prev_test_pkt, tpkt, 17U);
+                        g_ble_last_test_ms = now_ms;
+                    }
+                }
+            }
+            if (want_usb_07) {
+                int btn_diff = (memcmp(&tpkt[6], &g_usb_prev_test_pkt[6], 6U) != 0) ? 1 : 0;
+                int any_diff = (memcmp(tpkt, g_usb_prev_test_pkt, 17U) != 0) ? 1 : 0;
+                uint32_t dt  = (uint32_t)(now_ms - g_usb_last_test_ms);
+                if (btn_diff || (any_diff && dt >= 16U) || dt >= 120U) {
+                    if (kr_usb_tx_try_push(tpkt, 17U)) {
+                        memcpy(g_usb_prev_test_pkt, tpkt, 17U);
+                        g_usb_last_test_ms = now_ms;
+                    }
+                }
             }
         }
     }

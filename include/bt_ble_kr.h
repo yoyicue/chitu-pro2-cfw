@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include "gp_state.h"
+#include "cfw_cfg_store.h"
 
 typedef enum {
     KR_CAL_CMD_NONE = 0,
@@ -69,8 +70,12 @@ void bt_ble_kr_notify_stick_cal_done(int ok);
 /* Drain queued FF02/FF11 notifications strictly inside btstack task (ble_profile_loop) */
 void bt_ble_kr_run_in_btstack(void);
 
+/* Build 17B `0x07` Key Test report matching Mobapad App 40-bit layout */
+void bt_ble_kr_build_07_test_pkt(const gp_state_t *out_st, const gp_state_t *raw_st,
+                                 const cfw_cfg_t *cfg, uint8_t pkt[17]);
+
 /* Call every 8 ms from app_core to process OTA RX, 0x07/0x48 streams & nudge btstack TX */
-void bt_ble_kr_tick(const gp_state_t *raw_st, uint32_t now_ms);
+void bt_ble_kr_tick(const gp_state_t *out_st, const gp_state_t *raw_st, uint32_t now_ms);
 
 /* Thread-safe handoff for runtime actions into app_core */
 int  bt_ble_kr_consume_sleep_min(uint8_t *mins_out);
