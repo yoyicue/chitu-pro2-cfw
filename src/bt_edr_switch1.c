@@ -241,6 +241,7 @@ static volatile uint8_t       g_captured_peer_dirty;
 static uint8_t                g_hci_state_pending = 0xFFU;
 static uint32_t               g_hci_state_due_ms;
 static volatile uint8_t       g_sleep_req_pending;
+static volatile uint8_t       g_sw_hid_session_ready;
 static volatile uint8_t       g_sniff_short_active;
 static uint8_t                g_edr_inited;
 
@@ -536,8 +537,9 @@ static void edr_hid_msg_cb(uint32_t msg, uint8_t *packet, uint32_t packet_size)
         g_pending_press_btns    = 0U;
         g_pending_press_udlr    = 0U;
         g_hci_state_pending     = 0xFFU;
+        g_sw_hid_session_ready  = 0U;
         g_edr_st.tx_drop_cnt    = 0U;
-        g_last_tx_ms            = br23_millis() - 230U; /* Emit initial 0x3F within ~20ms */
+        g_last_tx_ms            = br23_millis() - 250U; /* Emit initial 0x3F on next 1ms tick */
 #if !CF_XBOX_BT_BLE
         g_xb_rpt1_valid         = 0U;
         g_xb_prev_guide         = 0U;
@@ -558,6 +560,18 @@ static void edr_hid_msg_cb(uint32_t msg, uint8_t *packet, uint32_t packet_size)
             local_irq_enable();
         }
     } else if (msg == 2U) {
+        /* If Switch already sent Subcmd 0x06 (HCI state = 0x00 sleep) and tore down
+         * HID L2CAP faster than our 80 ms grace timer, honor sleep immediately! */
+        uint8_t pend_hci = g_hci_state_pending;
+        if (pend_hci == 0xFFU && g_sw_edr.hci_state_dirty) {
+            pend_hci = g_sw_edr.hci_state_req;
+        }
+        if (bt_edr_switch1_should_sleep_on_disc(g_edr_st.active_profile, 0U, 0U, 0U, pend_hci)) {
+            g_sleep_req_pending      = 1U;
+            g_sw_hid_session_ready   = 0U;
+            g_sw_edr.hci_state_dirty = 0U;
+            g_sw_edr.hci_state_req   = 0xFFU;
+        }
         g_sniff_short_active    = 0U;
         g_edr_st.hid_cid        = 0U;
         g_edr_st.connected      = 0U;
@@ -572,7 +586,7 @@ static void edr_hid_msg_cb(uint32_t msg, uint8_t *packet, uint32_t packet_size)
         g_pending_press_udlr    = 0U;
         g_hci_state_pending     = 0xFFU;
         g_edr_st.tx_drop_cnt    = 0U;
-        g_last_tx_ms            = br23_millis() - 230U; /* Emit initial 0x3F within ~20ms */
+        g_last_tx_ms            = br23_millis() - 250U; /* Emit initial 0x3F on next 1ms tick */
 #if !CF_XBOX_BT_BLE
         g_xb_rpt1_valid         = 0U;
 #endif
@@ -636,6 +650,7 @@ static void edr_hid_rx_cb(uint8_t *packet, uint16_t size)
     rep[0] = 0xA1U;
     if (switch1_proto_handle_output(&g_sw_edr, &g_last_gp, payload, plen, &rep[1], 49U)) {
         g_edr_st.subcmd_cnt++;
+        g_sw_hid_session_ready  = 1U;
         g_edr_st.imu_enabled    = g_sw_edr.imu_enabled;
         g_edr_st.rumble_enabled = g_sw_edr.rumble_enabled;
         g_edr_st.led_mask       = g_sw_edr.led_mask;
@@ -691,9 +706,10 @@ void bt_edr_switch1_init(const uint8_t *factory_mac_le)
     if (factory_mac_le != NULL) {
         switch1_proto_set_mac(&g_sw_edr, factory_mac_le);
     }
-    g_hci_state_pending = 0xFFU;
-    g_sleep_req_pending = 0U;
-    g_edr_inited        = 1U;
+    g_hci_state_pending    = 0xFFU;
+    g_sleep_req_pending    = 0U;
+    g_sw_hid_session_ready = 0U;
+    g_edr_inited           = 1U;
     hid_diy_regiest_callback((void *)edr_hid_msg_cb, (void *)edr_hid_rx_cb);
 }
 
@@ -774,6 +790,7 @@ void bt_edr_switch1_tick(const gp_state_t *st, uint32_t now_ms)
         g_hci_state_pending = 0xFFU;
         hw_nfc_power_down();
         if (req == 0x00U) {
+            g_sw_hid_session_ready = 0U;
             bt_core_edr_disconnect();
             bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
             g_sleep_req_pending = 1U;
@@ -1081,6 +1098,16 @@ int bt_edr_switch1_consume_sleep_req(void)
     }
     g_sleep_req_pending = 0U;
     return 1;
+}
+
+void bt_edr_switch1_on_hci_disconnect(uint8_t reason, uint8_t local_initiated)
+{
+    uint8_t was_ready = g_sw_hid_session_ready;
+    g_sw_hid_session_ready = 0U;
+    if (bt_edr_switch1_should_sleep_on_disc(g_edr_st.active_profile, was_ready,
+                                            local_initiated, reason, 0xFFU)) {
+        g_sleep_req_pending = 1U;
+    }
 }
 
 uint8_t bt_edr_switch1_is_connected(void)

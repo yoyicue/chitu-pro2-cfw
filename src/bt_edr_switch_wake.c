@@ -137,7 +137,11 @@ extern void     __real_lmp_acl_c_handler(void *conn, uint8_t *rx_bulk,
 #define SW_SEC_WAIT_DISC     4U
 #define SW_SEC_PAGE_DELAY    5U
 
-#define SW_WAKE_L2CAP_TRIES  4U
+#define SW_WAKE_L2CAP_TRIES        3U
+#define SW_WAKE_L2CAP_FIRST_MS     40U
+#define SW_WAKE_L2CAP_STEP_MS      160U
+#define SW_WAKE_DISC_HOLD_MS       100U
+#define SW_WAKE_PAGE_DELAY_MS      100U
 
 typedef struct {
     int (*resume)(void *task);
@@ -584,7 +588,7 @@ void bt_edr_switch_wake_on_hci_event(uint8_t event, uint8_t status, const uint8_
             || g_wake_security_stage == SW_SEC_WAIT_DISC) {
             g_wake_stats.security_handle = 0U;
             g_wake_security_stage = SW_SEC_PAGE_DELAY;
-            g_wake_enc_due_ms = br23_millis() + 400U;
+            g_wake_enc_due_ms = br23_millis() + SW_WAKE_PAGE_DELAY_MS;
         } else {
             sw_wake_acl_reset();
             return;
@@ -627,7 +631,7 @@ void bt_edr_switch_wake_security_run(void)
         } else {
             g_wake_security_stage = SW_SEC_ENC_DELAY;
             g_wake_l2cap_tries = 0U;
-            g_wake_enc_due_ms = br23_millis() + 200U;
+            g_wake_enc_due_ms = br23_millis() + SW_WAKE_L2CAP_FIRST_MS;
         }
     }
     if (g_wake_security_stage == SW_SEC_WAIT_ENC) {
@@ -640,7 +644,7 @@ void bt_edr_switch_wake_security_run(void)
         if ((flags & 0x0004U) != 0U) {
             g_wake_security_stage = SW_SEC_ENC_DELAY;
             g_wake_l2cap_tries = 0U;
-            g_wake_enc_due_ms = br23_millis() + 200U;
+            g_wake_enc_due_ms = br23_millis() + SW_WAKE_L2CAP_FIRST_MS;
             bt_edr_trace_push(7U, 0xB6U, g_wake_stats.security_handle, g_wake_acl_peer, 6U);
         }
     }
@@ -654,17 +658,19 @@ void bt_edr_switch_wake_security_run(void)
             if (h == 0U || lmp_conn_for_handle(h) == NULL) {
                 g_wake_stats.security_handle = 0U;
                 g_wake_security_stage = SW_SEC_PAGE_DELAY;
-                g_wake_enc_due_ms = br23_millis() + 400U;
+                g_wake_enc_due_ms = br23_millis() + SW_WAKE_PAGE_DELAY_MS;
             } else if (g_wake_l2cap_tries < SW_WAKE_L2CAP_TRIES) {
                 uint8_t sig = (uint8_t)(g_wake_l2cap_tries + 1U);
                 /* Send L2CAP_CONNECTION_REQUEST (code 0x02, HID Control PSM 0x0011)
                  * over the encrypted wake ACL so the console asserts host wake. */
                 (void)l2cap_send_signaling_packet(h, 2, (int)sig, 0x0011, 0x0040);
                 g_wake_l2cap_tries++;
-                g_wake_enc_due_ms = br23_millis() + 600U;
+                g_wake_enc_due_ms = br23_millis()
+                    + ((g_wake_l2cap_tries < SW_WAKE_L2CAP_TRIES)
+                       ? SW_WAKE_L2CAP_STEP_MS : SW_WAKE_DISC_HOLD_MS);
             } else {
                 g_wake_security_stage = SW_SEC_WAIT_DISC;
-                g_wake_enc_due_ms = br23_millis() + 2000U;
+                g_wake_enc_due_ms = br23_millis() + 1200U;
                 (void)lmp_hci_disconnect(h, 0x13U);
                 bt_edr_trace_push(7U, 0xB9U, h, g_wake_acl_peer, 6U);
             }
@@ -676,7 +682,7 @@ void bt_edr_switch_wake_security_run(void)
             || (int32_t)(br23_millis() - g_wake_enc_due_ms) >= 0) {
             g_wake_stats.security_handle = 0U;
             g_wake_security_stage = SW_SEC_PAGE_DELAY;
-            g_wake_enc_due_ms = br23_millis() + 400U;
+            g_wake_enc_due_ms = br23_millis() + SW_WAKE_PAGE_DELAY_MS;
         }
     }
     if (g_wake_security_stage == SW_SEC_PAGE_DELAY) {

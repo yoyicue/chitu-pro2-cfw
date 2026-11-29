@@ -59,7 +59,11 @@ typedef struct {
     uint8_t  chg_cnt;
 } hw_power_info_t;
 
-/* Initialize P33 reset/wakeup telemetry, wakeup port table, & initial battery reading */
+/* Release BR23 P33 IO pad latch, register wakeup table & capture reset/wakeup source.
+ * Must run BEFORE board GPIO init or peripheral/switch scans on soft-poweroff cold wake. */
+void hw_power_early_init(void);
+
+/* Initialize power/battery state machine & take initial battery reading */
 void hw_power_init(uint8_t init_vbus);
 
 /* Poll PB4 + internal VBAT SARADC (call every 500 ms when BT RF cal is not running) */

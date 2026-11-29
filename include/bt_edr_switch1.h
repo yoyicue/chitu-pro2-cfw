@@ -54,8 +54,34 @@ int     bt_edr_switch1_consume_rumble(uint8_t out8[8]);
 /* Thread-safe Xbox Classic BT PID Rumble handoff -> hw_haptics_set_xbox() */
 int     bt_edr_xbox_consume_rumble(uint8_t *l, uint8_t *r, uint8_t *lt, uint8_t *rt, uint32_t *dur_ms);
 
-/* Returns 1 once when Switch host sends Subcmd 0x06 (Set HCI State = 0x00 sleep) */
+/* Returns 1 once when Switch host sends Subcmd 0x06 (Set HCI State = 0x00 sleep)
+ * or terminates an active Switch HID session remotely via console power-off. */
 int     bt_edr_switch1_consume_sleep_req(void);
+
+/* Notify Switch 1 EDR layer of HCI Disconnection Complete (0x05) so remote console
+ * power-off (reason 0x13/0x15) triggers immediate sleep just like Subcmd 0x06 0x00. */
+void    bt_edr_switch1_on_hci_disconnect(uint8_t reason, uint8_t local_initiated);
+
+/* Pure host-testable helper: returns 1 when a Switch 1 HID teardown should trigger
+ * immediate controller soft power-off (console power button / sleep). */
+static inline int bt_edr_switch1_should_sleep_on_disc(uint8_t active_profile,
+                                                      uint8_t hid_session_ready,
+                                                      uint8_t local_initiated,
+                                                      uint8_t hci_reason,
+                                                      uint8_t pending_hci_state)
+{
+    if (active_profile != 0U) {
+        return 0;
+    }
+    if (pending_hci_state == 0x00U) {
+        return 1;
+    }
+    if (hid_session_ready && !local_initiated
+        && (hci_reason == 0x13U || hci_reason == 0x15U)) {
+        return 1;
+    }
+    return 0;
+}
 
 uint8_t bt_edr_switch1_is_connected(void);
 uint8_t bt_edr_switch1_get_led_mask(void);

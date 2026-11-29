@@ -117,6 +117,7 @@ static uint8_t g_mac_ble_le[6]; /* Little-endian BD_ADDR for le_controller_set_m
 static uint8_t g_mac_edr_le[6]; /* Little-endian BD_ADDR for Classic EDR controller */
 static volatile uint8_t g_bt_pending_init_ok;
 static volatile uint8_t g_bt_pending_edr_state; /* 0=none, 1=conn, 2=disc */
+static volatile uint8_t g_bt_local_edr_disc;    /* 1=local host initiated EDR disconnect */
 static volatile uint8_t g_bt_pending_edr_pair;  /* 1=PIN (USER_CTRL_PAIR), 2=SSP confirm (direct addr) */
 static uint8_t          g_bt_pending_pair_addr[6];
 static volatile uint8_t g_bt_pending_ble_clear; /* 1=run ble_list_clear_all() in btstack */
@@ -630,6 +631,7 @@ static void bt_core_sys_event_handler(struct sys_event *ev)
         if (btev == BT_STATUS_INIT_OK) {
             g_bt_pending_init_ok = 1U;
         } else if (btev == BT_STATUS_FIRST_CONNECTED) {
+            g_bt_local_edr_disc    = 0U;
             g_bt_pending_edr_state = 1U;
             if (g_bt.edr_profile != (uint8_t)BT_EDR_PROF_SWITCH1) {
                 memcpy(g_bt_pending_edr_peer, ev->u.bt.args, 6U);
@@ -652,8 +654,13 @@ static void bt_core_sys_event_handler(struct sys_event *ev)
             /* HCI_EVENT_PIN_CODE_REQUEST (0x16) */
             g_bt_pending_edr_pair = 1U;
         } else if (hc == 0x05U) {
-            /* HCI_EVENT_DISCONNECTION_COMPLETE: keep EDR scan/page armed after pair-only links */
+            /* HCI_EVENT_DISCONNECTION_COMPLETE: notify Switch 1 sleep monitor and keep scan armed */
+            uint8_t loc = g_bt_local_edr_disc;
+            g_bt_local_edr_disc = 0U;
+            bt_edr_switch1_on_hci_disconnect((uint8_t)ev->u.bt.value, loc);
             g_bt_pending_edr_state = 2U;
+        } else if (hc == 0x03U && ev->u.bt.value == 0U) {
+            g_bt_local_edr_disc = 0U;
         } else if (hc == 0x03U && ev->u.bt.value != 0U) {
             /* HCI_EVENT_CONNECTION_COMPLETE failed/canceled (e.g. PAGE_TIMEOUT / PAGE_CANCEL):
              * re-arm inquiry/page scan immediately so incoming host pairing never waits. */
@@ -779,6 +786,7 @@ void bt_core_set_edr_profile(bt_edr_profile_t prof)
     user_send_cmd_prepare(USER_CTRL_WRITE_SCAN_DISABLE, 0, NULL);
     user_send_cmd_prepare(USER_CTRL_WRITE_CONN_DISABLE, 0, NULL);
     if (g_bt.edr_connected || bt_edr_switch1_is_connected()) {
+        g_bt_local_edr_disc = 1U;
         user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
     }
     apply_edr_identity_fields(prof);
@@ -805,6 +813,7 @@ void bt_core_edr_disconnect(void)
     if (g_bt.init_ok) {
         user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
         if (g_bt.edr_connected || bt_edr_switch1_is_connected()) {
+            g_bt_local_edr_disc = 1U;
             user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
         }
     }

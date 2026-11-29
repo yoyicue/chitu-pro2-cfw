@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 
-#define BT_SW_WAKE_DEFAULT_MS   3200U
+#define BT_SW_WAKE_DEFAULT_MS   1500U
 #define BT_SW_WAKE_SLOT_US      625
 #define BT_SW_WAKE_BITOFF_ADJ   83
 

@@ -105,6 +105,9 @@ void hw_led_tick(uint32_t now_ms, const hw_led_input_t *in);
 /* Turn off WS2812 LOGO + PA8 Strip + P1-P4 right before P33 soft poweroff */
 void hw_led_poweroff_blank(void);
 
+/* Shift a clean (0,0,0) POR reset frame on PA7 right after PB11 settles (keeps PA7 LOW) */
+void hw_led_blank_boot(void);
+
 void hw_led_get_status(hw_led_status_t *out);
 
 #endif /* __HW_LED_H__ */

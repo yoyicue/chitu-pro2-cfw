@@ -156,8 +156,10 @@ static inline void board_leds_power_on(void)
 static inline void board_leds_init(void)
 {
 #if defined(BOARD_PRO2HD)
-    /* Enable PB11 3.3V peripheral rail (HD+HD0 HIGH) */
-    gpio_init_output_maxdrive(PIN_PWR_EN_PORT, PIN_PWR_EN_BIT, 1);
+    /* Keep PA7 (WS2812 LOGO DIN + P1-P4 anode) and PA8 key-scan strobe cleanly LOW
+     * BEFORE enabling PB11 3.3V peripheral rail so WS2812 never sees DIN=HIGH across POR. */
+    gpio_init_output(PIN_RGB_LOGO_PORT, PIN_RGB_LOGO_BIT, 0);
+    gpio_init_output(PIN_RGB_RING_PORT, PIN_RGB_RING_BIT, 0);
 
     /* All 7 single-color LEDs: Active-LOW push-pull (start OFF=1) */
     gpio_init_output(PIN_LED_AUX0_PORT, PIN_LED_AUX0_BIT, 1);
@@ -168,14 +170,11 @@ static inline void board_leds_init(void)
     gpio_init_output(PIN_LED_P4_PORT,   PIN_LED_P4_BIT,   1);
     gpio_init_output(PIN_LED_EXT6_PORT, PIN_LED_EXT6_BIT, 1);
 
-    /* Keep PA8 key-scan strobe cleanly idle LOW */
-    gpio_init_output(PIN_RGB_RING_PORT, PIN_RGB_RING_BIT, 0);
-
     /* Home button (PB1, Pin 9): active-LOW input with internal pull-up */
     gpio_init_input_pu(PIN_BTN_HOME_PORT, PIN_BTN_HOME_BIT);
 
-    /* Enable PA7 LED_CTRL common-anode rail for P1-P4 */
-    board_leds_power_on();
+    /* Enable PB11 3.3V peripheral rail (HD+HD0 HIGH) after all control lines are safe */
+    gpio_init_output_maxdrive(PIN_PWR_EN_PORT, PIN_PWR_EN_BIT, 1);
 #else
     /* Red AC6951C V1.1 devboard: PA7 alternates LED1 (active-HIGH) & LED2 (active-LOW) */
     gpio_init_output(PIN_STATUS_LED_PORT, PIN_STATUS_LED_BIT, 1);
@@ -192,7 +191,11 @@ static inline void board_leds_show(uint8_t mask4)
     gpio_write(PIN_LED_AUX0_PORT, PIN_LED_AUX0_BIT, 1);
     gpio_write(PIN_LED_AUX1_PORT, PIN_LED_AUX1_BIT, 1);
     gpio_write(PIN_LED_EXT6_PORT, PIN_LED_EXT6_BIT, 1);
-    board_leds_power_on();
+    if (mask4 != 0U) {
+        board_leds_power_on();
+    } else {
+        gpio_init_output(PIN_RGB_LOGO_PORT, PIN_RGB_LOGO_BIT, 0);
+    }
 #else
     gpio_write(PIN_STATUS_LED_PORT, PIN_STATUS_LED_BIT, (mask4 & 0x01U) ? 1 : 0);
 #endif

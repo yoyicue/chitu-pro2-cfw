@@ -6,7 +6,7 @@
 
 **Mobapad Pro2-HD 赤兔 2 HD** 手柄的开源第三方固件，基于杰理 AC6951C 平台从零重写，完整开源。
 
-> *Clean-room GPL-3.0 custom firmware for Mobapad Pro2-HD, featuring 1000 Hz wired Xbox XInput, standard Switch Pro USB and Bluetooth with Amiibo NFC, optional 7.5 ms Xbox Series BLE, full Mobapad App 2.9.0+ support, and Dual-Bank safe flashing.*
+> *Clean-room GPL-3.0 custom firmware for Mobapad Pro2-HD, featuring 1000 Hz wired Xbox XInput, standard Switch Pro USB and Bluetooth with sleep remote wake-up and Amiibo NFC, optional 7.5 ms Xbox Series BLE, full Mobapad App 2.9.0+ support, and Dual-Bank safe flashing.*
 
 > [!IMPORTANT]
 > **刷前先看这 3 件事**
@@ -27,22 +27,22 @@
 | **PC 有线延迟** | 只有常规回报率 | 插电脑默认免驱直连 Xbox 360 模式，**实测满速 1000 Hz**；莫派 App 里可随时切 500、250 或 125 Hz，另留可选 Xbox Series 有线模式 |
 | **Xbox 无线体验** | 仅经典蓝牙，存在蓝牙描述冲突，部分安卓右摇杆轴序错乱 | **标准版**修好冲突和轴序，且 Switch 与 PC 独立记忆配对，拨档不顶号。<br>**Xbox 低延迟蓝牙版**支持 Xbox Series BLE，实测延迟 **7.5 ms**、峰值 203 Hz，带原生截屏键、扳机震动和电量显示 |
 | **6 轴体感精度** | 静置存在明显重力偏移 | 自动修正出厂重力基准，支持平放两秒自校准，静置误差低于 0.1% |
-| **原厂功能保留** | — | 莫派官方 App 2.9.0+ 全功能、Switch 刷 Amiibo、HD 线性马达音圈保护、关机静默充电、充电底座 5 灯灯带和所有机身快捷键全部保留 |
+| **原厂功能保留** | — | 莫派官方 App 2.9.0+ 全功能、Switch 休眠远程唤醒与刷 Amiibo、HD 线性马达音圈保护、关机静默充电、充电底座 5 灯灯带和所有机身快捷键全部保留 |
 | **开源与可维护性** | 闭源黑盒，等官方更新 | 全代码 GPL-3.0 开源，双区防变砖，`X + Y + Home` 物理救砖，支持隐藏橙灯 USB 串口诊断终端 |
 
 ### 实测现状与已知限制
 
 - **已经真机跑通的平台**
-  - **Nintendo Switch 实机**：有线和蓝牙连接、6 轴体感、HD 震动、游戏内实体 Amiibo 刷卡。
+  - **Nintendo Switch 实机**：有线和蓝牙连接、深度休眠远程唤醒、6 轴体感、HD 震动、游戏内实体 Amiibo 刷卡。
   - **Windows 11**：有线 1000 Hz Xbox、Switch 有线、经典蓝牙 Xbox 同时连莫派 App，以及 Xbox 低延迟蓝牙版的 7.5 ms 连接、截屏键、扳机震动和冷启动自动回连。
   - **Linux 与 macOS 26.5**：Switch 和 Xbox 有线蓝牙直认，Mac 原生支持 6 轴体感和 HD 震动。
   - **iPadOS 26.5**：USB-C 有线与蓝牙直认 Switch Pro 与经典蓝牙 Xbox，实测 6 轴体感静置 1.000g、系统电量、四马达握把与扳机独立震动及并发莫派 BLE 协议，并通过内置局域网 MCP 远程跑通 50 项验收。
   - **安卓手机**：兼容莫派官方 App 2.9.0，Root 设备已跑通免驱动直连回归测试。
 - **目前不支持或待实机验收的地方**
   - **不能直连 Xbox Series 或 Xbox One 主机**：微软主机强制要求专用硬件加密芯片，第三方固件无法绕过。
-  - **暂不支持 Switch 2 专属协议**：代码架构已预留扩展位，当前 `v1.0` 专注 Switch 1 Pro 完整体验，详见 [Switch 2 协议笔记](docs/protocol-switch2-notes.md)。
+  - **暂不支持 Switch 2 专属协议**：代码架构已预留扩展位，当前 `v1.x` 专注 Switch 1 Pro 完整体验，详见 [Switch 2 协议笔记](docs/protocol-switch2-notes.md)。
   - **Mac 不能直接刷机**：macOS 系统内核会锁死刷机磁盘，备份和刷机请用 Windows、Linux，或者 Mac 里的 Linux 虚拟机。
-  - **待真机最后验收的 3 项**：原装充电底座实测，源码已按原厂 `0.22` 逻辑写齐，等实体底座到货逐项核验放座休眠、离座回连和灯带观感；Switch 游戏内 Amiibo 写入与唤醒主机；苹果设备下的 Xbox 低延迟蓝牙模式。
+  - **待真机最后验收的 3 项**：原装充电底座实测，源码已按原厂 `0.22` 逻辑写齐，等实体底座到货逐项核验放座休眠、离座回连和灯带观感；Switch 游戏内 Amiibo 写入；苹果设备下的 Xbox 低延迟蓝牙模式。
 
 ---
 
@@ -59,7 +59,7 @@
 
 | 背面拨档 | 插 USB 线 | 拔线用蓝牙 |
 |---|---|---|
-| **`NS`** | 🔵 Switch 1 Pro 有线，含 6 轴体感、HD 震动和 Amiibo | 🔵 Switch 1 Pro 蓝牙，支持底座配对、NFC 和 HOME 灯 |
+| **`NS`** | 🔵 Switch 1 Pro 有线，含 6 轴体感、HD 震动和 Amiibo | 🔵 Switch 1 Pro 蓝牙，支持休眠远程唤醒主机、底座配对、NFC 和 HOME 灯 |
 | **`PC`** | 🟢 Xbox 360 有线，默认 **1000 Hz**，可选 Xbox Series 模式 | 🟢 标准版走经典蓝牙 Xbox，低延迟版走 Xbox Series BLE |
 | **`OFF`** | 🔴 静默充电，充满灭灯，不弹多余串口；单按 `Home` 3 秒解锁 🟠 橙灯诊断串口 | ⚫ 深度软关机，待机微安级功耗 |
 
@@ -201,7 +201,7 @@ chitu-pro2-cfw/
 
 - **板级与启动**：`boards/board_{pro2hd,devboard}_cfg.h`、`src/startup.S`、`src/crt_init.c`、`src/br23_irq.c`
 - **USB 有线**：`src/usb_core.c`、`src/usb_xbox360.c`、`src/usb_xbox_gip.c`、`src/usb_switch1.c`、`src/usb_cdc.c`
-- **双模蓝牙与协议**：`src/bt_sdk_glue.c`、`src/bt_core.c`、`src/bt_edr_switch1.c`、`src/bt_edr_xbox.c`、`src/bt_ble_hogp.c`、`src/bt_ble_kr.c`、`src/switch1_proto.c`
+- **双模蓝牙与协议**：`src/bt_sdk_glue.c`、`src/bt_core.c`、`src/bt_edr_switch1.c`、`src/bt_edr_switch_wake.c`、`src/bt_edr_xbox.c`、`src/bt_ble_hogp.c`、`src/bt_ble_kr.c`、`src/switch1_proto.c`
 - **硬件驱动**：`src/hw_input.c`、`src/hw_imu.c`、`src/hw_nfc.c`、`src/hw_haptics.c`、`src/hw_led.c`、`src/hw_dock.c`、`src/hw_power.c`、`src/hw_nvram.c`
 - **输入引擎与安全存储**：`src/cfw_input_engine.c`、`src/bt_bond_store.c`、`src/cfw_cfg_store.c`、`src/cfw_ota.c`、`src/main.c`
 - **工具链与测试**：`tools/fetch_deps.py`、`tools/pack_chitu.py`、`tools/flash_safe.py`、`tools/chitu_ota.py`、`tools/elf_audit.py`、`tools/hil_gate.py`、`tools/chitu-regress/`、`tools/chitu-regress-ios/`

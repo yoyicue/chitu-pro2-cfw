@@ -25,6 +25,7 @@
 #include "bt_bond_store.h"
 #include "bt_edr_xbox.h"
 #include "cfw_arb.h"
+#include "bt_edr_switch1.h"
 #include "bt_edr_switch_wake.h"
 #include "cfw_version.h"
 #include "cfw_cfg_store.h"
@@ -1158,6 +1159,26 @@ static void test_charging_dock_022_parity(void)
     hw_led_get_status(&ls);
     assert(ls.active_tier == 6U && ls.cur_r == 0U && ls.cur_g == 0U && ls.cur_b == 0U && ls.strip_active == 1U);
 
+    /* Unplugged OFF-switch hold (off_charge=1, charging=0, charge_full=0) -> LOGO OFF (no red flash) */
+    {
+        hw_led_input_t off_li = li;
+        off_li.docked       = 0U;
+        off_li.dock_standby = 0U;
+        off_li.off_charge   = 1U;
+        off_li.charging     = 0U;
+        off_li.charge_full  = 0U;
+        hw_led_tick(5060U, &off_li);
+        hw_led_get_status(&ls);
+        assert(ls.active_tier == 6U && ls.cur_r == 0U && ls.cur_g == 0U && ls.cur_b == 0U && ls.cur_p4_mask == 0U);
+        /* Plugged OFF-charge (charging=1, charge_full=0) -> Solid Red charging LOGO */
+        off_li.charging = 1U;
+        hw_led_tick(5070U, &off_li);
+        hw_led_get_status(&ls);
+        assert(ls.active_tier == 6U && ls.cur_r == 0xC0U && ls.cur_g == 0U && ls.cur_b == 0U && ls.cur_p4_mask == 0U);
+    }
+    /* Restore dock_standby state for Mode 1..4 strip checks below */
+    hw_led_tick(5080U, &li);
+
     /* Mode 1: Single-Color Breathing dims smoothly across ticks */
     cfw_cfg_mut()->strip.eff_type = 1U;
     cfw_cfg_mut()->strip.speed    = 80U;
@@ -1339,7 +1360,28 @@ static void test_switch_wake_helpers(void)
     const uint8_t mac_b[6] = { 0xFFU, 0xFFU, 0x01U, 0x00U, 0x00U, 0x02U };
     assert(bt_sw_wake_mac_sum8(mac_b) == 0x01U);
 
-    printf("[PASS] Switch 1 Sleep Remote Wake-Up Baseband Helpers (RF Chan Map, Inverted BCH, MAC Sum8, 625us Bit-Offset & Slot Polarity)\n");
+    /* 5. Switch 1 console sleep/power-button disconnect decision matrix:
+     *    - Fast HID teardown (<80ms) after Subcmd 0x06 0x00 -> sleep immediately
+     *    - Remote HCI 0x13/0x15 after an active Switch HID session -> sleep immediately
+     *    - Out-of-range 0x08, local disconnect, wake ACL (no HID), or Xbox profile -> stay awake */
+    assert(bt_edr_switch1_should_sleep_on_disc(0U, 0U, 0U, 0x00U, 0x00U) == 1);
+    assert(bt_edr_switch1_should_sleep_on_disc(0U, 1U, 0U, 0x13U, 0xFFU) == 1);
+    assert(bt_edr_switch1_should_sleep_on_disc(0U, 1U, 0U, 0x15U, 0xFFU) == 1);
+    assert(bt_edr_switch1_should_sleep_on_disc(0U, 1U, 0U, 0x08U, 0xFFU) == 0);
+    assert(bt_edr_switch1_should_sleep_on_disc(0U, 1U, 1U, 0x13U, 0xFFU) == 0);
+    assert(bt_edr_switch1_should_sleep_on_disc(0U, 0U, 0U, 0x13U, 0xFFU) == 0);
+    assert(bt_edr_switch1_should_sleep_on_disc(1U, 1U, 0U, 0x13U, 0xFFU) == 0);
+    assert(bt_edr_switch1_should_sleep_on_disc(1U, 1U, 0U, 0x13U, 0x00U) == 0);
+
+    /* 6. Clean boot LED blank leaves LOGO RGB at (0,0,0) */
+    hw_led_blank_boot();
+    {
+        hw_led_status_t ls;
+        hw_led_get_status(&ls);
+        assert(ls.cur_r == 0U && ls.cur_g == 0U && ls.cur_b == 0U);
+    }
+
+    printf("[PASS] Switch 1 Sleep Remote Wake-Up & Power-Off Helpers (RF Chan Map, Inverted BCH, MAC Sum8, 625us Align, Sleep-on-Disc & Boot Blank)\n");
 }
 
 int main(int argc, char **argv)

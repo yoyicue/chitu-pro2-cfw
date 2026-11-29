@@ -202,7 +202,7 @@ static void ws2812_write_pa7(uint8_t r, uint8_t g, uint8_t b, int restore_anode)
 {
     uint8_t grb[3] = { g, r, b };
     ws2812_shift_bytes_pa(PIN_RGB_LOGO_BIT, grb, 3U);
-    if (restore_anode) {
+    if (restore_anode && (g_last_p4 != 0U || g_last_home_led != 0U)) {
         board_leds_power_on();
     }
 }
@@ -502,15 +502,16 @@ void hw_led_tick(uint32_t now_ms, const hw_led_input_t *in)
         return;
     }
 
-    /* Tier 6: Off-Charge or Dock-Standby (P1-P4 OFF, Solid Red charging / OFF full;
+    /* Tier 6: Off-Charge or Dock-Standby (P1-P4 OFF, Solid Red only while actively
+     * charging; OFF when full or unplugged while awaiting OFF-switch sleep;
      * PA8 5-LED dock strip runs independently while seated on dock) */
     if (in->off_charge || in->dock_standby) {
         g_led.active_tier = 6U;
         hw_led_set_p4(0x00U);
-        if (in->charge_full) {
-            commit_logo_if_changed(0x00U, 0x00U, 0x00U);
-        } else {
+        if (in->charging && !in->charge_full) {
             commit_logo_if_changed(0xC0U, 0x00U, 0x00U);
+        } else {
+            commit_logo_if_changed(0x00U, 0x00U, 0x00U);
         }
         return;
     }
@@ -648,6 +649,9 @@ void hw_led_tick(uint32_t now_ms, const hw_led_input_t *in)
         hw_input_set_home_led(home_on);
 #if defined(BOARD_PRO2HD)
         gpio_init_output(PIN_LED_EXT6_PORT, PIN_LED_EXT6_BIT, home_on ? 0 : 1);
+        if (home_on) {
+            board_leds_power_on();
+        }
 #endif
     }
 }
@@ -671,6 +675,14 @@ void hw_led_poweroff_blank(void)
         g_led.strip_active = 0U;
     }
     /* Send (0,0,0) to WS2812 and keep PA7 driven LOW (do NOT restore LED anode rail) */
+    ws2812_write_pa7(0U, 0U, 0U, 0);
+}
+
+void hw_led_blank_boot(void)
+{
+    g_logo_valid = 0U;
+    g_last_r = g_last_g = g_last_b = 0U;
+    g_led.cur_r = g_led.cur_g = g_led.cur_b = 0U;
     ws2812_write_pa7(0U, 0U, 0U, 0);
 }
 

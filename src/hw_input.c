@@ -329,7 +329,11 @@ static void restore_leds_after_scan(void)
     gpio_init_output(PIN_LED_P3_PORT,   PIN_LED_P3_BIT,   (g_led_mask4 & 0x04U) ? 0 : 1);
     gpio_init_output(PIN_LED_P4_PORT,   PIN_LED_P4_BIT,   (g_led_mask4 & 0x08U) ? 0 : 1);
     gpio_init_output(PIN_LED_EXT6_PORT, PIN_LED_EXT6_BIT, g_home_led ? 0 : 1);
-    board_leds_power_on();
+    if (g_led_mask4 != 0U || g_home_led != 0U) {
+        board_leds_power_on();
+    } else {
+        pa7_led_rail_low();
+    }
 
     /* Keep NFC_CS (PB6) idle HIGH so shared IMU/NFC bus stays cleanly deselected */
     gpio_init_output(PIN_NFC_CS_PORT, PIN_NFC_CS_BIT, 1);
@@ -381,8 +385,8 @@ void hw_input_auto_center_boot(void)
     uint32_t got    = 0U;
     hw_input_raw_t tmp;
 
-    for (uint32_t attempt = 0U; attempt < 32U && got < 16U; attempt++) {
-        br23_delay_ms(3U);
+    for (uint32_t attempt = 0U; attempt < 20U && got < 8U; attempt++) {
+        br23_delay_ms(2U);
         if (hw_input_read_sticks(0, &tmp)) {
             sum[0] += tmp.raw_lx;
             sum[1] += tmp.raw_ly;
@@ -391,7 +395,7 @@ void hw_input_auto_center_boot(void)
             got++;
         }
     }
-    if (got < 8U) {
+    if (got < 4U) {
         return;
     }
 

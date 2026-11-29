@@ -174,9 +174,34 @@ static void pin_hiz(JL_PORT_FLASH_TypeDef *port, uint32_t bit)
 }
 #endif
 
+void hw_power_early_init(void)
+{
+    if (g_wkup_inited) {
+        return;
+    }
+
+    g_pwr.reset_src = power_reset_source_dump();
+
+    /* Register BR23 P33 wakeup table, release P33 IO pad latch (P3_ANA_LAT),
+     * and capture wakeup source BEFORE disabling runtime edge IRQs. */
+    power_wakeup_init(&g_wkup_param);
+    g_pwr.wkup_src = get_wakeup_source();
+#if defined(BOARD_PRO2HD)
+    power_wakeup_index_disable(0U);
+    power_wakeup_index_disable(1U);
+#else
+    power_wakeup_index_disable(0U);
+#endif
+    power_set_callback(0U, NULL, NULL, pwr_softoff_sdk_callback);
+    g_wkup_inited = 1U;
+}
+
 void hw_power_init(uint8_t init_vbus)
 {
-    g_pwr.reset_src    = power_reset_source_dump();
+    if (!g_wkup_inited) {
+        hw_power_early_init();
+    }
+
     g_pwr.state        = (uint8_t)HW_PWR_ACTIVE;
     g_pwr.sleep_min    = 10U; /* Stock 0.22 default: 10 minutes */
     g_pwr.vbus_online  = init_vbus ? 1U : 0U;
@@ -192,18 +217,6 @@ void hw_power_init(uint8_t init_vbus)
     g_off_timer_active   = 0U;
     g_prev_vbus          = g_pwr.vbus_online;
     g_plug_flash_pending = 0U;
-
-    /* Register BR23 P33 wakeup table & capture wakeup source BEFORE disabling runtime edge IRQs */
-    power_wakeup_init(&g_wkup_param);
-    g_pwr.wkup_src = get_wakeup_source();
-#if defined(BOARD_PRO2HD)
-    power_wakeup_index_disable(0U);
-    power_wakeup_index_disable(1U);
-#else
-    power_wakeup_index_disable(0U);
-#endif
-    power_set_callback(0U, NULL, NULL, pwr_softoff_sdk_callback);
-    g_wkup_inited = 1U;
 
     /* Take initial battery sample right at boot */
     hw_power_poll_battery(g_last_act_ms, init_vbus, 0U);

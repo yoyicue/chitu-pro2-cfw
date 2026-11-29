@@ -1709,6 +1709,23 @@ void cfw_main(void)
     g_cpu_mhz = board_cpu_mhz();
     g_lsb_hz  = br23_lsb_hz(g_cpu_mhz);
 
+    wdt_close();
+    g_raw_state.dpad = 8U;
+    g_state.dpad     = 8U;
+    br23_irq_init();
+    br23_timer0_init_1ms(g_lsb_hz);
+    br23_irq_enable_global();
+
+#if defined(BOARD_PRO2HD)
+    /* Pre-load safe LOW states behind BR23 P33 IO latch so PA7/PA8/PB11 stay
+     * glitch-free at the instant hw_power_early_init() releases P3_ANA_LAT. */
+    gpio_init_output(PIN_RGB_LOGO_PORT, PIN_RGB_LOGO_BIT, 0);
+    gpio_init_output(PIN_RGB_RING_PORT, PIN_RGB_RING_BIT, 0);
+    gpio_init_output(PIN_PWR_EN_PORT,   PIN_PWR_EN_BIT,   0);
+#endif
+    /* Release BR23 P33 IO pad latch BEFORE enabling PB11 rail or scanning mode switch/sensors. */
+    hw_power_early_init();
+
     board_usb_dp_pullup(0);
     board_leds_init();
     hw_led_init(g_cpu_mhz);
@@ -1717,13 +1734,6 @@ void cfw_main(void)
     set_leds(0x0FU);
     br23_delay_ms(50U);
 #endif
-
-    wdt_close();
-    g_raw_state.dpad = 8U;
-    g_state.dpad     = 8U;
-    br23_irq_init();
-    br23_timer0_init_1ms(g_lsb_hz);
-    br23_irq_enable_global();
 
     if (run_self_tests() != 0) {
         board_logo_set_rgb(0xFFU, 0x00U, 0x00U);
@@ -1755,6 +1765,8 @@ void cfw_main(void)
     cfw_input_engine_init();
     /* Allow PB11 3.3V sensor rail >=45ms cold-boot POR settle BEFORE probing IMU & NFC */
     br23_delay_ms(45U);
+    /* Shift a clean (0,0,0) WS2812 reset frame while PA7 stays LOW before any scan/mode LED */
+    hw_led_blank_boot();
     (void)hw_imu_init();
     hw_haptics_init(g_nvram.vm92_valid ? g_nvram.dac_trim_l : 0,
                     g_nvram.vm92_valid ? g_nvram.dac_trim_r : 0);
@@ -1825,7 +1837,8 @@ void cfw_main(void)
     switch_usb_mode(init_mode, g_raw.vbus_present);
 
     uint8_t  bt_auto_pending  = (g_raw.mode_switch != MODE_SW_OFF) ? 1U : 0U;
-    uint32_t bt_boot_delay_ms = g_raw.vbus_present ? 1200U : 150U;
+    uint32_t bt_boot_delay_ms = g_raw.vbus_present ? 1200U : 0U;
+    uint8_t  bt_init_arb_done = 0U;
 
     char     cmd_buf[48];
     uint32_t cmd_len          = 0U;
@@ -1887,6 +1900,19 @@ void cfw_main(void)
             bt_core_start_async(g_nvram.mac_valid ? g_nvram.mac_le : 0);
         }
         bt_core_poll_events(now);
+        if (bt_edr_switch1_consume_sleep_req() && !vbus_stable
+            && sw_stable == MODE_SW_SWITCH && !pair_forced && !g_dock.dock_standby) {
+            (void)hw_power_enter_soft_poweroff(HW_SLEEP_HOST_HCI_SLEEP, 0);
+        }
+        if (!bt_init_arb_done && sw_stable != MODE_SW_OFF) {
+            bt_core_status_t bts_fast;
+            bt_core_get_status(&bts_fast);
+            if (bts_fast.init_ok) {
+                bt_init_arb_done = 1U;
+                /* Kick wireless wake/reconnect immediately instead of waiting up to 200 ms */
+                last_combo_ms = now - 200U;
+            }
+        }
         cfw_cfg_poll(now);
         hw_nfc_tick(now);
         {
@@ -2076,7 +2102,8 @@ void cfw_main(void)
                     }
                     bt_ble_kr_notify_imu_cal_done(imu_cal_ok);
                 }
-                if (bt_edr_switch1_consume_sleep_req() && !vbus_stable) {
+                if (bt_edr_switch1_consume_sleep_req() && !vbus_stable
+                    && sw_stable == MODE_SW_SWITCH && !pair_forced && !g_dock.dock_standby) {
                     (void)hw_power_enter_soft_poweroff(HW_SLEEP_HOST_HCI_SLEEP, 0);
                 }
                 if (bt_ble_kr_consume_cdc_req() && vbus_stable && g_usb_mode != CFW_USB_CDC) {
@@ -2220,6 +2247,7 @@ void cfw_main(void)
                 (void)bt_sdk_bond_init();
                 bt_core_start_async(g_nvram.mac_valid ? g_nvram.mac_le : 0);
             } else {
+                bt_auto_pending = 0U;
                 bt_core_ble_disconnect();
                 bt_core_set_ble_mode(BT_BLE_MODE_OFF);
                 bt_core_set_edr_mode(BT_EDR_MODE_OFF);
@@ -2641,9 +2669,9 @@ void cfw_main(void)
                                 sw_wake_pending = 0U;
                                 edr_reconn_rem  = wake_acked ? 2U : 3U;
                                 /* When wake_acked==1, bt_edr_switch_wake handles auth/encryption,
-                                 * clean wake-ACL release, and the first reconnect page; keep a
-                                 * delayed fallback retry only if the first page missed. */
-                                edr_reconn_next = now + (wake_acked ? 9500U : 50U);
+                                 * clean wake-ACL release, and the first reconnect page; when
+                                 * wake_acked==0 (e.g. console already awake), page immediately! */
+                                edr_reconn_next = wake_acked ? (now + 6500U) : now;
                             } else {
                                 sw_wake_pending = 0U;
                             }
