@@ -32,8 +32,8 @@ extern void    usb_iomode(uint32_t enable);
 #define R3_PR_PU_ADDR    0x809CU
 #define R3_PR_PD_ADDR    0x809DU
 
-/* Disconnected wireless idle timeout (2 minutes = 120 s) */
-#define DISCONN_SLEEP_MS       120000U
+/* Disconnected wireless idle timeout (30 s) */
+#define DISCONN_SLEEP_MS       30000U
 /* Sustained OFF switch hold before P33 deep sleep so NS <-> PC slides never kill power mid-slide */
 #define OFF_SW_SLEEP_DELAY_MS  700U
 
@@ -415,7 +415,7 @@ hw_sleep_reason_t hw_power_eval_sleep(uint32_t now_ms, uint8_t vbus,
     /* 4. Unplugged idle auto-sleep timer */
     uint32_t limit_ms = (uint32_t)g_pwr.sleep_min * 60000U;
     if (!is_connected) {
-        /* Disconnected wireless timeout: 2 minutes (or shorter user setting if non-zero) */
+        /* Disconnected wireless timeout: 30 s (or shorter user setting if non-zero) */
         if (limit_ms == 0U || limit_ms > DISCONN_SLEEP_MS) {
             limit_ms = DISCONN_SLEEP_MS;
         }
