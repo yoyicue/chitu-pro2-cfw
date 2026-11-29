@@ -1924,6 +1924,62 @@ static void test_review_regression_gates(void)
         assert(ble_payload == 567U);
     }
 
+    /* 9. [P1] M3 Hold-to-Loop (trigger_method==2) held 6.5s MUST NOT enter record or wipe macros,
+     *    AND `CFG + M3` releasing CFG before M3 MUST NOT trigger default sleep macro / HOME! */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+        cfw_cfg_t *c = cfw_cfg_mut();
+        c->macro[0].enabled = 1U; c->macro[0].step_count = 1U;
+        c->macro[0].steps[0] = (cfw_macro_step_t){ GP_BTN_A, 100U, 50U };
+        c->macro[1].enabled = 1U; c->macro[1].step_count = 1U;
+        c->macro[1].steps[0] = (cfw_macro_step_t){ GP_BTN_B, 100U, 50U };
+        c->macro[2].enabled = 1U; c->macro[2].trigger_method = 2U; /* Hold-to-Loop */
+        c->macro[2].step_count = 1U;
+        c->macro[2].steps[0] = (cfw_macro_step_t){ GP_BTN_Y, 100U, 50U };
+
+        gp_state_t raw, out;
+        memset(&raw, 0, sizeof(raw));
+        raw.dpad = 8U;
+        raw.buttons = GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 100U);
+        assert((out.buttons & GP_BTN_Y) != 0U);
+        cfw_input_engine_tick(&raw, &out, 3200U);
+        cfw_input_status_t ist;
+        cfw_input_get_status(&ist);
+        assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
+        cfw_input_engine_tick(&raw, &out, 6600U);
+        cfw_input_get_status(&ist);
+        assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
+        assert(c->macro[0].enabled == 1U && c->macro[1].enabled == 1U && c->macro[2].enabled == 1U);
+        assert(c->macro[0].step_count == 1U && c->macro[1].step_count == 1U && c->macro[2].step_count == 1U);
+        raw.buttons = 0U;
+        cfw_input_engine_tick(&raw, &out, 6700U);
+        assert(out.buttons == 0U);
+
+        /* `CFG + M3` releasing CFG BEFORE M3 must NOT fire default sleep macro (HOME) */
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+        raw.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw, &out, 100U);
+        raw.buttons = GP_BTN_CFG | GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 120U);
+        assert(cfw_cfg_get()->macro[2].trigger_method == 0U);
+        raw.buttons = GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 160U);
+        assert((out.buttons & GP_BTN_HOME) == 0U);
+        raw.buttons = 0U;
+        cfw_input_engine_tick(&raw, &out, 240U);
+        assert((out.buttons & GP_BTN_HOME) == 0U);
+        cfw_input_engine_tick(&raw, &out, 280U);
+        assert((out.buttons & GP_BTN_HOME) == 0U);
+        raw.buttons = GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 400U);
+        raw.buttons = 0U;
+        cfw_input_engine_tick(&raw, &out, 480U);
+        assert((out.buttons & GP_BTN_HOME) != 0U);
+    }
+
     printf("[PASS] Review Regression Gates (USB 0x30/0x04 Fair Arb, M3 Remap Priority, M3 Loop Record Guard, BLE/USB Mode Isolation, Stack Bounds, Dirty-Seq Race, 3-Grp/0-DZ, 41-Page 80-Step Macro)\n");
 }
 

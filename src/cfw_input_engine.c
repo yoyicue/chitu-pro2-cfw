@@ -57,6 +57,7 @@ static uint8_t              g_m3_hold_aborted;
 static uint8_t              g_m3_rec_triggered;
 static uint8_t              g_m3_short_release;
 static uint8_t              g_m3_cancel_consumed;
+static uint8_t              g_m_combo_consumed[CFW_MACRO_SLOTS];
 static uint32_t             g_m3_down_ms;
 
 /* Curve & motion toggle latches */
@@ -459,7 +460,8 @@ static void macro_rec_step_tick(const gp_state_t *raw_in, uint32_t now_ms)
                     g_macro_play[m].looping = 0U;
                 }
                 cfw_cfg_mark_dirty(now_ms);
-                g_macro_rec.mode = (uint8_t)CFW_MACRO_REC_IDLE;
+                g_macro_rec.mode       = (uint8_t)CFW_MACRO_REC_IDLE;
+                g_m_combo_consumed[2]  = 1U;
                 stage_rumble(140U, 60U, 200U);
                 stage_op_flash(3U);
             }
@@ -476,6 +478,9 @@ static void macro_rec_step_tick(const gp_state_t *raw_in, uint32_t now_ms)
     if (g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_ON_CTRL) {
         if (rb & (GP_BTN_CFG | GP_BTN_M3)) {
             g_macro_rec.mode = (uint8_t)CFW_MACRO_REC_IDLE;
+            if (rb & GP_BTN_M3) {
+                g_m_combo_consumed[2] = 1U;
+            }
             stage_rumble(120U, 35U, 80U);
             return;
         }
@@ -498,7 +503,8 @@ static void macro_rec_step_tick(const gp_state_t *raw_in, uint32_t now_ms)
                 ms->enabled        = 0U;
             }
             cfw_cfg_mark_dirty(now_ms);
-            g_macro_rec.mode = (uint8_t)CFW_MACRO_REC_IDLE;
+            g_macro_rec.mode                = (uint8_t)CFW_MACRO_REC_IDLE;
+            g_m_combo_consumed[save_slot]   = 1U;
             g_macro_play[save_slot].active  = 0U;
             g_macro_play[save_slot].looping = 0U;
             stage_rumble(200U, 55U, 150U);
@@ -582,30 +588,50 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
 {
     cfw_cfg_t *cfg = cfw_cfg_mut();
 
-    /* Hold front M (M3) alone for 3.0s -> start On-Controller Macro Recording */
+    /* Lock out M1/M2/M3 until fully released whenever pressed alongside CFG (prevents
+     * releasing CFG before M3 from looking like a fresh M3 tap and firing a macro). */
+    static const uint32_t m_phys_bits[CFW_MACRO_SLOTS] = { GP_BTN_M1, GP_BTN_M2, GP_BTN_M3 };
+    for (uint32_t m = 0U; m < CFW_MACRO_SLOTS; m++) {
+        if ((raw_btns & m_phys_bits[m]) == 0U) {
+            g_m_combo_consumed[m] = 0U;
+        } else if ((raw_btns & GP_BTN_CFG) != 0U) {
+            g_m_combo_consumed[m] = 1U;
+        }
+    }
+
+    /* Hold front M (M3) alone for 3.0s -> start On-Controller Macro Recording.
+     * Suppressed when M3 is configured as Hold-to-Loop (trigger_method == 2) so holding
+     * M3 to play a macro can never trigger 3s recording or 6s clear-all! */
+    int m3_hold_loop = (cfg->macro[2].enabled && cfg->macro[2].step_count > 0U
+                        && cfg->macro[2].trigger_method == 2U) ? 1 : 0;
     g_m3_short_release = 0U;
-    if ((raw_btns & GP_BTN_M3) != 0U && (raw_btns & GP_BTN_CFG) == 0U) {
-        if (!g_m3_hold_active) {
+    if (!m3_hold_loop && !g_m_combo_consumed[2]
+        && (raw_btns & GP_BTN_M3) != 0U && (raw_btns & GP_BTN_CFG) == 0U) {
+        if (!g_m3_hold_active && (rise_btns & GP_BTN_M3) != 0U) {
             g_m3_hold_active     = 1U;
             g_m3_hold_aborted    = 0U;
             g_m3_rec_triggered   = 0U;
             g_m3_cancel_consumed = 0U;
             g_m3_down_ms         = now_ms;
         }
-        if ((raw_btns & ~GP_BTN_M3) != 0U || raw_udlr != 0U
-            || raw_in->lx < -12000 || raw_in->lx > 12000 || raw_in->ly < -12000 || raw_in->ly > 12000
-            || raw_in->rx < -12000 || raw_in->rx > 12000 || raw_in->ry < -12000 || raw_in->ry > 12000) {
-            g_m3_hold_aborted = 1U;
-        } else if (!g_m3_hold_aborted && !g_m3_rec_triggered
-                   && g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_IDLE
-                   && (uint32_t)(now_ms - g_m3_down_ms) >= MACRO_REC_HOLD_MS) {
-            g_m3_rec_triggered = 1U;
-            macro_rec_start_internal(CFW_MACRO_REC_ON_CTRL, now_ms);
-            stage_rumble(180U, 55U, 150U);
-            return;
+        if (g_m3_hold_active) {
+            if ((raw_btns & ~GP_BTN_M3) != 0U || raw_udlr != 0U
+                || raw_in->lx < -12000 || raw_in->lx > 12000 || raw_in->ly < -12000 || raw_in->ly > 12000
+                || raw_in->rx < -12000 || raw_in->rx > 12000 || raw_in->ry < -12000 || raw_in->ry > 12000) {
+                g_m3_hold_aborted = 1U;
+            } else if (!g_m3_hold_aborted && !g_m3_rec_triggered
+                       && g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_IDLE
+                       && (uint32_t)(now_ms - g_m3_down_ms) >= MACRO_REC_HOLD_MS) {
+                g_m3_rec_triggered = 1U;
+                macro_rec_start_internal(CFW_MACRO_REC_ON_CTRL, now_ms);
+                stage_rumble(180U, 55U, 150U);
+                return;
+            }
         }
     } else {
-        if (g_m3_hold_active && !g_m3_rec_triggered && !g_m3_cancel_consumed
+        if (g_m3_hold_active && !m3_hold_loop && !g_m_combo_consumed[2]
+            && !g_m3_rec_triggered && !g_m3_cancel_consumed
+            && (raw_btns & GP_BTN_M3) == 0U
             && (uint32_t)(now_ms - g_m3_down_ms) < 800U) {
             g_m3_short_release = 1U;
         }
@@ -746,6 +772,7 @@ void cfw_input_engine_reset_state(void)
     g_m3_rec_triggered    = 0U;
     g_m3_short_release    = 0U;
     g_m3_cancel_consumed  = 0U;
+    memset(g_m_combo_consumed, 0, sizeof(g_m_combo_consumed));
     g_turbo_firing_now    = 0U;
     g_turbo_rate_now      = 8U;
     g_motion_latched      = 0U;
@@ -789,10 +816,11 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
 
     /* 1. Macro Recording (captures raw inputs; on-controller mode suppresses gameplay output) */
     if (g_macro_rec.mode != (uint8_t)CFW_MACRO_REC_IDLE) {
+        uint8_t was_on_ctrl = (g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_ON_CTRL) ? 1U : 0U;
         macro_rec_step_tick(raw_in, now_ms);
         g_prev_raw_btns = raw_btns;
         g_prev_raw_udlr = raw_udlr;
-        if (g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_ON_CTRL) {
+        if (was_on_ctrl || g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_ON_CTRL) {
             out->buttons = raw_btns & GP_BTN_HOME;
             out->dpad    = 8U;
             out->lx = out->ly = out->rx = out->ry = 0;
@@ -850,7 +878,8 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         uint8_t src_kr = cfg->remap[i].src_kr;
         if (src_kr >= KR_KEY_M1 && src_kr <= KR_KEY_M3) {
             uint32_t m_idx = (uint32_t)(src_kr - KR_KEY_M1);
-            if (cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U) {
+            if (g_m_combo_consumed[m_idx]
+                || (cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U)) {
                 continue;
             }
         }
@@ -962,7 +991,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
             continue;
         }
 
-        int m_down = ((raw_btns & macro_phys_bits[m]) != 0U) ? 1 : 0;
+        int m_down = (!g_m_combo_consumed[m] && (raw_btns & macro_phys_bits[m]) != 0U) ? 1 : 0;
         int m_rise = (m_down && !g_macro_prev_key[m]) ? 1 : 0;
         g_macro_prev_key[m] = (uint8_t)m_down;
 
