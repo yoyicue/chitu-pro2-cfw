@@ -25,6 +25,7 @@
 #include "bt_bond_store.h"
 #include "bt_edr_xbox.h"
 #include "cfw_arb.h"
+#include "bt_edr_switch_wake.h"
 #include "cfw_cfg_store.h"
 #include "cfw_input_engine.h"
 #include "cfw_ota.h"
@@ -1297,6 +1298,49 @@ static void test_usb_bt_arbitration(void)
     printf("[PASS] USB-vs-BT Arbitration (Switch-Slide Enum Grace, Stray BT Kick, Direct NS<->PC Reconnect, Bus Reset, Unplug & Charge-Only)\n");
 }
 
+static void test_switch_wake_helpers(void)
+{
+    /* 1. BR23 RF synthesizer channel mapping: even -> ch/2, odd -> ch/2 + 40 */
+    assert(bt_sw_wake_chan_to_rf(0U)  == 0U);
+    assert(bt_sw_wake_chan_to_rf(78U) == 39U);
+    assert(bt_sw_wake_chan_to_rf(1U)  == 40U);
+    assert(bt_sw_wake_chan_to_rf(77U) == 78U);
+
+    /* 2. Inverted-BCH prefix transform: bytes 0..3 inverted, byte 4 preserved */
+    uint8_t bch[5] = { 0x12U, 0x34U, 0x56U, 0x78U, 0x03U };
+    bt_sw_wake_invert_bch(bch);
+    assert(bch[0] == 0xEDU && bch[1] == 0xCBU && bch[2] == 0xA9U
+           && bch[3] == 0x87U && bch[4] == 0x03U);
+
+    /* 3. RX fine bit-offset alignment with 625 us slot wraparound & even/odd polarity */
+    assert(bt_sw_wake_adjust_bitoff(83U) == 0U);
+    assert(bt_sw_wake_adjust_bitoff(200U) == 117U);
+    assert(bt_sw_wake_adjust_bitoff(0U) == 542U);
+    assert(bt_sw_wake_adjust_bitoff(82U) == 624U);
+    assert(bt_sw_wake_adjust_bitoff(0xFC00U | 100U) == 17U);
+
+    uint16_t bo = 0U;
+    uint8_t  mode = 0xFFU;
+    /* Same slot (bo >= 83) -> invert RX slot LSB */
+    bt_sw_wake_rx1_align(200U, 0x100U, &bo, &mode);
+    assert(bo == 117U && mode == 1U);
+    bt_sw_wake_rx1_align(200U, 0x101U, &bo, &mode);
+    assert(bo == 117U && mode == 0U);
+    /* Wrapped slot (bo < 83) -> preserve RX slot LSB */
+    bt_sw_wake_rx1_align(10U, 0x100U, &bo, &mode);
+    assert(bo == 552U && mode == 0U);
+    bt_sw_wake_rx1_align(10U, 0x101U, &bo, &mode);
+    assert(bo == 552U && mode == 1U);
+
+    /* 4. 8-bit sum checksum of 6-byte local Pro Controller BD_ADDR (LE) */
+    const uint8_t mac_a[6] = { 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U };
+    assert(bt_sw_wake_mac_sum8(mac_a) == 0x15U);
+    const uint8_t mac_b[6] = { 0xFFU, 0xFFU, 0x01U, 0x00U, 0x00U, 0x02U };
+    assert(bt_sw_wake_mac_sum8(mac_b) == 0x01U);
+
+    printf("[PASS] Switch 1 Sleep Remote Wake-Up Baseband Helpers (RF Chan Map, Inverted BCH, MAC Sum8, 625us Bit-Offset & Slot Polarity)\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *enc_path   = (argc > 1) ? argv[1] : "build/pro2hd/chitu_pro2_pro2hd.enc.bin";
@@ -1311,7 +1355,8 @@ int main(int argc, char **argv)
     test_stock022_parity_extensions();
     test_charging_dock_022_parity();
     test_usb_bt_arbitration();
+    test_switch_wake_helpers();
 
-    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock + Arb) ===\n");
+    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock + Arb + SW Wake) ===\n");
     return 0;
 }

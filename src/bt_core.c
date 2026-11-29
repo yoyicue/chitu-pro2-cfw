@@ -28,6 +28,7 @@
 #include "bt_ble_kr.h"
 #include "bt_bond_store.h"
 #include "bt_edr_switch1.h"
+#include "bt_edr_switch_wake.h"
 #include "bt_core.h"
 
 extern void    le_l2cap_register_packet_handler(btstack_packet_handler_t handler);
@@ -450,6 +451,7 @@ void ble_profile_loop(void)
         g_bt_pending_edr_pair = 0U;
         lmp_hci_user_confirmation_request_reply(g_bt_pending_pair_addr);
     }
+    bt_edr_switch_wake_security_run();
     bt_edr_switch1_run_in_btstack();
 #if CF_XBOX_BT_BLE
     bt_ble_hogp_run_in_btstack();
@@ -560,7 +562,7 @@ void bt_core_init(const uint8_t *factory_mac_le)
     __set_support_msbc_flag(0U);
     __set_support_aac_flag(0U);
     __bt_set_update_battery_time(0U);
-    __set_page_timeout_value(4800U);     /* 3.0s per reconnect page so open scan windows never starve */
+    __set_page_timeout_value(8192U);     /* 5.12s page timeout for Switch low-power Page Scan */
     __set_super_timeout_value(8000U);
     __set_simple_pair_param(3U, 0U, 4U); /* NoInputNoOutput SSP General Bonding */
     __change_hci_class_type(0x002508U);  /* Gamepad CoD for Switch 1 Pro & Xbox */
@@ -639,6 +641,7 @@ static void bt_core_sys_event_handler(struct sys_event *ev)
     } else if (arg == SYS_BT_EVENT_TYPE_HCI_STATUS) {
         uint8_t hc = ev->u.bt.event;
         bt_edr_trace_push(2U, hc, (uint16_t)ev->u.bt.value, ev->u.bt.args, 8U);
+        bt_edr_switch_wake_on_hci_event(hc, (uint8_t)ev->u.bt.value, ev->u.bt.args);
         if (hc == 0x33U) {
             /* HCI_EVENT_USER_CONFIRMATION_REQUEST (0x33): reply directly in btstack
              * using the exact peer BD_ADDR carried by the HCI event (never stale). */
@@ -711,6 +714,7 @@ void bt_core_poll_events(uint32_t now_ms)
 
     /* Debounced atomic ping-pong Flash commit for EDR + BLE bonds */
     bt_sdk_bond_poll(now_ms);
+    bt_edr_switch_wake_poll();
 
     int msg[16];
     while (os_taskq_accept(16, msg) == OS_TASKQ) {
@@ -769,6 +773,7 @@ void bt_core_set_edr_profile(bt_edr_profile_t prof)
         }
         return;
     }
+    bt_core_edr_wake_cancel();
     bt_edr_switch1_cancel_reconnect();
     user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
     user_send_cmd_prepare(USER_CTRL_WRITE_SCAN_DISABLE, 0, NULL);
@@ -784,6 +789,7 @@ void bt_core_set_edr_profile(bt_edr_profile_t prof)
 void bt_core_set_edr_mode(bt_edr_mode_t mode)
 {
     if (mode == BT_EDR_MODE_PAIRING || mode == BT_EDR_MODE_OFF) {
+        bt_core_edr_wake_cancel();
         bt_edr_switch1_cancel_reconnect();
         if (g_bt.init_ok) {
             user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
@@ -794,6 +800,7 @@ void bt_core_set_edr_mode(bt_edr_mode_t mode)
 
 void bt_core_edr_disconnect(void)
 {
+    bt_core_edr_wake_cancel();
     bt_edr_switch1_cancel_reconnect();
     if (g_bt.init_ok) {
         user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
@@ -808,10 +815,67 @@ int bt_core_edr_reconnect(void)
     if (!g_bt.init_ok) {
         return -1;
     }
+    if (bt_edr_switch_wake_is_active() || bt_edr_switch_wake_acl_is_pending()) {
+        return -2;
+    }
     if (g_bt.edr_mode == BT_EDR_MODE_OFF) {
         bt_edr_apply_mode_internal(BT_EDR_MODE_CONNECTABLE);
     }
     return bt_edr_switch1_request_reconnect(NULL);
+}
+
+int bt_core_edr_wake_switch(uint16_t timeout_ms)
+{
+    if (!g_bt.init_ok || g_bt.edr_profile != (uint8_t)BT_EDR_PROF_SWITCH1) {
+        return -1;
+    }
+    if (g_bt.edr_connected || bt_edr_switch1_is_connected()) {
+        return -2;
+    }
+    if (bt_edr_switch_wake_is_active() || bt_edr_switch_wake_acl_is_pending()) {
+        return -3;
+    }
+    bt_edr_switch1_cancel_reconnect();
+    user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_WRITE_SCAN_DISABLE, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_WRITE_CONN_DISABLE, 0, NULL);
+    if (g_bt.ble_adv_on && g_bt.ble_conn_handle == 0U) {
+        ble_op_adv_enable(0);
+        g_bt.ble_adv_on = 0U;
+    }
+    int rc = bt_edr_switch1_request_wake(g_mac_edr_le, timeout_ms);
+    if (rc != 0 && g_bt.edr_mode != BT_EDR_MODE_OFF) {
+        bt_edr_apply_mode_internal((bt_edr_mode_t)g_bt.edr_mode);
+    }
+    return rc;
+}
+
+void bt_core_edr_wake_cancel(void)
+{
+    bt_edr_switch1_cancel_wake();
+    bt_edr_switch_wake_stop();
+}
+
+int bt_core_edr_wake_is_active(void)
+{
+    return bt_edr_switch_wake_is_active();
+}
+
+int bt_core_edr_wake_consume_done(uint8_t *acked_out)
+{
+    uint8_t acked = 0U;
+    if (!bt_edr_switch_wake_consume_done(&acked)) {
+        return 0;
+    }
+    if (acked_out != NULL) {
+        *acked_out = acked;
+    }
+    /* When acked==1, create_link_connection() already handed off a live Slave ACL link
+     * to the waking console; only re-arm idle scan modes on timeout fallback. */
+    if (!acked && g_bt.init_ok && g_bt.edr_mode != BT_EDR_MODE_OFF) {
+        bt_edr_apply_mode_internal((bt_edr_mode_t)g_bt.edr_mode);
+    }
+    return 1;
 }
 
 void bt_core_edr_clear_bonds(void)

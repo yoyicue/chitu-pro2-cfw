@@ -37,6 +37,9 @@ MANDATORY_WRAPS = {
     "__wrap_lmp_tx_encryption_mode_req_dly",
     "__wrap_lmp_tx_unsniff_req",
     "__wrap_update_eir_data",
+    "__wrap_bredr_link_rx_irq_handler",
+    "__wrap_bredr_link_timeout_irq_handler",
+    "__wrap_lmp_acl_c_handler",
 }
 SRAM_REQUIRED = {
     "ws2812_shift_bytes_pa",
@@ -79,15 +82,24 @@ def parse_elf32_le(data: bytes):
 
 
 def load_declared_bt_offsets(repo_root: str) -> dict[str, int]:
-    src_path = os.path.join(repo_root, "src", "bt_edr_switch1.c")
-    with open(src_path, "r", encoding="utf-8") as fp:
-        text = fp.read()
     offsets: dict[str, int] = {}
-    for m in re.finditer(r"^\s*#define\s+(BT_OFF_[A-Z0-9_]+)\s+(\d+)U?\b", text, re.M):
-        offsets[m.group(1)] = int(m.group(2))
+    for rel in ("src/bt_edr_switch1.c", "src/bt_edr_switch_wake.c"):
+        src_path = os.path.join(repo_root, rel)
+        with open(src_path, "r", encoding="utf-8") as fp:
+            text = fp.read()
+        for m in re.finditer(r"^\s*#define\s+(BT_OFF_[A-Z0-9_]+)\s+(\d+)U?\b", text, re.M):
+            name, val = m.group(1), int(m.group(2))
+            if name in offsets and offsets[name] != val:
+                raise AssertionError(
+                    f"Conflicting {name} declaration in {rel}: {val} vs {offsets[name]}"
+                )
+            offsets[name] = val
     required = {
+        "BT_OFF_LCONN_STAGE",
+        "BT_OFF_LCONN_SUBSTAGE",
         "BT_OFF_LCONN_IS_SLAVE",
         "BT_OFF_LCONN_SNIFF_STATE",
+        "BT_OFF_LCONN_LINK_KEY",
         "BT_OFF_LCONN_FLAGS",
         "BT_OFF_LCONN_LINK",
         "BT_OFF_LCONN_SCTRL",
@@ -103,7 +115,7 @@ def load_declared_bt_offsets(repo_root: str) -> dict[str, int]:
     }
     missing = sorted(required - set(offsets.keys()))
     if missing:
-        raise AssertionError(f"Missing BT_OFF_* declarations in {src_path}: {missing}")
+        raise AssertionError(f"Missing BT_OFF_* declarations: {missing}")
     return offsets
 
 
@@ -218,6 +230,24 @@ def audit_sdk_abi_offsets(elf_path: str, symbols: dict[str, tuple[int, int, int]
             0x90,
             r"b\[r\d+\+97\]",
             "gbredr_local_dev->eir_en (+97)",
+        ),
+        (
+            "lmp_stage_auth_with_link_key_by_remote",
+            0x90,
+            rf"h\[r\d+\+{off['BT_OFF_LCONN_STAGE']}\]",
+            f"lconn->stage (+{off['BT_OFF_LCONN_STAGE']})",
+        ),
+        (
+            "lmp_stage_auth_with_link_key_by_remote",
+            0x90,
+            rf"b\[r\d+\+{off['BT_OFF_LCONN_SUBSTAGE']}\]",
+            f"lconn->substage (+{off['BT_OFF_LCONN_SUBSTAGE']})",
+        ),
+        (
+            "lmp_stage_auth_with_link_key_by_remote",
+            0x90,
+            rf"r\d+\s*\+\s*{off['BT_OFF_LCONN_LINK_KEY']}\b",
+            f"lconn->link_key (+{off['BT_OFF_LCONN_LINK_KEY']})",
         ),
     ]
 

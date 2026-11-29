@@ -42,6 +42,8 @@ void    bt_edr_switch1_tick(const gp_state_t *st, uint32_t now_ms);
  * Safe to call from app_core; executes hid_send_cmd_ioctrl(mac, 8) inside btstack task. */
 int     bt_edr_switch1_request_reconnect(const uint8_t *peer_mac_opt);
 void    bt_edr_switch1_cancel_reconnect(void);
+int     bt_edr_switch1_request_wake(const uint8_t local_mac_le[6], uint16_t timeout_ms);
+void    bt_edr_switch1_cancel_wake(void);
 
 /* Called from ble_profile_loop() strictly inside btstack task to dispatch active reconnect. */
 void    bt_edr_switch1_run_in_btstack(void);

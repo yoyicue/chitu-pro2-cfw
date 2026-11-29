@@ -70,6 +70,10 @@ void     bt_core_set_edr_profile(bt_edr_profile_t prof);
 void     bt_core_set_edr_mode(bt_edr_mode_t mode);
 void     bt_core_edr_disconnect(void);
 int      bt_core_edr_reconnect(void);
+int      bt_core_edr_wake_switch(uint16_t timeout_ms);
+void     bt_core_edr_wake_cancel(void);
+int      bt_core_edr_wake_is_active(void);
+int      bt_core_edr_wake_consume_done(uint8_t *acked_out);
 void     bt_core_edr_clear_bonds(void);
 
 /* Atomic Ping-Pong Flash Bond Store bridge (0x0F0000..0x0F1FFF, app_core only) */

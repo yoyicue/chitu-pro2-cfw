@@ -56,8 +56,8 @@ TARGET    := $(BUILD_DIR)/chitu_pro2_$(BOARD)$(VARIANT_SUFFIX)
 AS_SRCS := src/startup.S
 C_SRCS  := src/crt_init.c src/br23_irq.c src/bt_bond_store.c src/cfw_cfg_store.c \
            src/cfw_input_engine.c src/cfw_ota.c src/bt_sdk_glue.c src/bt_core.c \
-           src/bt_ble_hogp.c src/bt_ble_kr.c src/bt_edr_switch1.c src/bt_edr_xbox.c \
-           src/switch1_proto.c \
+           src/bt_ble_hogp.c src/bt_ble_kr.c src/bt_edr_switch1.c src/bt_edr_switch_wake.c \
+           src/bt_edr_xbox.c src/switch1_proto.c \
            src/usb_core.c src/usb_cdc.c src/usb_xbox360.c src/usb_xbox_gip.c \
            src/usb_switch1.c src/hw_input.c src/hw_imu.c src/hw_nfc.c src/hw_nvram.c \
            src/hw_haptics.c src/hw_led.c src/hw_dock.c src/hw_power.c src/main.c
@@ -114,6 +114,9 @@ LDFLAGS := \
 	--wrap=lmp_tx_encryption_mode_req_dly \
 	--wrap=lmp_tx_unsniff_req \
 	--wrap=update_eir_data \
+	--wrap=bredr_link_rx_irq_handler \
+	--wrap=bredr_link_timeout_irq_handler \
+	--wrap=lmp_acl_c_handler \
 	-Map=$(TARGET).map
 
 # Official JieLi BR23 LLVM bitcode archives (natively LTO-linked by pi32v2-ld.lld)

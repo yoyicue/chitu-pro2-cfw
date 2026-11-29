@@ -24,6 +24,7 @@
 #include "bt_bond_store.h"
 #include "bt_core.h"
 #include "bt_edr_switch1.h"
+#include "bt_edr_switch_wake.h"
 #include "cfw_arb.h"
 #include "cfw_cfg_store.h"
 #include "cfw_input_engine.h"
@@ -1146,14 +1147,19 @@ static void cdc_cmd_bt(const char *arg)
         usb_cdc_puts("BT SDK log & trace cleared.\r\n");
         return;
     }
+    if (str_eq(arg, "trace clear")) {
+        bt_edr_trace_clear();
+        usb_cdc_puts("BT EDR trace cleared\r\n");
+        return;
+    }
     if (str_eq(arg, "trace")) {
         static bt_edr_trace_ev_t evs[24];
         uint32_t n = bt_edr_trace_read(evs, 24U);
         usb_cdc_puts("--- BT EDR Trace ("); cdc_put_u32(n); usb_cdc_puts(") ---\r\n");
         for (uint32_t i = 0U; i < n; i++) {
-            static const char *const tn[7] = { "?", "CON", "HCI", "MSG", "RX ", "TXR", "TXF" };
+            static const char *const tn[8] = { "?", "CON", "HCI", "MSG", "RX ", "TXR", "TXF", "WAK" };
             cdc_put_u32(evs[i].ms); usb_cdc_puts("ms ");
-            usb_cdc_puts((evs[i].tag < 7U) ? tn[evs[i].tag] : "?");
+            usb_cdc_puts((evs[i].tag < 8U) ? tn[evs[i].tag] : "?");
             usb_cdc_puts(" a=0x"); cdc_put_hex(evs[i].a, 2U);
             usb_cdc_puts(" b=0x"); cdc_put_hex(evs[i].b, 4U);
             usb_cdc_puts(" [");
@@ -1213,6 +1219,15 @@ static void cdc_cmd_bt(const char *arg)
         return;
     }
     if (str_eq(arg, "edr disc")) {
+        extern uint16_t lmp_private_handler_for_remote_addr(uint8_t *addr, int link_type);
+        extern int lmp_hci_disconnect(uint16_t handle, uint8_t reason);
+        uint8_t peer[6];
+        if (bt_bond_store_get_last_edr_ex(0U, peer)) {
+            uint16_t h = lmp_private_handler_for_remote_addr(peer, 1);
+            if (h != 0U && h != 0xFFFFU) {
+                (void)lmp_hci_disconnect(h, 0x13U);
+            }
+        }
         bt_core_edr_disconnect();
         usb_cdc_puts("Classic EDR -> Disconnect requested\r\n");
         return;
@@ -1223,6 +1238,20 @@ static void cdc_cmd_bt(const char *arg)
             usb_cdc_puts("Classic EDR -> Active reconnect (paging bonded host)\r\n");
         } else {
             usb_cdc_puts("Classic EDR -> Reconnect unavailable (no bonded host or stack not ready)\r\n");
+        }
+        return;
+    }
+    if (str_eq(arg, "wake")) {
+        bt_core_status_t wst;
+        bt_core_get_status(&wst);
+        if (wst.edr_mode == BT_EDR_MODE_OFF) {
+            bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
+        }
+        int rc = bt_core_edr_wake_switch(BT_SW_WAKE_DEFAULT_MS);
+        if (rc == 0) {
+            usb_cdc_puts("Switch 1 -> Sleep remote wake burst started (3200 ms)\r\n");
+        } else {
+            usb_cdc_puts("Switch 1 -> Wake unavailable (rc="); cdc_put_i32(rc); usb_cdc_puts(")\r\n");
         }
         return;
     }
@@ -1307,6 +1336,24 @@ static void cdc_cmd_bt(const char *arg)
     usb_cdc_puts(" edr_p="); usb_cdc_puts(st.edr_profile ? "xbox" : "ns");
     usb_cdc_puts(" edr_m="); cdc_put_u32(st.edr_mode);
     usb_cdc_puts(" edr="); cdc_put_u32(st.edr_connected); usb_cdc_puts("\r\n");
+    {
+        bt_edr_switch_wake_stats_t ws;
+        bt_edr_switch_wake_get_stats(&ws);
+        usb_cdc_puts("SW Wake   : act="); cdc_put_u32(ws.active);
+        usb_cdc_puts(" st="); cdc_put_u32(ws.start_cnt);
+        usb_cdc_puts(" res="); cdc_put_u32(ws.resume_cnt);
+        usb_cdc_puts(" tmo="); cdc_put_u32(ws.tmo_irq_cnt);
+        usb_cdc_puts(" rx1="); cdc_put_u32(ws.rx1_cnt);
+        usb_cdc_puts(" ack="); cdc_put_u32(ws.rx_ack_cnt);
+        usb_cdc_puts(" mis="); cdc_put_u32(ws.rx_mismatch_cnt);
+        usb_cdc_puts(" ho="); cdc_put_u32(ws.handoff_cnt);
+        usb_cdc_puts(" hdr=0x"); cdc_put_hex(ws.last_rxhdr, 4U);
+        usb_cdc_puts(" d_ack="); cdc_put_u32(ws.done_ack_cnt);
+        usb_cdc_puts(" d_tmo="); cdc_put_u32(ws.done_timeout_cnt);
+        usb_cdc_puts(" sec="); cdc_put_u32(ws.security_stage);
+        usb_cdc_puts(" hdl=0x"); cdc_put_hex(ws.security_handle, 4U);
+        usb_cdc_puts("\r\n");
+    }
 
     usb_cdc_puts("MAC BLE   : "); cdc_put_mac(st.mac_ble); usb_cdc_puts("\r\n");
     usb_cdc_puts("MAC EDR   : "); cdc_put_mac(st.mac_edr); usb_cdc_puts("\r\n");
@@ -1804,6 +1851,7 @@ void cfw_main(void)
     uint8_t  prev_wired_state  = 0U;
     uint8_t  edr_reconn_rem   = 0U;
     uint32_t edr_reconn_next  = 0U;
+    uint8_t  sw_wake_pending  = 0U;
     uint8_t  sw_stable        = g_raw.mode_switch;
     uint8_t  sw_cand          = g_raw.mode_switch;
     uint32_t sw_cand_ms       = now0;
@@ -2555,9 +2603,10 @@ void cfw_main(void)
                     pair_hold_cnt++;
                     uint8_t thresh = (cfg_home || cfg_alone) ? 10U : 15U;
                     if (pair_hold_cnt == thresh) {
-                        pair_forced    = 1U;
-                        edr_reconn_rem = 0U;
-                        prev_wired_act = 0xFFU;
+                        pair_forced     = 1U;
+                        sw_wake_pending = 0U;
+                        edr_reconn_rem  = 0U;
+                        prev_wired_act  = 0xFFU;
 #if CF_XBOX_BT_BLE
                         if (sw_stable == MODE_SW_PC_BT) {
                             bt_core_ble_disconnect();
@@ -2576,8 +2625,29 @@ void cfw_main(void)
                 /* Wired <-> Wireless <-> Dock Standby auto-arbitration in NS & XBOX modes */
                 if (sw_stable != MODE_SW_OFF && bts.init_ok) {
                     if (bt_edr_switch1_is_connected()) {
+                        sw_wake_pending = 0U;
                         edr_reconn_rem  = 0U;
                         edr_reconn_next = 0U;
+                        if (bt_core_edr_wake_is_active()) {
+                            bt_core_edr_wake_cancel();
+                        }
+                    }
+                    {
+                        uint8_t wake_acked = 0U;
+                        if (bt_core_edr_wake_consume_done(&wake_acked)) {
+                            if (sw_wake_pending && sw_stable == MODE_SW_SWITCH
+                                && !wired_suppress && !g_dock.dock_standby && !pair_forced
+                                && !bt_edr_switch1_is_connected()) {
+                                sw_wake_pending = 0U;
+                                edr_reconn_rem  = wake_acked ? 2U : 3U;
+                                /* When wake_acked==1, bt_edr_switch_wake handles auth/encryption,
+                                 * clean wake-ACL release, and the first reconnect page; keep a
+                                 * delayed fallback retry only if the first page missed. */
+                                edr_reconn_next = now + (wake_acked ? 9500U : 50U);
+                            } else {
+                                sw_wake_pending = 0U;
+                            }
+                        }
                     }
                     /* Clear pair_forced ONLY on rising edge of a new wireless connection or USB plug-in
                      * (so CFG+Home while already connected isn't canceled before async HCI disconnect finishes) */
@@ -2595,6 +2665,7 @@ void cfw_main(void)
                         if (g_dock.dock_standby) {
                             /* Seated on charging dock with dock_wake=1: keep game wireless links OFF
                              * while leaving Mobapad App BLE active for live RGB strip customization. */
+                            sw_wake_pending = 0U;
                             edr_reconn_rem  = 0U;
                             edr_reconn_next = 0U;
                             bt_core_edr_disconnect();
@@ -2613,30 +2684,41 @@ void cfw_main(void)
                                 bt_core_set_ble_mode(BT_BLE_MODE_MOBAPAD_KR);
                             }
                             if (pair_forced) {
-                                edr_reconn_rem = 0U;
+                                sw_wake_pending = 0U;
+                                edr_reconn_rem  = 0U;
                                 bt_core_set_edr_mode(BT_EDR_MODE_PAIRING);
                             } else if (!wired_suppress) {
                                 if (!bt_edr_switch1_is_connected()
                                     && bt_bond_store_get_last_edr_ex(0U, 0)) {
                                     bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
-                                    edr_reconn_rem  = 3U;
-                                    edr_reconn_next = now + (arb_out.retrigger_arb ? 350U : 200U);
+                                    if (bt_core_edr_wake_switch(BT_SW_WAKE_DEFAULT_MS) == 0) {
+                                        sw_wake_pending = 1U;
+                                        edr_reconn_rem  = 0U;
+                                        edr_reconn_next = 0U;
+                                    } else {
+                                        sw_wake_pending = 0U;
+                                        edr_reconn_rem  = 3U;
+                                        edr_reconn_next = now + (arb_out.retrigger_arb ? 350U : 200U);
+                                    }
                                 } else if (!bt_edr_switch1_is_connected()) {
                                     /* No Switch host bonded yet -> auto-discoverable pairing (2 Hz blink) */
-                                    edr_reconn_rem = 0U;
-                                    pair_forced    = 1U;
-                                    prev_wired_act = (uint8_t)((sw_stable << 4) | (wired_suppress << 1) | pair_forced);
+                                    sw_wake_pending = 0U;
+                                    edr_reconn_rem  = 0U;
+                                    pair_forced     = 1U;
+                                    prev_wired_act  = (uint8_t)((sw_stable << 4) | (wired_suppress << 1) | pair_forced);
                                     bt_core_set_edr_mode(BT_EDR_MODE_PAIRING);
                                 } else {
                                     bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
                                 }
                             } else {
+                                sw_wake_pending = 0U;
                                 edr_reconn_rem  = 0U;
                                 edr_reconn_next = 0U;
                                 bt_core_edr_disconnect();
                                 bt_core_set_edr_mode(BT_EDR_MODE_OFF);
                             }
                         } else if (sw_stable == MODE_SW_PC_BT) {
+                            sw_wake_pending = 0U;
 #if CF_XBOX_BT_BLE
                             /* Xbox Series BLE Edition: wireless = 045E:0B13 BLE (no App BLE); wired = App BLE */
                             edr_reconn_rem = 0U;
@@ -2690,6 +2772,7 @@ void cfw_main(void)
                      * is active and manual pairing is not forced, kick off any stray or
                      * late-arriving game BT link so USB + BT double-connection cannot persist. */
                     if (!g_dock.dock_standby && arb_out.kick_game_bt) {
+                        sw_wake_pending = 0U;
                         edr_reconn_rem  = 0U;
                         edr_reconn_next = 0U;
                         bt_core_edr_disconnect();
@@ -2703,33 +2786,49 @@ void cfw_main(void)
 #endif
                     }
 
-                    /* Short tap on Home while wireless & disconnected -> active reconnect page */
+                    /* Short tap on Home while wireless & disconnected -> active wake/reconnect
+                     * (also exits auto-fallback pairing back into active wake/reconnect if bonded). */
                     uint8_t prof_idx = (sw_stable == MODE_SW_PC_BT) ? 1U : 0U;
                     int can_edr_page = (sw_stable == MODE_SW_SWITCH)
 #if !CF_XBOX_BT_BLE
                                     || (sw_stable == MODE_SW_PC_BT)
 #endif
                                     ;
-                    if (can_edr_page && !wired_suppress && !g_dock.dock_standby && !pair_forced
+                    if (can_edr_page && !wired_suppress && !g_dock.dock_standby
+                        && !sw_wake_pending && !bt_core_edr_wake_is_active()
                         && !bt_edr_switch1_is_connected() && home && !prev_home
                         && bt_bond_store_get_last_edr_ex(prof_idx, 0)) {
-                        edr_reconn_rem  = 3U;
-                        edr_reconn_next = now;
+                        if (pair_forced) {
+                            pair_forced    = 0U;
+                            prev_wired_act = (uint8_t)((sw_stable << 4) | (g_dock.dock_standby << 2)
+                                                       | (wired_suppress << 1) | pair_forced);
+                            bt_core_set_edr_mode(BT_EDR_MODE_CONNECTABLE);
+                        }
+                        if (sw_stable == MODE_SW_SWITCH
+                            && bt_core_edr_wake_switch(BT_SW_WAKE_DEFAULT_MS) == 0) {
+                            sw_wake_pending = 1U;
+                            edr_reconn_rem  = 0U;
+                            edr_reconn_next = 0U;
+                        } else {
+                            edr_reconn_rem  = 3U;
+                            edr_reconn_next = now;
+                        }
                     }
 
-                    if (!g_dock.dock_standby && !wired_suppress
+                    if (!g_dock.dock_standby && !wired_suppress && !sw_wake_pending
                         && edr_reconn_rem > 0U && !bt_edr_switch1_is_connected()
                         && (int32_t)(now - edr_reconn_next) >= 0) {
                         (void)bt_core_edr_reconnect();
                         edr_reconn_rem--;
                         if (edr_reconn_rem == 0U) {
-                            /* After final reconnect page finishes (3.0s page timeout + margin),
+                            /* After final reconnect page finishes (5.12s page timeout + margin),
                              * fall back to discoverable pairing automatically if still disconnected. */
-                            edr_reconn_next = now + 4000U;
+                            edr_reconn_next = now + 6000U;
                         } else {
-                            edr_reconn_next = now + 5500U;
+                            edr_reconn_next = now + 6500U;
                         }
-                    } else if (!g_dock.dock_standby && edr_reconn_rem == 0U && edr_reconn_next != 0U
+                    } else if (!g_dock.dock_standby && !sw_wake_pending
+                               && edr_reconn_rem == 0U && edr_reconn_next != 0U
                                && can_edr_page && !wired_suppress && !pair_forced
                                && !bt_edr_switch1_is_connected()
                                && (int32_t)(now - edr_reconn_next) >= 0) {

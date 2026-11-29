@@ -16,6 +16,7 @@
 #include "hw_nfc.h"
 #include "switch1_proto.h"
 #include "bt_edr_xbox.h"
+#include "bt_edr_switch_wake.h"
 #include "bt_edr_switch1.h"
 
 /*
@@ -231,6 +232,10 @@ static uint8_t                g_first_rpt_logged;
 
 static uint8_t                g_reconn_mac[6];
 static volatile uint8_t       g_reconn_pending;
+static uint8_t                g_wake_peer_mac[6];
+static uint8_t                g_wake_local_mac[6];
+static uint16_t               g_wake_timeout_ms;
+static volatile uint8_t       g_wake_req_pending;
 static uint8_t                g_captured_peer_mac[6];
 static volatile uint8_t       g_captured_peer_dirty;
 static uint8_t                g_hci_state_pending = 0xFFU;
@@ -394,7 +399,7 @@ int __wrap_lc_sniff_ctrl(void *link, int cmd, void *arg)
 
 void __wrap_bredr_power_off(int slots)
 {
-    if (g_sniff_short_active || g_edr_st.connected) {
+    if (g_sniff_short_active || g_edr_st.connected || bt_edr_switch_wake_is_active()) {
         return;
     }
     __real_bredr_power_off(slots);
@@ -511,6 +516,7 @@ static void edr_hid_msg_cb(uint32_t msg, uint8_t *packet, uint32_t packet_size)
                       (packet != NULL) ? (uint8_t)((packet_size > 20U) ? 20U : packet_size) : 0U);
     if (msg == 1U && packet != NULL) {
         uint16_t cid = (uint16_t)((uint16_t)packet[2] | ((uint16_t)packet[3] << 8));
+        bt_edr_switch_wake_note_hid_connected();
         edr_clear_l2cap_fcs_gate();
         switch1_proto_init(&g_sw_edr, 0U);
         g_edr_st.hid_cid        = cid;
@@ -931,8 +937,55 @@ void bt_edr_switch1_cancel_reconnect(void)
     local_irq_enable();
 }
 
+int bt_edr_switch1_request_wake(const uint8_t local_mac_le[6], uint16_t timeout_ms)
+{
+    if (g_edr_st.connected || g_edr_st.active_profile != 0U || local_mac_le == NULL) {
+        return -1;
+    }
+    bd_addr_t mac;
+    if (!bt_bond_store_get_last_edr_ex(0U, mac)) {
+        return -2;
+    }
+    local_irq_disable();
+    memcpy(g_wake_peer_mac, mac, 6U);
+    memcpy(g_wake_local_mac, local_mac_le, 6U);
+    g_wake_timeout_ms  = (timeout_ms != 0U) ? timeout_ms : BT_SW_WAKE_DEFAULT_MS;
+    g_wake_req_pending = 1U;
+    g_reconn_pending   = 0U;
+    local_irq_enable();
+    stack_run_loop_resume();
+    return 0;
+}
+
+void bt_edr_switch1_cancel_wake(void)
+{
+    local_irq_disable();
+    g_wake_req_pending = 0U;
+    local_irq_enable();
+}
+
 void bt_edr_switch1_run_in_btstack(void)
 {
+    bt_edr_switch_wake_poll();
+
+    if (g_wake_req_pending) {
+        uint8_t  peer[6];
+        uint8_t  local[6];
+        uint16_t tmo = BT_SW_WAKE_DEFAULT_MS;
+        local_irq_disable();
+        if (g_wake_req_pending) {
+            memcpy(peer, g_wake_peer_mac, 6U);
+            memcpy(local, g_wake_local_mac, 6U);
+            tmo = g_wake_timeout_ms;
+            g_wake_req_pending = 0U;
+            local_irq_enable();
+            if (!g_edr_st.connected && g_edr_st.active_profile == 0U) {
+                (void)bt_edr_switch_wake_start(peer, local, tmo);
+            }
+        } else {
+            local_irq_enable();
+        }
+    }
     static uint8_t local_tx_buf[EDR_MAX_PKT_LEN];
     while (g_edr_tx_q_tail != g_edr_tx_q_head) {
         local_irq_disable();
