@@ -296,12 +296,36 @@ def cmd_backup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_live_bank_b_in_session(sess: UbootSession, tmpdir: str) -> dict:
+    hdr_path = os.path.join(tmpdir, "bank_b_hdr.bin")
+    sess.run_cmd(f"read 0x{BANK_B_ADDR:x} 0x1000 {hdr_path}")
+    if not os.path.exists(hdr_path):
+        raise RuntimeError("UBOOT session did not produce Bank B header file!")
+    seq, sz, _ = parse_bank_b_header(open(hdr_path, "rb").read())
+
+    read_len = ((32 + sz + 0xFFF) // 0x1000) * 0x1000
+    if BANK_B_ADDR + read_len > BANK_B_END_LIMIT:
+        read_len = BANK_B_END_LIMIT - BANK_B_ADDR
+    print(f"  Reading & CRC-verifying live Bank B on the SAME device ({32 + sz} B, seq={seq})...")
+    bank_path = os.path.join(tmpdir, "bank_b_live.bin")
+    sess.run_cmd(f"read 0x{BANK_B_ADDR:x} 0x{read_len:x} {bank_path}")
+    if not os.path.exists(bank_path):
+        raise RuntimeError("UBOOT session did not produce live Bank B image file!")
+    info = validate_bank_b_bytes(open(bank_path, "rb").read())
+    print(
+        f"  [OK] Live Bank B verified healthy: seq={info['bank_b_seq']}, "
+        f"size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}"
+    )
+    return info
+
+
 def cmd_flash(args: argparse.Namespace) -> int:
-    print("Step 1/3: Verifying mandatory 1 MiB backup & Bank B recovery image...")
+    print("Step 1/4: Verifying mandatory 1 MiB backup & Bank B recovery image...")
     info = validate_backup_1m(args.backup)
+    backup_key_mac = open(args.backup, "rb").read()[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
     print(f"  [OK] Backup valid (Bank B seq={info['bank_b_seq']}, {info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x})")
 
-    print("Step 2/3: Verifying target Bank-A CFW image...")
+    print("Step 2/4: Verifying target Bank-A CFW image...")
     img = os.path.abspath(args.image)
     if not pack_chitu.verify_image(img):
         raise ValueError(f"CFW image verification FAILED: {img}")
@@ -313,36 +337,35 @@ def cmd_flash(args: argparse.Namespace) -> int:
     if len(raw) > pack_chitu.BANK_MAX_SIZE:
         raise ValueError(f"Refusing to flash: image {len(raw)} B exceeds Bank A limit {pack_chitu.BANK_MAX_SIZE} B!")
 
-    print("Step 3/3: Flashing ONLY Bank A (0x003000) — Bank B (0x07C000) & key_mac (0x0FF000) UNTOUCHED...")
-    run_uboot(args, [f"write 0x{BANK_A_ADDR:x} {img}", "reset"])
+    print("Step 3/4: Opening single-device UBOOT session to verify live key_mac ownership & live Bank B...")
+    with tempfile.TemporaryDirectory(prefix="chitu_flash_") as tmpdir, UbootSession(args) as sess:
+        km_path = os.path.join(tmpdir, "live_key_mac.bin")
+        sess.run_cmd(f"read 0x{KEY_MAC_ADDR:x} 0x1000 {km_path}")
+        if not os.path.exists(km_path):
+            raise RuntimeError("UBOOT session did not produce live key_mac dump!")
+        live_key_mac = open(km_path, "rb").read()
+        if len(live_key_mac) != 0x1000 or live_key_mac != backup_key_mac:
+            raise ValueError(
+                "Connected controller key_mac (0x0FF000) does not match --backup; "
+                "refusing to flash with another controller's backup!"
+            )
+        print("  [OK] Live controller key_mac (0x0FF000) matches supplied --backup!")
+        _verify_live_bank_b_in_session(sess, tmpdir)
+
+        print("Step 4/4: Flashing ONLY Bank A (0x003000) on the SAME verified device — Bank B & key_mac UNTOUCHED...")
+        sess.run_cmd(f"write 0x{BANK_A_ADDR:x} {img}")
+        sess.finish_with_reset()
+
     print("[DONE] Bank A flashed & controller reset!")
     return 0
 
 
 def cmd_rollback(args: argparse.Namespace) -> int:
-    print("Step 1/3: Opening single-device UBOOT session & reading live Bank B header (0x07C000)...")
+    print("Step 1/2: Opening single-device UBOOT session & verifying live Bank B (0x07C000)...")
     with tempfile.TemporaryDirectory(prefix="chitu_rollback_") as tmpdir, UbootSession(args) as sess:
-        hdr_path = os.path.join(tmpdir, "bank_b_hdr.bin")
-        sess.run_cmd(f"read 0x{BANK_B_ADDR:x} 0x1000 {hdr_path}")
-        if not os.path.exists(hdr_path):
-            raise RuntimeError("UBOOT session did not produce Bank B header file!")
-        seq, sz, _ = parse_bank_b_header(open(hdr_path, "rb").read())
+        _verify_live_bank_b_in_session(sess, tmpdir)
 
-        read_len = ((32 + sz + 0xFFF) // 0x1000) * 0x1000
-        if BANK_B_ADDR + read_len > BANK_B_END_LIMIT:
-            read_len = BANK_B_END_LIMIT - BANK_B_ADDR
-        print(f"Step 2/3: Reading & CRC-verifying live Bank B on the SAME device ({32 + sz} B, seq={seq})...")
-        bank_path = os.path.join(tmpdir, "bank_b_live.bin")
-        sess.run_cmd(f"read 0x{BANK_B_ADDR:x} 0x{read_len:x} {bank_path}")
-        if not os.path.exists(bank_path):
-            raise RuntimeError("UBOOT session did not produce live Bank B image file!")
-        info = validate_bank_b_bytes(open(bank_path, "rb").read())
-        print(
-            f"  [OK] Live Bank B verified healthy: seq={info['bank_b_seq']}, "
-            f"size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}"
-        )
-
-        print("Step 3/3: Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) & resetting...")
+        print("Step 2/2: Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) & resetting...")
         sess.run_cmd(f"erase 0x{BANK_A_ADDR:x} 0x1000")
         sess.finish_with_reset()
 
