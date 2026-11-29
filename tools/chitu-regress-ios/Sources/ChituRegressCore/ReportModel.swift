@@ -127,7 +127,7 @@ public struct RegressionReport: Codable, Equatable, Sendable {
 
     public init(
         tool: String = "chitu-regress-ios",
-        toolVersion: String = "1.0.0",
+        toolVersion: String = "1.0.1",
         generatedAt: String = Self.iso8601Now(),
         os: String = Self.currentOSName(),
         arch: String = Self.currentArchName(),

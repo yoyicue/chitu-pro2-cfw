@@ -4,10 +4,21 @@ All notable changes to `chitu-pro2-cfw` are documented in this file.
 
 ## [1.0.1]
 
+### New Features & Hardware Parity
+- **Nintendo Switch 1 Deep-Sleep Remote Wake-Up**:
+  - Implemented the complete BR23 Classic Bluetooth Wake-on-BT baseband handshake in `src/bt_edr_switch_wake.c` using public `fw-AC63_BT_SDK` `btctrler.a` / `btstack.a` primitives — inverted-BCH wake beacons across channels 0 and 78, 625 µs slot bit-offset alignment, bonded Pro Controller BD_ADDR reply, FHS handoff into `create_link_connection`, wake vendor LMP challenge reply, Link-Key authentication & encryption, encrypted HID-control L2CAP connection requests to assert console host wake, clean temporary wake-ACL release, and automatic standard Page reconnect into full 60 Hz Pro Controller HID.
+  - Added host unit tests for RF channel mapping, inverted BCH, MAC checksum, and 625 µs bit-offset alignment in `tests/test_cfw_suite.c`, and extended `tools/elf_audit.py` to an 18-point build-time SDK ABI offset gate covering `lmp_connection` auth/link-key fields.
+  - Live-verified across consecutive deep-sleep remote wake cycles on a real Nintendo Switch console into full `EDR HID` gameplay with IMU, HD rumble, and concurrent Mobapad App BLE intact.
+- **30-Second Disconnected Wireless Auto-Sleep**:
+  - Aligned `DISCONN_SLEEP_MS` in `src/hw_power.c` to `30000 ms` so unconnected wireless wake or reconnect sessions enter P33 soft power-off promptly without idling for 2 minutes.
+- **USB-vs-BT Arbitration & Version Reporting**:
+  - Hardened USB-vs-BT single-link arbitration in `include/cfw_arb.h` and `src/main.c` to prevent dual USB + BT connections, NS↔PC reconnect stalls, and unintended mid-slide `OFF` shutdowns.
+  - Centralized `v1.01` / `1.0.1` version reporting with BCD `CFW_VERSION_KR_MINOR` across `include/cfw_version.h`, `src/bt_ble_kr.c`, `src/main.c`, `tools/chitu-regress`, and `tools/chitu-regress-ios`.
+
 ### Fixes & Architecture Convergence
 - **Single Official Public SDK Convergence on `fw-AC63_BT_SDK` `ac63_bt_sdk_release_v2.1.0`**:
   - Fixed Classic Bluetooth EDR struct field offsets across `lmp_connection`, `bredr_link`, `sniff_ctrl`, 3-arg `lc_sniff_ctrl`, and 4-arg `l2cap_send_prepared` in `src/bt_edr_switch1.c` for public GitHub `Jieli-Tech/fw-AC63_BT_SDK` `ac63_bt_sdk_release_v2.1.0`, eliminating a Classic BT connection freeze in pure open-source builds and removing the obsolete `__wrap_bredr_hci_send_acl_packet` hook.
-  - Pinned `btctrler.a` and `btstack.a` SHA-256 digests in `tools/fetch_deps.py` and upgraded `tools/elf_audit.py` with a 15-point build-time SDK ABI offset gate so any future SDK ABI shift fails compilation and CI immediately.
+  - Pinned `btctrler.a` and `btstack.a` SHA-256 digests in `tools/fetch_deps.py` and upgraded `tools/elf_audit.py` with an 18-point build-time SDK ABI offset gate so any future SDK ABI shift fails compilation and CI immediately.
 - **Native Apple Acceptance App & Embedded LAN MCP Server in `tools/chitu-regress-ios`**:
   - Added universal SwiftUI app for iOS 16+, iPadOS 16+, and macOS 14+ covering `GCController`, `GCMotion` 6-axis IMU, 5-locality `CoreHaptics` grip & trigger testing, `CoreBluetooth` Mobapad `kr` `KR1–KR8`, JSON/Markdown AirDrop export, and an embedded `Network.framework` Streamable HTTP MCP server with Bonjour `_chitu-mcp._tcp` discovery and zero-dependency `chitu_ios_mcp.py` stdio bridge.
   - Live-verified on real **iPadOS 26.5** `iPad16,1` across 4 modes — USB-C Switch Pro, USB-C Xbox, Classic BT Switch Pro 6-axis `1.000g` + battery + HD rumble, Classic BT Xbox 4-motor grip & trigger rumble + battery — with concurrent Mobapad BLE `KR1–KR8`: 50/50 PASS.

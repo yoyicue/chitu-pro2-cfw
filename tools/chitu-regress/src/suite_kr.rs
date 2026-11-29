@@ -677,7 +677,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
         let st = parse_76_status(&r_st)?;
         ensure!(st.battery_pct <= 100, "invalid battery_pct {}", st.battery_pct);
         Ok(format!(
-            "CFW v{}.{} proj=562115 hw=0113A0 bat={}% MAC={}",
+            "CFW v{}.{:02X} proj=562115 hw=0113A0 bat={}% MAC={}",
             ver.fw_major,
             ver.fw_minor,
             st.battery_pct,

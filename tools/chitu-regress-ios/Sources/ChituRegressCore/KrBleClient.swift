@@ -192,7 +192,8 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
             guard st.batteryPct <= 100 else {
                 throw KrProtocolError.unexpectedReply("invalid battery \(st.batteryPct)%")
             }
-            return "CFW v\(ver.fwMajor).\(ver.fwMinor) proj=\(ver.projectHex) hw=\(ver.hwIdHex) bat=\(st.batteryPct)% MAC=\(st.macString)"
+            let fwStr = String(format: "%u.%02X", ver.fwMajor, ver.fwMinor)
+            return "CFW v\(fwStr) proj=\(ver.projectHex) hw=\(ver.hwIdHex) bat=\(st.batteryPct)% MAC=\(st.macString)"
         }
 
         // KR3: 0x77/08 11-chunk 142B full profile dump

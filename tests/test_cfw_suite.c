@@ -26,6 +26,7 @@
 #include "bt_edr_xbox.h"
 #include "cfw_arb.h"
 #include "bt_edr_switch_wake.h"
+#include "cfw_version.h"
 #include "cfw_cfg_store.h"
 #include "cfw_input_engine.h"
 #include "cfw_ota.h"
@@ -275,8 +276,8 @@ static void test_m31_input_and_kr_protocol(void)
     assert(g_cap_cnt == 0U && g_run_loop_resumes == 1U);
     bt_ble_kr_run_in_btstack();
     assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 18U);
-    assert(g_cap_pkts[0].data[10] == 0x00U && g_cap_pkts[0].data[11] == 0x01U
-           && g_cap_pkts[0].data[12] == 0x00U && g_cap_pkts[0].data[13] == 0x00U);
+    assert(g_cap_pkts[0].data[10] == 0x00U && g_cap_pkts[0].data[11] == CFW_VERSION_MAJOR
+           && g_cap_pkts[0].data[12] == 0x00U && g_cap_pkts[0].data[13] == CFW_VERSION_KR_MINOR);
 
     /* Step 1: 0x77/08 exact 142-byte 11-chunk dump via FF01 ATT write callback (runs inside btstack) */
     g_cap_cnt = 0U;
@@ -522,7 +523,7 @@ static void test_m31_input_and_kr_protocol(void)
     raw.buttons = 0U;
     cfw_input_engine_tick(&raw, &out, 13030U);
 
-    printf("[PASS] M3.1 Input Engine, Stock 0.22 Combos & Full Mobapad App BLE kr Pipeline (v1.00)\n");
+    printf("[PASS] M3.1 Input Engine, Stock 0.22 Combos & Full Mobapad App BLE kr Pipeline (v%s)\n", CFW_VERSION_STR);
 }
 
 static void test_m32_led_cascade_and_strip(void)

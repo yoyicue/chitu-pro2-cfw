@@ -714,11 +714,11 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
         uint8_t sub  = buf[2];
         uint8_t slot = (len >= 5U) ? buf[3] : 0x03U;
         if (sub == 0x01U) {
-            /* Report CFW version (`CFW_VERSION_MAJOR.CFW_VERSION_MINOR`) + Pro2-HD project 562115 / HW 0113A0 */
+            /* Report CFW version (`CFW_VERSION_MAJOR.CFW_VERSION_KR_MINOR` BCD) + Pro2-HD project 562115 / HW 0113A0 */
             static const uint8_t info_hdr[17] = {
                 0x12U, 0x84U, 0x01U, 0x01U,
                 0x56U, 0x21U, 0x15U, 0x03U, 0x05U, 0x00U,
-                0x00U, CFW_VERSION_MAJOR, 0x00U, CFW_VERSION_MINOR,
+                0x00U, CFW_VERSION_MAJOR, 0x00U, CFW_VERSION_KR_MINOR,
                 0x01U, 0x13U, 0xA0U
             };
             memcpy(rsp, info_hdr, 17U);
@@ -812,10 +812,10 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
         cfw_cfg_mark_dirty(now);
         kr_send_ack4(0x34U, 0x00U, sn);
     } else if (cmd == 0x09U) {
-        /* KeyBoardEditionReq (15B response, version MAJOR.MINOR at [8],[10]) */
+        /* KeyBoardEditionReq (15B response, BCD version MAJOR.KR_MINOR at [8],[10]) */
         static const uint8_t ed_hdr[14] = {
             0x0FU, 0x09U, 0x56U, 0x21U, 0x15U, 0x03U, 0x05U, 0x00U,
-            CFW_VERSION_MAJOR, 0x00U, CFW_VERSION_MINOR, 0x01U, 0x13U, 0xA0U
+            CFW_VERSION_MAJOR, 0x00U, CFW_VERSION_KR_MINOR, 0x01U, 0x13U, 0xA0U
         };
         memcpy(rsp, ed_hdr, 14U);
         rsp[14] = sn;

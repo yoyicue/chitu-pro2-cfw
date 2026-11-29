@@ -430,9 +430,9 @@ static void cdc_cmd_info(void)
     cfw_cfg_get_stats(&cs);
 
 #if CF_XBOX_BT_BLE
-    usb_cdc_puts("Board     : " BOARD_NAME " (v1.00 Xbox-Series-BLE Edition)\r\n");
+    usb_cdc_puts("Board     : " BOARD_NAME " (v" CFW_VERSION_STR " Xbox-Series-BLE Edition)\r\n");
 #else
-    usb_cdc_puts("Board     : " BOARD_NAME " (v1.00 Standard Dual-BT Edition)\r\n");
+    usb_cdc_puts("Board     : " BOARD_NAME " (v" CFW_VERSION_STR " Standard Dual-BT Edition)\r\n");
 #endif
     usb_cdc_puts("Uptime ms : "); cdc_put_u32(br23_millis());
     usb_cdc_puts(" (timer0_irq="); cdc_put_u32(br23_timer0_irq_count()); usb_cdc_puts(")\r\n");
