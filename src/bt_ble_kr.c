@@ -131,6 +131,24 @@ static uint8_t           g_kr_reply_to_usb;
 static uint8_t           g_usb_kr_active;
 static uint8_t           g_usb_kb_mode;
 
+#define KR_PAGED_MAX_BUF 1536U
+
+typedef struct {
+    uint8_t  active;
+    uint8_t  fmt;         /* 0=sub14, 1=slot13, 2=nosub15 */
+    uint8_t  cmd;
+    uint8_t  sub;
+    uint8_t  slot;
+    uint8_t  trail;
+    uint8_t  total_pages;
+    uint8_t  next_page;   /* 1..total_pages */
+    uint16_t plen;
+    uint8_t  buf[KR_PAGED_MAX_BUF];
+} kr_paged_stream_t;
+
+static kr_paged_stream_t g_ble_pg;
+static kr_paged_stream_t g_usb_pg;
+
 static ota_rx_pkt_t      g_ota_rx_q[OTA_RX_Q_SLOTS];
 static volatile uint8_t  g_ota_rx_head;
 static volatile uint8_t  g_ota_rx_tail;
@@ -174,16 +192,23 @@ static uint16_t kr_read_blob(const uint8_t *src, uint16_t src_len,
     return n;
 }
 
+static int kr_ble_tx_try_push(uint16_t att_handle, const uint8_t *pkt, uint16_t len);
+static int kr_usb_tx_try_push(const uint8_t *pkt, uint16_t len);
+static void kr_paged_pump_ble(void);
+static void kr_paged_pump_usb(void);
+
 /* Runs STRICTLY inside btstack task (ble_profile_loop / ATT write callback) */
 static void kr_drain_tx_q_btstack(void)
 {
     if (g_kr.con_handle == 0U) {
         local_irq_disable();
-        g_tx_tail = g_tx_head;
+        g_tx_tail      = g_tx_head;
+        g_ble_pg.active = 0U;
         local_irq_enable();
         return;
     }
     for (;;) {
+        kr_paged_pump_ble();
         kr_tx_pkt_t pkt;
         uint8_t idx;
         local_irq_disable();
@@ -221,6 +246,7 @@ static void kr_drain_tx_q_btstack(void)
             break;
         }
     }
+    kr_paged_pump_ble();
 }
 
 void bt_ble_kr_run_in_btstack(void)
@@ -307,84 +333,152 @@ static void kr_notify_ff11(const uint8_t *pkt, uint16_t len)
     kr_notify_handle(KR_H_FF11_VAL, pkt, len);
 }
 
+static uint8_t kr_paged_format_page(const kr_paged_stream_t *ps, uint8_t page, uint8_t pkt[20])
+{
+    memset(pkt, 0, 20U);
+    if (ps->fmt == 0U) {
+        uint16_t off  = (uint16_t)(page - 1U) * 14U;
+        uint16_t rem  = (off < ps->plen) ? (uint16_t)(ps->plen - off) : 0U;
+        uint8_t  dlen = (rem > 14U) ? 14U : (uint8_t)rem;
+        pkt[0] = (uint8_t)(dlen + 6U);
+        pkt[1] = ps->cmd;
+        pkt[2] = ps->sub;
+        pkt[3] = ps->total_pages;
+        pkt[4] = page;
+        if (dlen > 0U) {
+            memcpy(&pkt[5], &ps->buf[off], dlen);
+        }
+        pkt[5U + dlen] = ps->trail;
+        return pkt[0];
+    }
+    if (ps->fmt == 1U) {
+        uint16_t off  = (uint16_t)(page - 1U) * 13U;
+        uint16_t rem  = (off < ps->plen) ? (uint16_t)(ps->plen - off) : 0U;
+        uint8_t  dlen = (rem > 13U) ? 13U : (uint8_t)rem;
+        pkt[0] = (uint8_t)(dlen + 7U);
+        pkt[1] = ps->cmd;
+        pkt[2] = ps->sub;
+        pkt[3] = ps->slot;
+        pkt[4] = ps->total_pages;
+        pkt[5] = page;
+        if (dlen > 0U) {
+            memcpy(&pkt[6], &ps->buf[off], dlen);
+        }
+        pkt[6U + dlen] = 0x00U;
+        return pkt[0];
+    }
+    uint16_t off  = (uint16_t)(page - 1U) * 15U;
+    uint16_t rem  = (off < ps->plen) ? (uint16_t)(ps->plen - off) : 0U;
+    uint8_t  dlen = (rem > 15U) ? 15U : (uint8_t)rem;
+    pkt[0] = (uint8_t)(dlen + 5U);
+    pkt[1] = ps->cmd;
+    pkt[2] = ps->total_pages;
+    pkt[3] = page;
+    if (dlen > 0U) {
+        memcpy(&pkt[4], &ps->buf[off], dlen);
+    }
+    pkt[4U + dlen] = 0x00U;
+    return pkt[0];
+}
+
+static void kr_paged_pump_ble(void)
+{
+    if (!g_ble_pg.active) {
+        return;
+    }
+    if (g_kr.con_handle == 0U || (g_kr.ccc_ff02 & 0x01U) == 0U) {
+        g_ble_pg.active = 0U;
+        return;
+    }
+    while (g_ble_pg.active && g_ble_pg.next_page <= g_ble_pg.total_pages) {
+        uint8_t pkt[20];
+        uint8_t len = kr_paged_format_page(&g_ble_pg, g_ble_pg.next_page, pkt);
+        if (!kr_ble_tx_try_push(KR_H_FF02_VAL, pkt, len)) {
+            break;
+        }
+        g_ble_pg.next_page++;
+        if (g_ble_pg.next_page > g_ble_pg.total_pages) {
+            g_ble_pg.active = 0U;
+        }
+    }
+}
+
+static void kr_paged_pump_usb(void)
+{
+    if (!g_usb_pg.active) {
+        return;
+    }
+    if (!g_usb_kr_active) {
+        g_usb_pg.active = 0U;
+        return;
+    }
+    while (g_usb_pg.active && g_usb_pg.next_page <= g_usb_pg.total_pages) {
+        uint8_t pkt[20];
+        uint8_t len = kr_paged_format_page(&g_usb_pg, g_usb_pg.next_page, pkt);
+        if (!kr_usb_tx_try_push(pkt, len)) {
+            break;
+        }
+        g_usb_pg.next_page++;
+        if (g_usb_pg.next_page > g_usb_pg.total_pages) {
+            g_usb_pg.active = 0U;
+        }
+    }
+}
+
+static void kr_paged_start(uint8_t fmt, uint8_t cmd, uint8_t sub, uint8_t slot,
+                           const uint8_t *payload, uint16_t plen, uint8_t trail)
+{
+    if (!g_kr_reply_to_usb && (g_kr.ccc_ff02 & 0x01U) == 0U) {
+        return;
+    }
+    kr_paged_stream_t *ps = g_kr_reply_to_usb ? &g_usb_pg : &g_ble_pg;
+    if (plen > KR_PAGED_MAX_BUF) {
+        plen = KR_PAGED_MAX_BUF;
+    }
+    uint16_t chunk = (fmt == 0U) ? 14U : ((fmt == 1U) ? 13U : 15U);
+    uint16_t pages = (plen == 0U) ? 1U : (uint16_t)((plen + chunk - 1U) / chunk);
+    if (pages > 255U) {
+        pages = 255U;
+        plen  = (uint16_t)(255U * chunk);
+    }
+    if (plen > 0U && payload != NULL && payload != ps->buf) {
+        memcpy(ps->buf, payload, plen);
+    }
+    ps->fmt         = fmt;
+    ps->cmd         = cmd;
+    ps->sub         = sub;
+    ps->slot        = slot;
+    ps->trail       = trail;
+    ps->total_pages = (uint8_t)pages;
+    ps->next_page   = 1U;
+    ps->plen        = plen;
+    ps->active      = 1U;
+
+    if (g_kr_reply_to_usb) {
+        kr_paged_pump_usb();
+    } else {
+        kr_paged_pump_ble();
+    }
+}
+
 /* Stream 14B/page `[len][cmd][sub][totalPages][pageIdx][data...][trail]` */
 static void kr_send_paged_sub_ex(uint8_t cmd, uint8_t sub, const uint8_t *payload,
                                  uint16_t plen, uint8_t trail)
 {
-    uint8_t total_pages = (uint8_t)((plen + 13U) / 14U);
-    if (total_pages == 0U) {
-        total_pages = 1U;
-    }
-    for (uint8_t page = 1U; page <= total_pages; page++) {
-        uint16_t off  = (uint16_t)(page - 1U) * 14U;
-        uint16_t rem  = (off < plen) ? (uint16_t)(plen - off) : 0U;
-        uint8_t  dlen = (rem > 14U) ? 14U : (uint8_t)rem;
-        uint8_t  pkt[20];
-        memset(pkt, 0, sizeof(pkt));
-        pkt[0] = (uint8_t)(dlen + 6U);
-        pkt[1] = cmd;
-        pkt[2] = sub;
-        pkt[3] = total_pages;
-        pkt[4] = page;
-        if (dlen > 0U) {
-            memcpy(&pkt[5], &payload[off], dlen);
-        }
-        pkt[5U + dlen] = trail;
-        kr_notify_ff02(pkt, pkt[0]);
-    }
+    kr_paged_start(0U, cmd, sub, 0U, payload, plen, trail);
 }
 
 /* Stream 13B/page `[len][cmd][sub][slot][totalPages][pageIdx][data...][trail]` (`0x6C/11`) */
 static void kr_send_paged_slot13(uint8_t cmd, uint8_t sub, uint8_t slot,
                                  const uint8_t *payload, uint16_t plen)
 {
-    uint8_t total_pages = (uint8_t)((plen + 12U) / 13U);
-    if (total_pages == 0U) {
-        total_pages = 1U;
-    }
-    for (uint8_t page = 1U; page <= total_pages; page++) {
-        uint16_t off  = (uint16_t)(page - 1U) * 13U;
-        uint16_t rem  = (off < plen) ? (uint16_t)(plen - off) : 0U;
-        uint8_t  dlen = (rem > 13U) ? 13U : (uint8_t)rem;
-        uint8_t  pkt[20];
-        memset(pkt, 0, sizeof(pkt));
-        pkt[0] = (uint8_t)(dlen + 7U);
-        pkt[1] = cmd;
-        pkt[2] = sub;
-        pkt[3] = slot;
-        pkt[4] = total_pages;
-        pkt[5] = page;
-        if (dlen > 0U) {
-            memcpy(&pkt[6], &payload[off], dlen);
-        }
-        pkt[6U + dlen] = 0x00U;
-        kr_notify_ff02(pkt, pkt[0]);
-    }
+    kr_paged_start(1U, cmd, sub, slot, payload, plen, 0x00U);
 }
 
 /* Stream 15B/page `[len][cmd][totalPages][pageIdx][data...][00]` (`0x50`, `0x34`) */
 static void kr_send_paged_nosub15(uint8_t cmd, const uint8_t *payload, uint16_t plen)
 {
-    uint8_t total_pages = (uint8_t)((plen + 14U) / 15U);
-    if (total_pages == 0U) {
-        total_pages = 1U;
-    }
-    for (uint8_t page = 1U; page <= total_pages; page++) {
-        uint16_t off  = (uint16_t)(page - 1U) * 15U;
-        uint16_t rem  = (off < plen) ? (uint16_t)(plen - off) : 0U;
-        uint8_t  dlen = (rem > 15U) ? 15U : (uint8_t)rem;
-        uint8_t  pkt[20];
-        memset(pkt, 0, sizeof(pkt));
-        pkt[0] = (uint8_t)(dlen + 5U);
-        pkt[1] = cmd;
-        pkt[2] = total_pages;
-        pkt[3] = page;
-        if (dlen > 0U) {
-            memcpy(&pkt[4], &payload[off], dlen);
-        }
-        pkt[4U + dlen] = 0x00U;
-        kr_notify_ff02(pkt, pkt[0]);
-    }
+    kr_paged_start(2U, cmd, 0U, 0U, payload, plen, 0x00U);
 }
 
 static void kr_send_ack4(uint8_t cmd, uint8_t status, uint8_t sn)
@@ -560,8 +654,9 @@ static void kr_send_6c_11_remap(uint8_t slot, const cfw_cfg_t *cfg)
 /* Build & stream `0x79/01` macro steps query (QueryMacroSubReq layout) */
 static void kr_send_79_01_macro(const cfw_cfg_t *cfg, uint8_t sn)
 {
-    static uint8_t mbuf[1536];
-    uint16_t       pos = 0U;
+    kr_paged_stream_t *ps  = g_kr_reply_to_usb ? &g_usb_pg : &g_ble_pg;
+    uint8_t           *mbuf = ps->buf;
+    uint16_t           pos  = 0U;
 
     for (uint8_t m = 0U; m < CFW_MACRO_SLOTS; m++) {
         const cfw_macro_slot_t *ms = &cfg->macro[m];
@@ -570,7 +665,7 @@ static void kr_send_79_01_macro(const cfw_cfg_t *cfg, uint8_t sn)
         if (cnt == 0U) {
             continue;
         }
-        if ((pos + 16U) >= sizeof(mbuf)) {
+        if ((pos + 16U) >= KR_PAGED_MAX_BUF) {
             break;
         }
         mbuf[pos++] = (uint8_t)(m + 1U); /* 1=M1, 2=M2, 3=M3 */
@@ -582,7 +677,7 @@ static void kr_send_79_01_macro(const cfw_cfg_t *cfg, uint8_t sn)
         uint16_t cnt_pos = pos++;
         uint8_t  emitted = 0U;
 
-        for (uint8_t s = 0U; s < cnt && (pos + 18U) <= sizeof(mbuf); s++) {
+        for (uint8_t s = 0U; s < cnt && (pos + 18U) <= KR_PAGED_MAX_BUF; s++) {
             uint8_t keys[12];
             uint8_t kcnt = cfw_macro_mask_to_keys(ms->steps[s].key_mask, keys, (uint8_t)sizeof(keys));
             mbuf[pos++] = s;
@@ -1053,16 +1148,23 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
             int idx = cfw_cfg_find_remap_idx(src_k);
             if (idx >= 0 && cfg->remap[idx].grp_cnt > 0U && cfg->remap[idx].grp[0].cnt > 0U) {
                 const cfw_remap_slot_t *rs = &cfg->remap[idx];
-                uint8_t gc = (rs->grp_cnt <= 2U) ? rs->grp_cnt : 2U;
-                rsp[pos++] = gc;
-                for (uint8_t g = 0U; g < gc && (pos + 6U) < sizeof(rsp); g++) {
-                    uint8_t kc = (rs->grp[g].cnt <= CFW_REMAP_MAX_TARGETS) ? rs->grp[g].cnt : CFW_REMAP_MAX_TARGETS;
+                uint8_t max_g   = (rs->grp_cnt <= CFW_REMAP_GROUPS) ? rs->grp_cnt : CFW_REMAP_GROUPS;
+                uint8_t gc_pos  = pos++;
+                uint8_t emitted = 0U;
+                for (uint8_t g = 0U; g < max_g; g++) {
+                    uint8_t kc = (rs->grp[g].cnt <= CFW_REMAP_MAX_TARGETS)
+                               ? rs->grp[g].cnt : CFW_REMAP_MAX_TARGETS;
+                    if (kc == 0U || ((uint16_t)pos + 2U + (uint16_t)kc + 1U) > sizeof(rsp)) {
+                        break;
+                    }
                     rsp[pos++] = rs->grp[g].type;
                     rsp[pos++] = kc;
                     for (uint8_t k = 0U; k < kc; k++) {
                         rsp[pos++] = rs->grp[g].codes[k];
                     }
+                    emitted++;
                 }
+                rsp[gc_pos] = emitted;
             } else {
                 /* Unmapped slot (e.g. default M3): typeNum=0 -> empty list[] */
                 rsp[pos++] = 0U;
@@ -1161,16 +1263,26 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
         rsp[0] = 0x05U; rsp[1] = 0x80U; rsp[2] = 0x01U; rsp[3] = 0x00U; rsp[4] = sn;
         kr_notify_ff02(rsp, 5U);
     } else if (cmd == 0x3EU && len >= 11U) {
-        cfg->stick[0].inner_dz  = (buf[2] > 50U) ? 50U : buf[2];
+        uint8_t dz0 = (buf[2] > 50U) ? 50U : buf[2];
+        uint8_t dz1 = (buf[6] > 50U) ? 50U : buf[6];
         cfg->stick[0].outer_max = (buf[3] < 50U) ? 50U : ((buf[3] > 100U) ? 100U : buf[3]);
         cfg->stick[0].x_inv     = buf[4] ? 1U : 0U;
         cfg->stick[0].y_inv     = buf[5] ? 1U : 0U;
-        cfg->stick[0].zero_dz   = 0U;
-        cfg->stick[1].inner_dz  = (buf[6] > 50U) ? 50U : buf[6];
+        if (dz0 == 0U) {
+            cfg->stick[0].zero_dz = 1U;
+        } else {
+            cfg->stick[0].inner_dz = dz0;
+            cfg->stick[0].zero_dz  = 0U;
+        }
         cfg->stick[1].outer_max = (buf[7] < 50U) ? 50U : ((buf[7] > 100U) ? 100U : buf[7]);
         cfg->stick[1].x_inv     = buf[8] ? 1U : 0U;
         cfg->stick[1].y_inv     = buf[9] ? 1U : 0U;
-        cfg->stick[1].zero_dz   = 0U;
+        if (dz1 == 0U) {
+            cfg->stick[1].zero_dz = 1U;
+        } else {
+            cfg->stick[1].inner_dz = dz1;
+            cfg->stick[1].zero_dz  = 0U;
+        }
         cfw_cfg_mark_dirty(now);
         local_irq_disable();
         g_stick_cfg_dirty = 1U;
@@ -1216,20 +1328,27 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
             kr_send_ack6(0x3FU, 0x15U, slot, 0x00U, sn);
         } else if (sub == 0x1DU && len >= 7U) {
             /* SetJoystickContraryDeadZoneReq (0x3F/0x1D): [07][3F][1D][side 0=L/1=R][min][max][SN] */
-            uint32_t side = (buf[3] == 1U) ? 1U : 0U;
-            cfg->stick[side].inner_dz  = (buf[4] > 50U) ? 50U : buf[4];
+            uint32_t side  = (buf[3] == 1U) ? 1U : 0U;
+            uint8_t  in_dz = (buf[4] > 50U) ? 50U : buf[4];
             cfg->stick[side].outer_max = (buf[5] < 50U) ? 50U : ((buf[5] > 100U) ? 100U : buf[5]);
-            cfg->stick[side].zero_dz   = 0U;
+            if (in_dz == 0U) {
+                cfg->stick[side].zero_dz = 1U;
+            } else {
+                cfg->stick[side].inner_dz = in_dz;
+                cfg->stick[side].zero_dz  = 0U;
+            }
             cfw_cfg_mark_dirty(now);
             local_irq_disable();
             g_stick_cfg_dirty = 1U;
             local_irq_enable();
             kr_send_ack6(0x3FU, 0x1DU, slot, 0x00U, sn);
         } else if (sub == 0x1EU) {
-            /* QueryJoystickContraryDeadZoneReq (0x3F/0x1E) */
+            /* QueryJoystickContraryDeadZoneReq (0x3F/0x1E): report effective inner deadzone */
             rsp[0] = 0x09U; rsp[1] = 0x3FU; rsp[2] = 0x1EU; rsp[3] = slot;
-            rsp[4] = cfg->stick[0].inner_dz;  rsp[5] = cfg->stick[0].outer_max;
-            rsp[6] = cfg->stick[1].inner_dz;  rsp[7] = cfg->stick[1].outer_max;
+            rsp[4] = cfg->stick[0].zero_dz ? 0U : cfg->stick[0].inner_dz;
+            rsp[5] = cfg->stick[0].outer_max;
+            rsp[6] = cfg->stick[1].zero_dz ? 0U : cfg->stick[1].inner_dz;
+            rsp[7] = cfg->stick[1].outer_max;
             rsp[8] = sn;
             kr_notify_ff02(rsp, 9U);
         } else {
@@ -1769,6 +1888,7 @@ void bt_ble_kr_on_connect(uint16_t con_handle)
     local_irq_disable();
     g_tx_head        = 0U;
     g_tx_tail        = 0U;
+    g_ble_pg.active  = 0U;
     g_ota_rx_head    = 0U;
     g_ota_rx_tail    = 0U;
     local_irq_enable();
@@ -1788,6 +1908,7 @@ void bt_ble_kr_on_disconnect(void)
     local_irq_disable();
     g_tx_head        = 0U;
     g_tx_tail        = 0U;
+    g_ble_pg.active  = 0U;
     g_ota_rx_head    = 0U;
     g_ota_rx_tail    = 0U;
     local_irq_enable();
@@ -1806,6 +1927,7 @@ void bt_ble_kr_process_usb_packet(const uint8_t *buf, uint16_t len)
 
 int bt_ble_kr_pop_usb_reply(uint8_t out20[20], uint8_t *len_out)
 {
+    kr_paged_pump_usb();
     local_irq_disable();
     if (g_usb_tx_tail == g_usb_tx_head) {
         local_irq_enable();
@@ -1821,6 +1943,7 @@ int bt_ble_kr_pop_usb_reply(uint8_t out20[20], uint8_t *len_out)
     }
     g_usb_tx_tail = (uint8_t)((idx + 1U) % KR_USB_TX_Q_SLOTS);
     local_irq_enable();
+    kr_paged_pump_usb();
     return 1;
 }
 
@@ -1829,6 +1952,7 @@ void bt_ble_kr_reset_usb_tunnel(void)
     local_irq_disable();
     g_usb_tx_head   = 0U;
     g_usb_tx_tail   = 0U;
+    g_usb_pg.active = 0U;
     g_usb_kr_active = 0U;
     g_usb_kb_mode   = 0U;
     local_irq_enable();
@@ -2000,8 +2124,8 @@ void bt_ble_kr_tick(const gp_state_t *out_st, const gp_state_t *raw_st, uint32_t
         }
 
         /* 2. Stream active Key Test telemetry (`0x07`) independently per transport */
-        int want_ble_07 = (ble_notify_on && g_kr.kb_mode == 0x02U) ? 1 : 0;
-        int want_usb_07 = (g_usb_kr_active && g_usb_kb_mode == 0x02U) ? 1 : 0;
+        int want_ble_07 = (ble_notify_on && g_kr.kb_mode == 0x02U && !g_ble_pg.active) ? 1 : 0;
+        int want_usb_07 = (g_usb_kr_active && g_usb_kb_mode == 0x02U && !g_usb_pg.active) ? 1 : 0;
         if ((want_ble_07 || want_usb_07) && out_st != NULL) {
             uint8_t tpkt[17];
             bt_ble_kr_build_07_test_pkt(out_st, raw_st, cfw_cfg_get(), tpkt);
@@ -2030,8 +2154,10 @@ void bt_ble_kr_tick(const gp_state_t *out_st, const gp_state_t *raw_st, uint32_t
         }
     }
 
+    kr_paged_pump_usb();
+
     /* Nudge btstack task (ble_profile_loop -> bt_ble_kr_run_in_btstack) to drain TX queue safely */
-    if (g_kr.con_handle != 0U && g_tx_tail != g_tx_head) {
+    if (g_kr.con_handle != 0U && (g_tx_tail != g_tx_head || g_ble_pg.active)) {
         stack_run_loop_resume();
     }
 }

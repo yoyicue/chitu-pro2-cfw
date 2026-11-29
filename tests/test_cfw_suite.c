@@ -164,7 +164,7 @@ int usb_core_ep_tx(uint8_t ep, const void *data, uint16_t len)
 }
 
 /* Mock BLE ATT layer to capture FF02 & FF11 notifications */
-#define CAP_PKTS_MAX 64
+#define CAP_PKTS_MAX 128
 typedef struct {
     uint16_t handle;
     uint8_t  len;
@@ -1722,7 +1722,7 @@ static void test_review_regression_gates(void)
         prof->on_reset();
     }
 
-    /* Factory default M3 explicit remap (`0x6C/10` -> X) overrides default sleep macro immediately */
+    /* 2. [P2] Factory default M3 explicit remap (`0x6C/10` -> X) overrides default sleep macro immediately */
     {
         cfw_cfg_reset_defaults(0);
         cfw_input_engine_reset_state();
@@ -1745,7 +1745,7 @@ static void test_review_regression_gates(void)
         assert((out.buttons & GP_BTN_HOME) == 0U);
     }
 
-    /* `CFG + M` toggles M3 to Loop-Toggle (0); holding M3 3.0s enters recording WITHOUT firing HOME */
+    /* 3. [P2] `CFG + M` toggles M3 to Loop-Toggle (0); holding M3 3.0s enters recording WITHOUT firing HOME */
     {
         cfw_cfg_reset_defaults(0);
         cfw_input_engine_reset_state();
@@ -1773,7 +1773,7 @@ static void test_review_regression_gates(void)
         assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL && out.buttons == 0U);
     }
 
-    /* Phone BLE connect/disconnect MUST NOT cancel active USB Key Test (`0x01 0x02`) */
+    /* 4. [P2] Phone BLE connect/disconnect MUST NOT cancel active USB Key Test (`0x01 0x02`) */
     {
         cfw_cfg_reset_defaults(0);
         bt_ble_kr_on_disconnect();
@@ -1802,7 +1802,7 @@ static void test_review_regression_gates(void)
         bt_ble_kr_reset_usb_tunnel();
     }
 
-    /* Macro readback stack bounds guard: cfw_macro_mask_to_keys honors max_keys strictly */
+    /* 5. [P1] Macro readback stack bounds guard: cfw_macro_mask_to_keys honors max_keys strictly */
     {
         struct {
             uint8_t guard_lo[4];
@@ -1821,7 +1821,7 @@ static void test_review_regression_gates(void)
         }
     }
 
-    /* Concurrent config write during `cfw_cfg_flush_now()` keeps `g_dirty` set (zero lost settings) */
+    /* 6. [P1] Concurrent config write during `cfw_cfg_flush_now()` keeps `g_dirty` set (zero lost settings) */
     {
         memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
         assert(cfw_cfg_store_init() == 0);
@@ -1842,7 +1842,89 @@ static void test_review_regression_gates(void)
         assert(cfw_cfg_get()->sleep_min == 25U);
     }
 
-    printf("[PASS] Review Regression Gates (Dirty-Seq Race)\n");
+    /* 7. [P2] `0x6C/12` preserves all 3 remap groups & `0x3F/1D-1E` preserves `zero_dz` */
+    {
+        cfw_cfg_reset_defaults(0);
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        uint8_t set3[16] = {
+            16U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 3U,
+            0x00U, 1U, KR_KEY_A,
+            0x01U, 1U, 0x01U,
+            0x02U, 1U, 0x04U,
+            0x51U
+        };
+        uint8_t qry3[6] = { 6U, 0x6CU, 0x12U, 0x00U, KR_KEY_M3, 0x52U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set3, sizeof(set3));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry3, sizeof(qry3));
+        assert(g_cap_cnt == 2U && g_cap_pkts[1].len == 16U
+               && g_cap_pkts[1].data[5] == 3U
+               && g_cap_pkts[1].data[12] == 0x02U && g_cap_pkts[1].data[14] == 0x04U);
+
+        /* Left stick 0-DZ ON (inner_dz=5, zero_dz=1) -> 0x3F/1E reports 0 -> 0x3F/1D(0,92) keeps zero_dz=1 & inner_dz=5 */
+        cfw_cfg_mut()->stick[0].inner_dz = 5U;
+        cfw_cfg_mut()->stick[0].zero_dz  = 1U;
+        g_cap_cnt = 0U;
+        uint8_t q_dz[5] = { 5U, 0x3FU, 0x1EU, 0x00U, 0x53U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q_dz, sizeof(q_dz));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[4] == 0U);
+        uint8_t s_dz[7] = { 7U, 0x3FU, 0x1DU, 0x00U, 0U, 92U, 0x54U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, s_dz, sizeof(s_dz));
+        assert(cfw_cfg_get()->stick[0].zero_dz == 1U
+               && cfw_cfg_get()->stick[0].inner_dz == 5U
+               && cfw_cfg_get()->stick[0].outer_max == 92U);
+    }
+
+    /* 8. [P2] Full 80-step macro (41 pages = 567B) streams completely over BOTH USB & BLE without drop */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t *c = cfw_cfg_mut();
+        c->macro[0].enabled        = 1U;
+        c->macro[0].trigger_method = 1U;
+        c->macro[0].cycle_ms       = 800U;
+        c->macro[0].step_count     = CFW_MACRO_MAX_STEPS; /* 80 steps */
+        c->macro[2].enabled        = 0U;
+        for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+            c->macro[0].steps[s] = (cfw_macro_step_t){ GP_BTN_A, 50U, 20U };
+        }
+
+        /* 8a. USB `0x79/01`: 7 + 80*7 = 567B = 41 pages (exceeds 32-slot USB ring -> must stream all 41!) */
+        bt_ble_kr_on_disconnect();
+        bt_ble_kr_reset_usb_tunnel();
+        uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0x77U };
+        bt_ble_kr_process_usb_packet(q79, sizeof(q79));
+        uint8_t  ursp[20];
+        uint8_t  ulen = 0U;
+        uint32_t pages = 0U;
+        uint32_t total_payload = 0U;
+        while (bt_ble_kr_pop_usb_reply(ursp, &ulen)) {
+            pages++;
+            assert(ulen >= 6U && ursp[1] == 0x79U && ursp[2] == 0x01U);
+            assert(ursp[3] == 41U && ursp[4] == pages);
+            total_payload += (uint32_t)(ulen - 6U);
+        }
+        assert(pages == 41U && total_payload == 567U);
+        bt_ble_kr_reset_usb_tunnel();
+
+        /* 8b. BLE `0x79/01`: all 41 pages delivered cleanly in sequence */
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, sizeof(q79));
+        assert(g_cap_cnt == 41U);
+        uint32_t ble_payload = 0U;
+        for (uint32_t i = 0U; i < 41U; i++) {
+            assert(g_cap_pkts[i].data[3] == 41U && g_cap_pkts[i].data[4] == (i + 1U));
+            ble_payload += (uint32_t)(g_cap_pkts[i].len - 6U);
+        }
+        assert(ble_payload == 567U);
+    }
+
+    printf("[PASS] Review Regression Gates (USB 0x30/0x04 Fair Arb, M3 Remap Priority, M3 Loop Record Guard, BLE/USB Mode Isolation, Stack Bounds, Dirty-Seq Race, 3-Grp/0-DZ, 41-Page 80-Step Macro)\n");
 }
 
 int main(int argc, char **argv)
@@ -1863,6 +1945,6 @@ int main(int argc, char **argv)
     test_kr_app_parity_matrix();
     test_review_regression_gates();
 
-    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock + Arb + SW Wake) ===\n");
+    printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + Parity + Dock + Arb + SW Wake + kr App Matrix + Review Gates) ===\n");
     return 0;
 }
