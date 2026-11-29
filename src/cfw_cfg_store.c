@@ -68,8 +68,9 @@ static const uint8_t g_def_spi_6050[13] = {
 static cfw_cfg_t        g_cfg;
 static cfw_cfg_stats_t  g_stats;
 static cfw_cfg_record_t g_io_rec;
-static volatile uint8_t g_dirty;
-static uint32_t         g_dirty_ms;
+static volatile uint8_t  g_dirty;
+static volatile uint32_t g_cfg_seq;
+static uint32_t          g_dirty_ms;
 
 static uint32_t slot_to_addr(uint8_t slot)
 {
@@ -239,6 +240,7 @@ int cfw_cfg_store_init(void)
     g_stats.active_slot  = 0xFFU;
     g_stats.record_bytes = (uint32_t)sizeof(cfw_cfg_record_t);
     g_dirty              = 0U;
+    g_cfg_seq            = 0U;
     populate_defaults(&g_cfg, 0);
 
     if (norflash_init(NULL, NULL) != 0) {
@@ -308,8 +310,11 @@ cfw_cfg_t *cfw_cfg_mut(void)
 
 void cfw_cfg_mark_dirty(uint32_t now_ms)
 {
+    local_irq_disable();
+    g_cfg_seq++;
     g_dirty    = 1U;
     g_dirty_ms = now_ms;
+    local_irq_enable();
 }
 
 int cfw_cfg_flush_now(void)
@@ -333,7 +338,10 @@ int cfw_cfg_flush_now(void)
     g_io_rec.payload_len = (uint16_t)sizeof(cfw_cfg_t);
     g_io_rec.generation  = g_stats.generation + 1U;
     g_io_rec.flags       = 0U;
+    local_irq_disable();
+    uint32_t snap_seq    = g_cfg_seq;
     g_io_rec.cfg         = g_cfg;
+    local_irq_enable();
     g_io_rec.crc16       = chip_crc16(&g_io_rec, (uint32_t)offsetof(cfw_cfg_record_t, crc16));
     g_io_rec.crc16_inv   = (uint16_t)(~g_io_rec.crc16);
 
@@ -363,10 +371,14 @@ int cfw_cfg_flush_now(void)
         off += n;
     }
 
+    local_irq_disable();
     g_stats.active_slot = next_slot;
     g_stats.generation  = g_io_rec.generation;
-    g_dirty             = 0U;
+    if (g_cfg_seq == snap_seq) {
+        g_dirty = 0U;
+    }
     g_stats.save_ok_cnt++;
+    local_irq_enable();
     return 0;
 }
 
@@ -395,10 +407,13 @@ int cfw_cfg_erase_all(void)
     int r0 = norflash_ioctl(NULL, JL_IOCTL_ERASE_SECTOR, (uintptr_t)CFW_CFG_SLOT0_ADDR);
     int r1 = norflash_ioctl(NULL, JL_IOCTL_ERASE_SECTOR, (uintptr_t)CFW_CFG_SLOT1_ADDR);
     populate_defaults(&g_cfg, 0);
+    local_irq_disable();
     g_stats.active_slot       = 0xFFU;
     g_stats.loaded_from_flash = 0U;
     g_stats.generation        = 0U;
     g_dirty                   = 0U;
+    g_cfg_seq                 = 0U;
+    local_irq_enable();
     return (r0 == 0 && r1 == 0) ? 0 : -2;
 }
 

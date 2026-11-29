@@ -104,6 +104,8 @@ int norflash_origin_read(uint8_t *buf, uint32_t offset, uint32_t len)
     return (int)len;
 }
 
+static void (*g_mock_flash_write_hook)(void);
+
 int norflash_write(void *dev, void *buf, uint32_t len, uint32_t offset)
 {
     (void)dev;
@@ -112,6 +114,11 @@ int norflash_write(void *dev, void *buf, uint32_t len, uint32_t offset)
     for (uint32_t i = 0U; i < len; i++) {
         /* Real NOR Flash semantics: bits can only transition 1 -> 0 without erase! */
         g_mock_flash[offset + i] &= src[i];
+    }
+    if (g_mock_flash_write_hook != NULL) {
+        void (*fn)(void) = g_mock_flash_write_hook;
+        g_mock_flash_write_hook = NULL;
+        fn();
     }
     return (int)len;
 }
@@ -1384,6 +1391,38 @@ static void test_switch_wake_helpers(void)
     printf("[PASS] Switch 1 Sleep Remote Wake-Up & Power-Off Helpers (RF Chan Map, Inverted BCH, MAC Sum8, 625us Align, Sleep-on-Disc & Boot Blank)\n");
 }
 
+static void hook_concurrent_ble_sleep_update(void)
+{
+    cfw_cfg_mut()->sleep_min = 25U;
+    cfw_cfg_mark_dirty(5555U);
+}
+
+static void test_review_regression_gates(void)
+{
+    /* Concurrent config write during `cfw_cfg_flush_now()` keeps `g_dirty` set (zero lost settings) */
+    {
+        memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+        assert(cfw_cfg_store_init() == 0);
+        cfw_cfg_mut()->sleep_min = 15U;
+        cfw_cfg_mark_dirty(1000U);
+        g_mock_flash_write_hook = hook_concurrent_ble_sleep_update;
+        assert(cfw_cfg_flush_now() == 0);
+
+        cfw_cfg_stats_t cs;
+        cfw_cfg_get_stats(&cs);
+        assert(cs.dirty == 1U); /* Must remain dirty because sleep_min changed 15 -> 25 mid-flush! */
+        assert(cfw_cfg_flush_now() == 0);
+        cfw_cfg_get_stats(&cs);
+        assert(cs.dirty == 0U);
+
+        /* Simulate cold reboot: reload from Flash -> MUST see 25, NOT stale 15! */
+        assert(cfw_cfg_store_init() == 0);
+        assert(cfw_cfg_get()->sleep_min == 25U);
+    }
+
+    printf("[PASS] Review Regression Gates (Dirty-Seq Race)\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *enc_path   = (argc > 1) ? argv[1] : "build/pro2hd/chitu_pro2_pro2hd.enc.bin";
@@ -1399,6 +1438,7 @@ int main(int argc, char **argv)
     test_charging_dock_022_parity();
     test_usb_bt_arbitration();
     test_switch_wake_helpers();
+    test_review_regression_gates();
 
     printf("=== ALL HOST SUITE TESTS PASSED (M2.5 + M3.1..M3.4 + Dual-Edition + 0.22 Parity + Dock + Arb + SW Wake) ===\n");
     return 0;
