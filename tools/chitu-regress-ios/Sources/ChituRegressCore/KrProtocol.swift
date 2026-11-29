@@ -114,7 +114,7 @@ public struct KrMacroSlotSummary: Equatable, Sendable {
 public struct KrPagedSubReassembler: Sendable {
     private let expectedCmd: UInt8
     private let expectedSub: UInt8
-    private var totalPages: UInt8?
+    public private(set) var totalPages: UInt8?
     private var pages: [UInt8: [UInt8]] = [:]
 
     public init(cmd: UInt8, sub: UInt8) {
@@ -158,7 +158,7 @@ public struct KrPagedSubReassembler: Sendable {
 public struct KrPagedSlot13Reassembler: Sendable {
     private let expectedCmd: UInt8
     private let expectedSub: UInt8
-    private var totalPages: UInt8?
+    public private(set) var totalPages: UInt8?
     private var pages: [UInt8: [UInt8]] = [:]
 
     public init(cmd: UInt8, sub: UInt8) {
@@ -334,6 +334,8 @@ public enum KrCodec {
         return pkt
     }
 
+    public static let max3AStepKeys: Int = 10
+
     public static func build3ASetMacroStep(
         macroKey: UInt8,
         triggerMethod: UInt8,
@@ -342,10 +344,17 @@ public enum KrCodec {
         gapMs: UInt16,
         keys: [UInt8],
         sn: UInt8
-    ) -> [UInt8] {
-        let clipped = Array(keys.prefix(10))
+    ) throws -> [UInt8] {
+        guard keys.count <= max3AStepKeys else {
+            throw KrProtocolError.malformedPacket(
+                "0x3A single-frame macro step supports at most \(max3AStepKeys) keys (got \(keys.count))"
+            )
+        }
+        guard stepIndex < 80 else {
+            throw KrProtocolError.malformedPacket("0x3A macro step index \(stepIndex) out of range (0..79)")
+        }
         var pkt: [UInt8] = [
-            UInt8(10 + clipped.count),
+            UInt8(10 + keys.count),
             0x3A,
             macroKey,
             triggerMethod,
@@ -355,9 +364,53 @@ public enum KrCodec {
             UInt8(gapMs >> 8),
             UInt8(gapMs & 0xFF),
         ]
-        pkt.append(contentsOf: clipped)
+        pkt.append(contentsOf: keys)
         pkt.append(sn)
         return pkt
+    }
+
+    /// Preflight gate before any destructive KR5 M3 write: rejects configurations that cannot be
+    /// losslessly read back and restored over single-frame `0x6C/10` + `0x3A`.
+    public static func validateKR5M3Restorable(
+        full6C11Entries: [KrRemapSlotEntry],
+        single6C12M3: KrRemapSlotEntry,
+        m3Macro: KrMacroSlotSummary?,
+        macroTotalPages: UInt8
+    ) throws {
+        guard let fullM3 = full6C11Entries.first(where: { $0.srcKr == KrConstants.keyM3 }) else {
+            throw KrProtocolError.unexpectedReply("M3 slot absent from 0x6C/11 full remap dump (possible truncation)")
+        }
+        guard fullM3 == single6C12M3 else {
+            throw KrProtocolError.unexpectedReply(
+                "M3 0x6C/12 reply (\(single6C12M3.groups.count) groups) truncated vs 0x6C/11 (\(fullM3.groups.count) groups)"
+            )
+        }
+        let restoreLen = build6C10Set(slot: 0x00, entry: fullM3, sn: 0x00).count
+        guard restoreLen <= 20 else {
+            throw KrProtocolError.unexpectedReply(
+                "M3 remap requires \(restoreLen)B > 20B single 0x6C/10 frame"
+            )
+        }
+        guard macroTotalPages <= 253 else {
+            throw KrProtocolError.unexpectedReply(
+                "0x79/01 macro dump reached \(macroTotalPages)/255 pages (near wire limit; possible tail truncation)"
+            )
+        }
+        if let m = m3Macro {
+            guard m.steps.count <= 80 else {
+                throw KrProtocolError.unexpectedReply("M3 macro exceeds 80 steps (\(m.steps.count))")
+            }
+            for s in m.steps {
+                guard s.index < 80 else {
+                    throw KrProtocolError.unexpectedReply("M3 macro step index \(s.index) out of range")
+                }
+                guard s.keys.count <= max3AStepKeys else {
+                    throw KrProtocolError.unexpectedReply(
+                        "M3 macro step \(s.index) has \(s.keys.count) keys > \(max3AStepKeys)-key 0x3A limit"
+                    )
+                }
+            }
+        }
     }
 
     public static func build8001SetMacroCycle(

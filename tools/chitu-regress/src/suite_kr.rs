@@ -120,6 +120,90 @@ pub fn evaluate_keytest_frame(expected_code: u8, ev: &KrTestModeKeyEvent) -> Key
     }
 }
 
+/// Final verdict for one prompted key across press + release phases in `--keytest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeytestKeyVerdict {
+    Passed,
+    FailedCrosstalk(Vec<u8>),
+    FailedTimeout { last_seen: Vec<u8> },
+    FailedReleaseTimeout,
+}
+
+/// Stateful per-key validator for `--keytest`.
+/// Any crosstalk frame observed during press OR release permanently fails the key,
+/// even if a subsequent frame shows the isolated expected key before release.
+#[derive(Debug, Clone)]
+pub struct KeytestKeyTracker {
+    expected_code: u8,
+    matched: bool,
+    released: bool,
+    crosstalk: Option<Vec<u8>>,
+    last_seen: Vec<u8>,
+}
+
+impl KeytestKeyTracker {
+    pub fn new(expected_code: u8) -> Self {
+        Self {
+            expected_code,
+            matched: false,
+            released: false,
+            crosstalk: None,
+            last_seen: Vec::new(),
+        }
+    }
+
+    pub fn on_press_frame(&mut self, ev: &KrTestModeKeyEvent) -> (KeytestFrameOutcome, bool) {
+        let outcome = evaluate_keytest_frame(self.expected_code, ev);
+        match &outcome {
+            KeytestFrameOutcome::ExactMatch => {
+                self.matched = true;
+                (outcome, true)
+            }
+            KeytestFrameOutcome::Crosstalk(keys) => {
+                if self.crosstalk.is_none() {
+                    self.crosstalk = Some(keys.clone());
+                }
+                self.last_seen = keys.clone();
+                (outcome, false)
+            }
+            KeytestFrameOutcome::WrongKey(keys) => {
+                self.last_seen = keys.clone();
+                (outcome, false)
+            }
+            KeytestFrameOutcome::Idle => (outcome, false),
+        }
+    }
+
+    pub fn on_release_frame(&mut self, ev: &KrTestModeKeyEvent) -> bool {
+        if ev.keys.is_empty() {
+            self.released = true;
+            return true;
+        }
+        if ev.keys.len() > 1 || ev.keys[0] != self.expected_code {
+            if self.crosstalk.is_none() {
+                self.crosstalk = Some(ev.keys.clone());
+            }
+        }
+        false
+    }
+
+    pub fn finish(self) -> KeytestKeyVerdict {
+        if let Some(ct) = self.crosstalk {
+            KeytestKeyVerdict::FailedCrosstalk(ct)
+        } else if !self.matched {
+            KeytestKeyVerdict::FailedTimeout {
+                last_seen: self.last_seen,
+            }
+        } else if !self.released {
+            KeytestKeyVerdict::FailedReleaseTimeout
+        } else {
+            KeytestKeyVerdict::Passed
+        }
+    }
+}
+
+pub const MAX_3A_STEP_KEYS: usize = 10;
+
 pub fn build_3a_macro_step(
     macro_key: u8,
     trigger_method: u8,
@@ -128,19 +212,69 @@ pub fn build_3a_macro_step(
     gap_ms: u16,
     keys: &[u8],
     sn: u8,
-) -> Vec<u8> {
-    let klen = keys.len().min(10);
-    let mut pkt = Vec::with_capacity(10 + klen);
-    pkt.push((10 + klen) as u8);
+) -> Result<Vec<u8>> {
+    ensure!(
+        keys.len() <= MAX_3A_STEP_KEYS,
+        "0x3A single-frame macro step supports at most {MAX_3A_STEP_KEYS} keys (got {})",
+        keys.len()
+    );
+    ensure!(step_idx < 80, "0x3A macro step index {step_idx} out of range (0..79)");
+    let mut pkt = Vec::with_capacity(10 + keys.len());
+    pkt.push((10 + keys.len()) as u8);
     pkt.push(0x3A);
     pkt.push(macro_key);
     pkt.push(trigger_method);
     pkt.push(step_idx);
     pkt.extend_from_slice(&hold_ms.to_be_bytes());
     pkt.extend_from_slice(&gap_ms.to_be_bytes());
-    pkt.extend_from_slice(&keys[..klen]);
+    pkt.extend_from_slice(keys);
     pkt.push(sn);
-    pkt
+    Ok(pkt)
+}
+
+/// Verifies before any destructive KR5 write that the controller's existing M3 remap and M3 macro
+/// were read back losslessly and can be restored without truncation over single-frame `0x6C/10` + `0x3A`.
+pub fn check_kr5_m3_restorable(
+    full_6c11_entries: &[RemapSlotEntry],
+    single_6c12_m3: &RemapSlotEntry,
+    m3_macro: Option<&KrMacroSlotSummary>,
+    macro_total_pages: u8,
+) -> Result<()> {
+    let full_m3 = full_6c11_entries
+        .iter()
+        .find(|e| e.src_kr == KR_KEY_M3)
+        .ok_or_else(|| anyhow!("M3 slot absent from 0x6C/11 full remap dump (possible truncation)"))?;
+    ensure!(
+        full_m3 == single_6c12_m3,
+        "M3 0x6C/12 single-frame reply ({} groups) truncated relative to 0x6C/11 ({} groups)",
+        single_6c12_m3.groups.len(),
+        full_m3.groups.len()
+    );
+    let restore_remap_len = build_6c_10_set(0x00, full_m3, 0x00).len();
+    ensure!(
+        restore_remap_len <= 20,
+        "M3 remap requires {restore_remap_len}B > 20B single 0x6C/10 frame"
+    );
+    ensure!(
+        macro_total_pages <= 253,
+        "0x79/01 macro dump reached {macro_total_pages}/255 pages (near protocol ceiling; possible tail truncation)"
+    );
+    if let Some(m) = m3_macro {
+        ensure!(
+            m.steps.len() <= 80,
+            "M3 macro has {} steps > 80-step limit",
+            m.steps.len()
+        );
+        for (idx, _, _, keys) in &m.steps {
+            ensure!(*idx < 80, "M3 macro step index {idx} out of range");
+            ensure!(
+                keys.len() <= MAX_3A_STEP_KEYS,
+                "M3 macro step {idx} has {} keys > {MAX_3A_STEP_KEYS}-key 0x3A single-frame limit",
+                keys.len()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn build_80_01_macro_cycle(slot: u8, macro_key: u8, cycle_ms: u32, sn: u8) -> [u8; 10] {
@@ -331,6 +465,10 @@ impl KrPagedSubReassembler {
             total_pages: None,
             pages: BTreeMap::new(),
         }
+    }
+
+    pub fn total_pages(&self) -> Option<u8> {
+        self.total_pages
     }
 
     /// Feeds one `kr` reply packet; returns `Some(reassembled_payload)` once all pages arrive.
@@ -933,6 +1071,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
 
     // KR4: 0x6C/11 8-page 20-key remap dump
     let t0 = Instant::now();
+    let mut kr4_entries: Option<Vec<RemapSlotEntry>> = None;
     let kr4_res: Result<String> = async {
         let sn = client.next_sn();
         client.send_raw(&[0x05, 0x6C, 0x11, 0x03, sn]).await?;
@@ -955,10 +1094,11 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             "expected >= 20 remap slots in 0x6C/11, got {}",
             entries.len()
         );
+        let count = entries.len();
+        kr4_entries = Some(entries);
         Ok(format!(
-            "{}B reassembled, {} remap slots parsed cleanly",
+            "{}B reassembled, {count} remap slots parsed cleanly",
             full.len(),
-            entries.len()
         ))
     }
     .await;
@@ -969,19 +1109,41 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
         rpt.record_skip("KR6", "Stick Deadzone Write+Restore", "--read-only set");
         rpt.record_skip("KR7", "Sleep Timer Write+Restore", "--read-only set");
     } else {
-        // KR5: M3 (0x03) remap write + readback + GUARANTEED restore (including any active M3 macro!)
+        // KR5: M3 (0x03) remap write + readback + GUARANTEED restore (with lossless preflight gate!)
         let t0 = Instant::now();
-        let kr5_res: Result<String> = async {
-            // 5a. Snapshot original M3 remap (`0x6C/12`) AND any active M3 macro (`0x79/01`)
+        enum Kr5Outcome {
+            Passed(String),
+            Skipped(String),
+        }
+        let kr5_res: Result<Kr5Outcome> = async {
+            let Some(ref full_entries) = kr4_entries else {
+                return Ok(Kr5Outcome::Skipped(
+                    "skipped destructive M3 write because KR4 0x6C/11 backup table was unavailable"
+                        .to_string(),
+                ));
+            };
+            // 5a. Snapshot original M3 remap (`0x6C/12`) AND active M3 macro (`0x79/01`)
             let sn0 = client.next_sn();
             let orig_raw = client
                 .transact(&[0x06, 0x6C, 0x12, 0x00, KR_KEY_M3, sn0], 0x6C, Some(0x12), Duration::from_millis(1200))
                 .await?;
             let orig = parse_6c_12_single(&orig_raw, KR_KEY_M3)?;
-            let orig_macros = query_79_01_macros(&mut client).await?;
+            let (orig_macros, orig_macro_pages) = query_79_01_macros(&mut client).await?;
             let orig_m3_macro = orig_macros
                 .into_iter()
                 .find(|m| m.macro_key == KR_KEY_M3);
+
+            // 5b. Refuse to overwrite if existing user M3 config cannot be losslessly restored!
+            if let Err(reason) = check_kr5_m3_restorable(
+                full_entries,
+                &orig,
+                orig_m3_macro.as_ref(),
+                orig_macro_pages,
+            ) {
+                return Ok(Kr5Outcome::Skipped(format!(
+                    "protected existing M3 config (no write issued): {reason}"
+                )));
+            }
 
             let test_entry = RemapSlotEntry {
                 src_kr: KR_KEY_M3,
@@ -1033,7 +1195,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
                             *gap_ms,
                             keys,
                             sn_s,
-                        );
+                        )?;
                         let _ = client
                             .transact(&spkt, 0x3A, None, Duration::from_millis(1200))
                             .await?;
@@ -1043,7 +1205,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
                     let _ = client
                         .transact(&cpkt, 0x80, Some(0x01), Duration::from_millis(1200))
                         .await?;
-                    let after_macros = query_79_01_macros(&mut client).await?;
+                    let (after_macros, _) = query_79_01_macros(&mut client).await?;
                     let restored_m3 = after_macros.into_iter().find(|x| x.macro_key == KR_KEY_M3);
                     ensure!(
                         restored_m3.as_ref() == Some(m),
@@ -1057,14 +1219,32 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
 
             write_res?;
             restore_res?;
-            Ok(format!(
+            Ok(Kr5Outcome::Passed(format!(
                 "M3 write [0xA4,0xA7] -> readback OK -> restored original ({} remap grp, {} macro steps)",
                 orig.groups.len(),
                 orig_m3_macro.as_ref().map(|m| m.steps.len()).unwrap_or(0)
-            ))
+            )))
         }
         .await;
-        record_async_check(&mut rpt, "KR5", "M3 Multi-Key Remap Write+Restore (0x6C/10,12)", t0, kr5_res);
+        match kr5_res {
+            Ok(Kr5Outcome::Passed(detail)) => rpt.record_pass(
+                "KR5",
+                "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                detail,
+                t0.elapsed().as_millis() as u64,
+            ),
+            Ok(Kr5Outcome::Skipped(detail)) => rpt.record_skip(
+                "KR5",
+                "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                detail,
+            ),
+            Err(err) => rpt.record_fail(
+                "KR5",
+                "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                format!("{err:#}"),
+                t0.elapsed().as_millis() as u64,
+            ),
+        }
 
         // KR6: Stick deadzone 0x3F/1D -> 0x3F/1E write + readback + GUARANTEED restore
         let t0 = Instant::now();
@@ -1194,7 +1374,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
     let t0 = Instant::now();
     let kr8_res: Result<String> = async {
         // 8a. Read macro table (`0x79/01`)
-        let macros = query_79_01_macros(&mut client).await?;
+        let (macros, _) = query_79_01_macros(&mut client).await?;
         let macro_summary = if macros.is_empty() {
             "0 active macros".to_string()
         } else {
@@ -1278,11 +1458,11 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
     Ok(rpt)
 }
 
-async fn query_79_01_macros(client: &mut KrClient) -> Result<Vec<KrMacroSlotSummary>> {
+async fn query_79_01_macros(client: &mut KrClient) -> Result<(Vec<KrMacroSlotSummary>, u8)> {
     let sn_m = client.next_sn();
     client.send_raw(&[0x05, 0x79, 0x01, 0x03, sn_m]).await?;
     let mut m_reasm = KrPagedSubReassembler::new(0x79, 0x01);
-    let m_deadline = Instant::now() + Duration::from_secs(4);
+    let m_deadline = Instant::now() + Duration::from_secs(8);
     let mut m_payload = None;
     while Instant::now() < m_deadline {
         let rem = m_deadline.saturating_duration_since(Instant::now());
@@ -1294,7 +1474,8 @@ async fn query_79_01_macros(client: &mut KrClient) -> Result<Vec<KrMacroSlotSumm
         }
     }
     let m_bytes = m_payload.ok_or_else(|| anyhow!("incomplete 0x79/01 macro dump"))?;
-    parse_79_01_macros(&m_bytes)
+    let total_pages = m_reasm.total_pages().unwrap_or(1);
+    Ok((parse_79_01_macros(&m_bytes)?, total_pages))
 }
 
 async fn run_interactive_kr_keytest(client: &mut KrClient, timeout_secs: u64) -> Result<String> {
@@ -1336,40 +1517,40 @@ async fn run_interactive_kr_keytest(client: &mut KrClient, timeout_secs: u64) ->
                 kr_key_name(expected_code)
             );
             let dl = Instant::now() + Duration::from_secs(wait_secs);
-            let mut matched = false;
-            let mut crosstalk_seen: Option<Vec<u8>> = None;
-            let mut last_seen: Vec<u8> = Vec::new();
+            let mut tracker = KeytestKeyTracker::new(expected_code);
+            let mut last_logged: Vec<u8> = Vec::new();
+            let mut ready_for_release = false;
 
             while Instant::now() < dl {
                 let rem = dl.saturating_duration_since(Instant::now());
                 if let Some(pkt) = client.recv_one(rem.min(Duration::from_millis(250))).await? {
                     if pkt.len() >= 17 && pkt[1] == 0x07 {
                         let ev = parse_07_test_pkt(&pkt)?;
-                        match evaluate_keytest_frame(expected_code, &ev) {
+                        let (outcome, matched_now) = tracker.on_press_frame(&ev);
+                        match outcome {
                             KeytestFrameOutcome::ExactMatch => {
-                                matched = true;
                                 println!("    -> Press OK: exact {:?}", ev.key_names());
+                                ready_for_release = matched_now;
                                 break;
                             }
                             KeytestFrameOutcome::Crosstalk(keys) => {
-                                if keys != last_seen {
+                                if keys != last_logged {
                                     println!(
                                         "    !! CROSSTALK: saw {:?} (expected ONLY {})",
                                         ev.key_names(),
                                         kr_key_name(expected_code)
                                     );
-                                    last_seen = keys.clone();
+                                    last_logged = keys;
                                 }
-                                crosstalk_seen = Some(keys);
                             }
                             KeytestFrameOutcome::WrongKey(keys) => {
-                                if keys != last_seen {
+                                if keys != last_logged {
                                     println!(
                                         "    .. saw {:?} (waiting for ONLY {})",
                                         ev.key_names(),
                                         kr_key_name(expected_code)
                                     );
-                                    last_seen = keys;
+                                    last_logged = keys;
                                 }
                             }
                             KeytestFrameOutcome::Idle => {}
@@ -1378,36 +1559,37 @@ async fn run_interactive_kr_keytest(client: &mut KrClient, timeout_secs: u64) ->
                 }
             }
 
-            if !matched {
-                if let Some(ct) = crosstalk_seen {
-                    mismatches.push(format!("{label}(crosstalk={ct:02X?})"));
-                } else {
-                    mismatches.push(format!("{label}(last={last_seen:02X?})"));
-                }
-                continue;
-            }
-
-            // Require a verified clean release so stuck keys or crosstalk on release are caught
-            let rel_dl = Instant::now() + Duration::from_secs(wait_secs.min(5));
-            let mut released = false;
-            while Instant::now() < rel_dl {
-                let rem = rel_dl.saturating_duration_since(Instant::now());
-                if let Some(pkt) = client.recv_one(rem.min(Duration::from_millis(150))).await? {
-                    if pkt.len() >= 17 && pkt[1] == 0x07 {
-                        let ev = parse_07_test_pkt(&pkt)?;
-                        if ev.keys.is_empty() {
-                            released = true;
-                            break;
+            if ready_for_release {
+                // Require a verified clean release so stuck keys or crosstalk on release are caught
+                let rel_dl = Instant::now() + Duration::from_secs(wait_secs.min(5));
+                while Instant::now() < rel_dl {
+                    let rem = rel_dl.saturating_duration_since(Instant::now());
+                    if let Some(pkt) = client.recv_one(rem.min(Duration::from_millis(150))).await? {
+                        if pkt.len() >= 17 && pkt[1] == 0x07 {
+                            let ev = parse_07_test_pkt(&pkt)?;
+                            if tracker.on_release_frame(&ev) {
+                                break;
+                            }
                         }
                     }
                 }
             }
 
-            if released {
-                passed += 1;
-            } else {
-                println!("    !! Release TIMEOUT for {label} (key still held/stuck)");
-                mismatches.push(format!("{label}(release-timeout)"));
+            match tracker.finish() {
+                KeytestKeyVerdict::Passed => {
+                    passed += 1;
+                }
+                KeytestKeyVerdict::FailedCrosstalk(ct) => {
+                    println!("    !! FAIL (crosstalk observed for {label}: {ct:02X?})");
+                    mismatches.push(format!("{label}(crosstalk={ct:02X?})"));
+                }
+                KeytestKeyVerdict::FailedTimeout { last_seen } => {
+                    mismatches.push(format!("{label}(last={last_seen:02X?})"));
+                }
+                KeytestKeyVerdict::FailedReleaseTimeout => {
+                    println!("    !! Release TIMEOUT for {label} (key still held/stuck)");
+                    mismatches.push(format!("{label}(release-timeout)"));
+                }
             }
         }
 
@@ -1651,9 +1833,97 @@ mod tests {
 
     #[test]
     fn build_3a_and_80_01_macro_restore_packets() {
-        let step = build_3a_macro_step(KR_KEY_M3, 1, 0, 200, 600, &[0xAD], 0x42);
+        let step = build_3a_macro_step(KR_KEY_M3, 1, 0, 200, 600, &[0xAD], 0x42).unwrap();
         assert_eq!(step, vec![11, 0x3A, 0x03, 0x01, 0x00, 0x00, 0xC8, 0x02, 0x58, 0xAD, 0x42]);
+        // Reject >10-key step instead of silently truncating
+        let too_many = [0xA0u8; 12];
+        assert!(build_3a_macro_step(KR_KEY_M3, 1, 0, 100, 50, &too_many, 0x42).is_err());
+
         let cyc = build_80_01_macro_cycle(0x03, KR_KEY_M3, 800, 0x43);
         assert_eq!(cyc, [0x0A, 0x80, 0x01, 0x03, 0x03, 0x00, 0x00, 0x03, 0x20, 0x43]);
+    }
+
+    #[test]
+    fn kr5_preflight_blocks_lossy_complex_remaps_and_12key_macros() {
+        let full_3x3 = vec![RemapSlotEntry {
+            src_kr: KR_KEY_M3,
+            groups: vec![
+                (0x00, vec![0xA0, 0xA1, 0xA2]),
+                (0x01, vec![0x01, 0x02, 0x03]),
+                (0x02, vec![0x04, 0x05, 0x06]),
+            ],
+        }];
+        let trunc_2x3 = RemapSlotEntry {
+            src_kr: KR_KEY_M3,
+            groups: vec![
+                (0x00, vec![0xA0, 0xA1, 0xA2]),
+                (0x01, vec![0x01, 0x02, 0x03]),
+            ],
+        };
+        // Truncated 0x6C/12 vs full 0x6C/11 -> MUST reject before write!
+        assert!(check_kr5_m3_restorable(&full_3x3, &trunc_2x3, None, 1).is_err());
+        // Even if equal, 3x3 = 22B > 20B 0x6C/10 frame -> MUST reject before write!
+        assert!(check_kr5_m3_restorable(&full_3x3, &full_3x3[0], None, 1).is_err());
+
+        // 12-key macro step -> MUST reject before write!
+        let empty_m3 = vec![RemapSlotEntry {
+            src_kr: KR_KEY_M3,
+            groups: vec![],
+        }];
+        let macro_12k = KrMacroSlotSummary {
+            macro_key: KR_KEY_M3,
+            trigger_method: 1,
+            cycle_ms: 800,
+            steps: vec![(0, 100, 50, vec![0xA0; 12])],
+        };
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_12k), 2).is_err());
+        // 255-page macro stream (at protocol ceiling) -> MUST reject before write!
+        let macro_ok = KrMacroSlotSummary {
+            macro_key: KR_KEY_M3,
+            trigger_method: 1,
+            cycle_ms: 800,
+            steps: vec![(0, 200, 600, vec![0xAD])],
+        };
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 255).is_err());
+        // Normal 122-page (3x80 single-key) macro + empty M3 remap -> PASSES preflight cleanly!
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 122).is_ok());
+    }
+
+    #[test]
+    fn keytest_tracker_fails_transient_crosstalk_even_after_exact_match() {
+        let make_ev = |mask: u8| {
+            let mut pkt = [0u8; 17];
+            pkt[0] = 0x11;
+            pkt[1] = 0x07;
+            pkt[2] = 0x80;
+            pkt[3] = 0x80;
+            pkt[4] = 0x80;
+            pkt[5] = 0x80;
+            pkt[6] = mask;
+            parse_07_test_pkt(&pkt).unwrap()
+        };
+
+        // Transient crosstalk `A+B -> A -> idle` MUST FAIL (exact P2 #7 repro)
+        let mut tr = KeytestKeyTracker::new(0xA0);
+        let (_, ready) = tr.on_press_frame(&make_ev(0x03)); // A+B
+        assert!(!ready);
+        let (_, ready) = tr.on_press_frame(&make_ev(0x01)); // A only
+        assert!(ready);
+        assert!(tr.on_release_frame(&make_ev(0x00))); // idle
+        assert_eq!(tr.finish(), KeytestKeyVerdict::FailedCrosstalk(vec![0xA0, 0xA1]));
+
+        // Release-phase crosstalk `A -> A+B -> idle` MUST ALSO FAIL
+        let mut tr2 = KeytestKeyTracker::new(0xA0);
+        assert!(tr2.on_press_frame(&make_ev(0x01)).1);
+        assert!(!tr2.on_release_frame(&make_ev(0x03))); // A+B during release
+        assert!(tr2.on_release_frame(&make_ev(0x00)));
+        assert_eq!(tr2.finish(), KeytestKeyVerdict::FailedCrosstalk(vec![0xA0, 0xA1]));
+
+        // Clean `idle -> A -> idle` MUST PASS
+        let mut tr3 = KeytestKeyTracker::new(0xA0);
+        assert!(!tr3.on_press_frame(&make_ev(0x00)).1);
+        assert!(tr3.on_press_frame(&make_ev(0x01)).1);
+        assert!(tr3.on_release_frame(&make_ev(0x00)));
+        assert_eq!(tr3.finish(), KeytestKeyVerdict::Passed);
     }
 }

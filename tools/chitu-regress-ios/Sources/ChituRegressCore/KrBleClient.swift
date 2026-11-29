@@ -218,6 +218,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
 
         // KR4: 0x6C/11 8-page 20-key remap dump
+        var kr4Entries: [KrRemapSlotEntry]?
         await runAsyncCheck(&rpt, id: "KR4", title: "20-Key Remap Table Dump (0x6C/11)") {
             self.queue.sync { self.rxQueue.removeAll() }
             try self.sendRaw([0x05, 0x6C, 0x11, 0x03, self.nextSN()])
@@ -238,6 +239,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
             guard entries.count >= 20 else {
                 throw KrProtocolError.unexpectedReply("expected >=20 remap slots, got \(entries.count)")
             }
+            kr4Entries = entries
             return "\(payload.count)B reassembled, \(entries.count) remap slots parsed cleanly"
         }
 
@@ -246,12 +248,37 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
             rpt.recordSkip(id: "KR6", title: "Stick Deadzone Write+Restore (0x3F/1D,1E)", detail: "Read-Only mode enabled")
             rpt.recordSkip(id: "KR7", title: "Sleep Timer Write+Restore (0x33/01,32/01)", detail: "Read-Only mode enabled")
         } else {
-            // KR5: M3 write + readback + guaranteed restore (including any active M3 macro!)
-            await runAsyncCheck(&rpt, id: "KR5", title: "M3 Multi-Key Remap Write+Restore (0x6C/10,12)") {
+            // KR5: M3 write + readback + guaranteed restore (with lossless preflight gate!)
+            let kr5Start = Date()
+            do {
+                guard let fullEntries = kr4Entries else {
+                    rpt.recordSkip(
+                        id: "KR5",
+                        title: "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                        detail: "Skipped destructive M3 write because KR4 0x6C/11 backup table was unavailable"
+                    )
+                    throw CancellationError()
+                }
                 let origRaw = try await self.transact([0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, self.nextSN()], expectCmd: 0x6C, expectSub: 0x12)
                 let orig = try KrCodec.parse6C12Single(origRaw, expectedSrc: KrConstants.keyM3)
-                let origMacros = try await self.query7901Macros()
+                let (origMacros, origMacroPages) = try await self.query7901Macros()
                 let origM3Macro = origMacros.first(where: { $0.macroKey == KrConstants.keyM3 })
+
+                do {
+                    try KrCodec.validateKR5M3Restorable(
+                        full6C11Entries: fullEntries,
+                        single6C12M3: orig,
+                        m3Macro: origM3Macro,
+                        macroTotalPages: origMacroPages
+                    )
+                } catch {
+                    rpt.recordSkip(
+                        id: "KR5",
+                        title: "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                        detail: "Protected existing M3 config (no write issued): \(error.localizedDescription)"
+                    )
+                    throw CancellationError()
+                }
 
                 let testEntry = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [KrRemapGroup(groupType: 0x00, codes: [0xA4, 0xA7])])
                 var writeError: Error?
@@ -270,7 +297,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 let vr = try KrCodec.parse6C12Single(vrRaw, expectedSrc: KrConstants.keyM3)
                 if let m = origM3Macro {
                     for s in m.steps {
-                        let pkt = KrCodec.build3ASetMacroStep(
+                        let pkt = try KrCodec.build3ASetMacroStep(
                             macroKey: KrConstants.keyM3,
                             triggerMethod: m.triggerMethod,
                             stepIndex: s.index,
@@ -288,7 +315,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                         sn: self.nextSN()
                     )
                     _ = try await self.transact(cpkt, expectCmd: 0x80, expectSub: 0x01)
-                    let afterMacros = try await self.query7901Macros()
+                    let (afterMacros, _) = try await self.query7901Macros()
                     guard afterMacros.first(where: { $0.macroKey == KrConstants.keyM3 }) == m else {
                         throw KrProtocolError.unexpectedReply("failed to restore original M3 macro")
                     }
@@ -297,7 +324,23 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 guard vr == orig else {
                     throw KrProtocolError.unexpectedReply("failed to restore original M3 remap")
                 }
-                return "M3 write [0xA4,0xA7] -> readback OK -> restored (\(orig.groups.count) remap grp, \(origM3Macro?.steps.count ?? 0) macro steps)"
+                let ms = UInt64(max(0, Date().timeIntervalSince(kr5Start) * 1000.0))
+                rpt.recordPass(
+                    id: "KR5",
+                    title: "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                    detail: "M3 write [0xA4,0xA7] -> readback OK -> restored (\(orig.groups.count) remap grp, \(origM3Macro?.steps.count ?? 0) macro steps)",
+                    durationMs: ms
+                )
+            } catch is CancellationError {
+                // Already recorded as SKIP cleanly above
+            } catch {
+                let ms = UInt64(max(0, Date().timeIntervalSince(kr5Start) * 1000.0))
+                rpt.recordFail(
+                    id: "KR5",
+                    title: "M3 Multi-Key Remap Write+Restore (0x6C/10,12)",
+                    detail: error.localizedDescription,
+                    durationMs: ms
+                )
             }
 
             // KR6: Stick deadzone write + readback + guaranteed restore
@@ -366,7 +409,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
 
         // KR9: Macro Readback (0x79/01) & Key Test Mode Telemetry (0x01/02 -> 0x07 -> 0x01/04)
         await runAsyncCheck(&rpt, id: "KR9", title: "Macro Readback (0x79/01) & Key Test Telemetry (0x07)") {
-            let macros = try await self.query7901Macros()
+            let (macros, _) = try await self.query7901Macros()
             let macroDesc = macros.isEmpty
                 ? "0 active macros"
                 : macros.map { "\(KrCodec.keyName($0.macroKey)):\($0.steps.count)steps" }.joined(separator: ",")
@@ -411,11 +454,11 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
 
     // MARK: - Internal Async Bridges
 
-    private func query7901Macros() async throws -> [KrMacroSlotSummary] {
+    private func query7901Macros() async throws -> ([KrMacroSlotSummary], UInt8) {
         self.queue.sync { self.rxQueue.removeAll() }
         try self.sendRaw([0x05, 0x79, 0x01, 0x03, self.nextSN()])
         var reasm = KrPagedSubReassembler(cmd: 0x79, sub: 0x01)
-        let deadline = Date().addingTimeInterval(4.0)
+        let deadline = Date().addingTimeInterval(8.0)
         var payload: [UInt8]?
         while Date() < deadline {
             let remMs = max(50, UInt64(deadline.timeIntervalSinceNow * 1000.0))
@@ -427,7 +470,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
         guard let bytes = payload else {
             throw KrProtocolError.incompleteStream("incomplete 0x79/01 macro dump")
         }
-        return try KrCodec.parse7901Macros(bytes)
+        return (try KrCodec.parse7901Macros(bytes), reasm.totalPages ?? 1)
     }
 
     private func waitPoweredOn(timeoutSeconds: Double) async throws {

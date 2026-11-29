@@ -189,7 +189,7 @@ struct ChituRegressCoreTests {
         #expect(parsed[0].steps[0].keys == [0xAD])
         #expect(parsed[0].steps[4].keys == [0xA0])
 
-        let stepPkt = KrCodec.build3ASetMacroStep(
+        let stepPkt = try KrCodec.build3ASetMacroStep(
             macroKey: KrConstants.keyM3,
             triggerMethod: 1,
             stepIndex: 0,
@@ -199,8 +199,51 @@ struct ChituRegressCoreTests {
             sn: 0x42
         )
         #expect(stepPkt == [11, 0x3A, 0x03, 0x01, 0x00, 0x00, 0xC8, 0x02, 0x58, 0xAD, 0x42])
+        // Reject >10-key step instead of silently truncating
+        #expect(throws: KrProtocolError.self) {
+            _ = try KrCodec.build3ASetMacroStep(
+                macroKey: KrConstants.keyM3,
+                triggerMethod: 1,
+                stepIndex: 0,
+                holdMs: 100,
+                gapMs: 50,
+                keys: Array(repeating: 0xA0, count: 12),
+                sn: 0x42
+            )
+        }
         let cycPkt = KrCodec.build8001SetMacroCycle(slot: 0x03, macroKey: KrConstants.keyM3, cycleMs: 800, sn: 0x43)
         #expect(cycPkt == [0x0A, 0x80, 0x01, 0x03, 0x03, 0x00, 0x00, 0x03, 0x20, 0x43])
+
+        // KR5 lossless preflight gate: reject truncated 3x3 remap, >10-key macro, or 255-page ceiling
+        let full3x3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [
+            KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2]),
+            KrRemapGroup(groupType: 0x01, codes: [0x01, 0x02, 0x03]),
+            KrRemapGroup(groupType: 0x02, codes: [0x04, 0x05, 0x06]),
+        ])
+        let trunc2x3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [
+            KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2]),
+            KrRemapGroup(groupType: 0x01, codes: [0x01, 0x02, 0x03]),
+        ])
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: trunc2x3, m3Macro: nil, macroTotalPages: 1)
+        }
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: full3x3, m3Macro: nil, macroTotalPages: 1)
+        }
+        let emptyM3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [])
+        let macro12k = KrMacroSlotSummary(
+            macroKey: KrConstants.keyM3,
+            triggerMethod: 1,
+            cycleMs: 800,
+            steps: [KrMacroStep(index: 0, holdMs: 100, gapMs: 50, keys: Array(repeating: 0xA0, count: 12))]
+        )
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: macro12k, macroTotalPages: 2)
+        }
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 255)
+        }
+        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 122)
     }
 
     @Test func stickSweepTrackerFull360() {
