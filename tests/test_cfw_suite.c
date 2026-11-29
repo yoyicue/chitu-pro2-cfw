@@ -308,9 +308,19 @@ static void test_m31_input_and_kr_protocol(void)
     assert(reasm[97 + 4] == 5U && reasm[97 + 5] == 95U && reasm[97 + 11] == 3U);
     assert(reasm[131] == 20U && reasm[133] == 50U && reasm[135] == 80U);
 
-    /* Step 2a: 0x79/01 empty macro stream -> 1-page {0x00} (len <= 7 -> App result = 0) */
+    /* Step 2a: 0x79/01 default macro stream -> factory 5-step M3 Switch sleep macro (42B across 3 pages) */
     g_cap_cnt = 0U;
     uint8_t q79[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0x0AU };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, 5U);
+    assert(g_cap_cnt == 3U && g_cap_pkts[0].data[3] == 3U
+           && g_cap_pkts[0].data[5] == KR_KEY_M3
+           && g_cap_pkts[0].data[6] == 1U
+           && g_cap_pkts[0].data[11] == 5U);
+
+    /* Clearing M3 via 0x2E (0xFF) -> 0x79/01 empty 1-page {0x00} (len <= 7 -> App result = 0) */
+    uint8_t clr_m3[7] = { 0x07U, 0x2EU, 0x00U, 0x00U, KR_KEY_M3, 0xFFU, 0x0BU };
+    bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, clr_m3, sizeof(clr_m3));
+    g_cap_cnt = 0U;
     bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79, 5U);
     assert(g_cap_cnt == 1U && g_cap_pkts[0].len == 7U && g_cap_pkts[0].data[5] == 0x00U);
 
@@ -1399,6 +1409,76 @@ static void hook_concurrent_ble_sleep_update(void)
 
 static void test_review_regression_gates(void)
 {
+    /* Factory default M3 explicit remap (`0x6C/10` -> X) overrides default sleep macro immediately */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        uint8_t map_m3_x[10] = { 10U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 1U, 0U, 1U, KR_KEY_X, 0x31U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, map_m3_x, sizeof(map_m3_x));
+        assert(cfw_cfg_get()->macro[2].enabled == 0U);
+
+        gp_state_t raw, out;
+        memset(&raw, 0, sizeof(raw));
+        raw.dpad = 8U;
+        raw.buttons = GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 100U);
+        assert((out.buttons & GP_BTN_X) != 0U && (out.buttons & GP_BTN_HOME) == 0U);
+        raw.buttons = 0U;
+        cfw_input_engine_tick(&raw, &out, 200U);
+        assert((out.buttons & GP_BTN_HOME) == 0U);
+    }
+
+    /* `CFG + M` toggles M3 to Loop-Toggle (0); holding M3 3.0s enters recording WITHOUT firing HOME */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+        gp_state_t raw, out;
+        memset(&raw, 0, sizeof(raw));
+        raw.dpad = 8U;
+
+        raw.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw, &out, 100U);
+        raw.buttons = GP_BTN_CFG | GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 120U);
+        assert(cfw_cfg_get()->macro[2].trigger_method == 0U);
+        raw.buttons = 0U;
+        cfw_input_engine_tick(&raw, &out, 160U);
+
+        /* Hold M3 3.0s -> must NOT emit HOME on frame 0, must enter on-controller record at 3.0s */
+        raw.buttons = GP_BTN_M3;
+        cfw_input_engine_tick(&raw, &out, 200U);
+        assert(out.buttons == 0U);
+        cfw_input_engine_tick(&raw, &out, 1200U);
+        assert(out.buttons == 0U);
+        cfw_input_engine_tick(&raw, &out, 3210U);
+        cfw_input_status_t ist;
+        cfw_input_get_status(&ist);
+        assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL && out.buttons == 0U);
+    }
+
+    /* Macro readback stack bounds guard: cfw_macro_mask_to_keys honors max_keys strictly */
+    {
+        struct {
+            uint8_t guard_lo[4];
+            uint8_t buf[10];
+            uint8_t guard_hi[4];
+        } box;
+        memset(&box, 0xA5, sizeof(box));
+        uint32_t full_mask = 0x00003FFFU
+                           | (0x01U << CFW_MMASK_DP_SHIFT)
+                           | (0x01U << CFW_MMASK_LS_SHIFT)
+                           | (0x01U << CFW_MMASK_RS_SHIFT);
+        uint8_t kcnt = cfw_macro_mask_to_keys(full_mask, box.buf, (uint8_t)sizeof(box.buf));
+        assert(kcnt == 10U);
+        for (uint32_t i = 0U; i < 4U; i++) {
+            assert(box.guard_lo[i] == 0xA5U && box.guard_hi[i] == 0xA5U);
+        }
+    }
+
     /* Concurrent config write during `cfw_cfg_flush_now()` keeps `g_dirty` set (zero lost settings) */
     {
         memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));

@@ -65,6 +65,6 @@ void cfw_input_get_status(cfw_input_status_t *out);
 
 /* Canonical 30-bit macro mask <-> Mobapad `kr` key code array helpers */
 uint32_t cfw_macro_keys_to_mask(const uint8_t *kr_keys, uint8_t cnt);
-uint8_t  cfw_macro_mask_to_keys(uint32_t mask, uint8_t out_keys[12]);
+uint8_t  cfw_macro_mask_to_keys(uint32_t mask, uint8_t *out_keys, uint8_t max_keys);
 
 #endif /* __CFW_INPUT_ENGINE_H__ */

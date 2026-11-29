@@ -225,13 +225,25 @@ static void populate_defaults(cfw_cfg_t *c, int keep_cal)
         c->turbo[i].rate_hz = 8U;
     }
 
-    /* Macro slots (M1=0x01, M2=0x02, M3=0x03) */
-    c->macro[0].macro_kr = KR_KEY_M1;
+    /* Macro slots (M1=0x01, M2=0x02, M3=0x03; default 800 ms loop interval) */
+    c->macro[0].macro_kr       = KR_KEY_M1;
     c->macro[0].trigger_method = 1U;
-    c->macro[1].macro_kr = KR_KEY_M2;
+    c->macro[0].cycle_ms       = 800U;
+    c->macro[1].macro_kr       = KR_KEY_M2;
     c->macro[1].trigger_method = 1U;
-    c->macro[2].macro_kr = KR_KEY_M3;
-    c->macro[2].trigger_method = 1U;
+    c->macro[1].cycle_ms       = 800U;
+    c->macro[2].macro_kr       = KR_KEY_M3;
+    c->macro[2].trigger_method = 1U; /* Press to trigger once (Play-to-End) */
+    c->macro[2].cycle_ms       = 800U;
+    /* Factory default M (M3) 5-step Switch one-key sleep macro:
+     * HOME(200/600) -> DOWN(200/100) -> DOWN(200/100) -> RIGHT(200/100) -> A(200/100) */
+    c->macro[2].enabled        = 1U;
+    c->macro[2].step_count     = 5U;
+    c->macro[2].steps[0] = (cfw_macro_step_t){ GP_BTN_HOME,                      200U, 600U };
+    c->macro[2].steps[1] = (cfw_macro_step_t){ 0x02U << CFW_MMASK_DP_SHIFT,      200U, 100U };
+    c->macro[2].steps[2] = (cfw_macro_step_t){ 0x02U << CFW_MMASK_DP_SHIFT,      200U, 100U };
+    c->macro[2].steps[3] = (cfw_macro_step_t){ 0x08U << CFW_MMASK_DP_SHIFT,      200U, 100U };
+    c->macro[2].steps[4] = (cfw_macro_step_t){ GP_BTN_A,                         200U, 100U };
 }
 
 int cfw_cfg_store_init(void)

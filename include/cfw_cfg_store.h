@@ -32,6 +32,16 @@
 #define CFW_LOGO_COLOR_SLOTS     5U
 #define CFW_STRIP_LED_SLOTS      15U
 
+/* Canonical 30-bit macro step key_mask layout shared by cfg store & input engine:
+ *   bits  0..13 : GP_BTN_A .. GP_BTN_CAPTURE
+ *   bits 14..17 : D-Pad  U(0x01), D(0x02), L(0x04), R(0x08)
+ *   bits 18..21 : LStick U(0x01), D(0x02), L(0x04), R(0x08)
+ *   bits 22..25 : RStick U(0x01), D(0x02), L(0x04), R(0x08) */
+#define CFW_MMASK_BTN_ALL        0x00003FFFU
+#define CFW_MMASK_DP_SHIFT       14U
+#define CFW_MMASK_LS_SHIFT       18U
+#define CFW_MMASK_RS_SHIFT       22U
+
 /* Mobapad `kr` 1-byte Key IDs (Mobapad App 2.9.0+ wire format) */
 enum cfw_kr_key_id {
     KR_KEY_NONE    = 0x00U,

@@ -11,16 +11,11 @@
 extern void *memcpy(void *dst, const void *src, size_t n);
 extern void *memset(void *s, int c, size_t n);
 
-/* Canonical 30-bit macro bitmask layout:
- *   bits  0..13 : GP_BTN_A .. GP_BTN_CAPTURE
- *   bits 14..17 : D-Pad U(14), D(15), L(16), R(17)
- *   bits 18..21 : L-Stick U(18), D(19), L(20), R(21)
- *   bits 22..25 : R-Stick U(22), D(23), L(24), R(25)
- */
-#define MMASK_BTN_ALL   0x00003FFFU
-#define MMASK_DP_SHIFT  14U
-#define MMASK_LS_SHIFT  18U
-#define MMASK_RS_SHIFT  22U
+/* Canonical 30-bit macro bitmask aliases (defined in cfw_cfg_store.h) */
+#define MMASK_BTN_ALL   CFW_MMASK_BTN_ALL
+#define MMASK_DP_SHIFT  CFW_MMASK_DP_SHIFT
+#define MMASK_LS_SHIFT  CFW_MMASK_LS_SHIFT
+#define MMASK_RS_SHIFT  CFW_MMASK_RS_SHIFT
 
 #define STICK_MACRO_THRESH   18000  /* ~55% deflection for macro stick 8-way capture */
 #define STICK_COMBO_HI       21000  /* ~64% deflection to trigger CFG+Stick step */
@@ -60,6 +55,8 @@ static uint8_t              g_cfg_ls_y_latch;
 static uint8_t              g_m3_hold_active;
 static uint8_t              g_m3_hold_aborted;
 static uint8_t              g_m3_rec_triggered;
+static uint8_t              g_m3_short_release;
+static uint8_t              g_m3_cancel_consumed;
 static uint32_t             g_m3_down_ms;
 
 /* Curve & motion toggle latches */
@@ -221,8 +218,11 @@ uint32_t cfw_macro_keys_to_mask(const uint8_t *kr_keys, uint8_t cnt)
     return mask;
 }
 
-uint8_t cfw_macro_mask_to_keys(uint32_t mask, uint8_t out_keys[12])
+uint8_t cfw_macro_mask_to_keys(uint32_t mask, uint8_t *out_keys, uint8_t max_keys)
 {
+    if (out_keys == NULL || max_keys == 0U) {
+        return 0U;
+    }
     static const struct { uint32_t bit; uint8_t kr; } bmap[] = {
         { GP_BTN_A, KR_KEY_A },       { GP_BTN_B, KR_KEY_B },
         { GP_BTN_X, KR_KEY_X },       { GP_BTN_Y, KR_KEY_Y },
@@ -233,17 +233,17 @@ uint8_t cfw_macro_mask_to_keys(uint32_t mask, uint8_t out_keys[12])
         { GP_BTN_CAPTURE, KR_KEY_CAPTURE }, { GP_BTN_HOME, KR_KEY_HOME },
     };
     uint8_t n = 0U;
-    for (uint32_t i = 0U; i < (sizeof(bmap) / sizeof(bmap[0])) && n < 12U; i++) {
+    for (uint32_t i = 0U; i < (sizeof(bmap) / sizeof(bmap[0])) && n < max_keys; i++) {
         if (mask & bmap[i].bit) {
             out_keys[n++] = bmap[i].kr;
         }
     }
     uint8_t dp = udlr_to_kr_dir((uint8_t)((mask >> MMASK_DP_SHIFT) & 0x0FU), 0xD0U);
-    if (dp != 0U && n < 12U) out_keys[n++] = dp;
+    if (dp != 0U && n < max_keys) out_keys[n++] = dp;
     uint8_t ls = udlr_to_kr_dir((uint8_t)((mask >> MMASK_LS_SHIFT) & 0x0FU), 0xE0U);
-    if (ls != 0U && n < 12U) out_keys[n++] = ls;
+    if (ls != 0U && n < max_keys) out_keys[n++] = ls;
     uint8_t rs = udlr_to_kr_dir((uint8_t)((mask >> MMASK_RS_SHIFT) & 0x0FU), 0xF0U);
-    if (rs != 0U && n < 12U) out_keys[n++] = rs;
+    if (rs != 0U && n < max_keys) out_keys[n++] = rs;
     return n;
 }
 
@@ -398,7 +398,7 @@ static void push_ble_macro_step(uint8_t idx, const cfw_macro_step_t *st)
     dst->step_idx = idx;
     dst->hold_ms  = st->hold_ms;
     dst->gap_ms   = st->gap_ms;
-    dst->key_cnt  = cfw_macro_mask_to_keys(st->key_mask, dst->keys);
+    dst->key_cnt  = cfw_macro_mask_to_keys(st->key_mask, dst->keys, (uint8_t)sizeof(dst->keys));
     g_ble_q_head  = next;
 }
 
@@ -583,12 +583,14 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
     cfw_cfg_t *cfg = cfw_cfg_mut();
 
     /* Hold front M (M3) alone for 3.0s -> start On-Controller Macro Recording */
+    g_m3_short_release = 0U;
     if ((raw_btns & GP_BTN_M3) != 0U && (raw_btns & GP_BTN_CFG) == 0U) {
         if (!g_m3_hold_active) {
-            g_m3_hold_active   = 1U;
-            g_m3_hold_aborted  = 0U;
-            g_m3_rec_triggered = 0U;
-            g_m3_down_ms       = now_ms;
+            g_m3_hold_active     = 1U;
+            g_m3_hold_aborted    = 0U;
+            g_m3_rec_triggered   = 0U;
+            g_m3_cancel_consumed = 0U;
+            g_m3_down_ms         = now_ms;
         }
         if ((raw_btns & ~GP_BTN_M3) != 0U || raw_udlr != 0U
             || raw_in->lx < -12000 || raw_in->lx > 12000 || raw_in->ly < -12000 || raw_in->ly > 12000
@@ -603,9 +605,14 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
             return;
         }
     } else {
-        g_m3_hold_active   = 0U;
-        g_m3_hold_aborted  = 0U;
-        g_m3_rec_triggered = 0U;
+        if (g_m3_hold_active && !g_m3_rec_triggered && !g_m3_cancel_consumed
+            && (uint32_t)(now_ms - g_m3_down_ms) < 800U) {
+            g_m3_short_release = 1U;
+        }
+        g_m3_hold_active     = 0U;
+        g_m3_hold_aborted    = 0U;
+        g_m3_rec_triggered   = 0U;
+        g_m3_cancel_consumed = 0U;
     }
 
     int cfg_now = ((raw_btns & GP_BTN_CFG) != 0U) ? 1 : 0;
@@ -737,6 +744,8 @@ void cfw_input_engine_reset_state(void)
     g_m3_hold_active      = 0U;
     g_m3_hold_aborted     = 0U;
     g_m3_rec_triggered    = 0U;
+    g_m3_short_release    = 0U;
+    g_m3_cancel_consumed  = 0U;
     g_turbo_firing_now    = 0U;
     g_turbo_rate_now      = 8U;
     g_motion_latched      = 0U;
@@ -964,8 +973,21 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         }
 
         if (ms->trigger_method == 0U) {
-            /* Loop-Toggle */
-            if (m_rise) {
+            /* Loop-Toggle: M1/M2 trigger immediately on press; M3 triggers on short-press
+             * release (<800ms) so holding M3 3s/6s for macro record/clear never starts the loop. */
+            if (m == 2U) {
+                if (m_rise && rt->active) {
+                    rt->active           = 0U;
+                    rt->looping          = 0U;
+                    g_m3_cancel_consumed = 1U;
+                } else if (g_m3_short_release && !rt->active) {
+                    rt->active         = 1U;
+                    rt->looping        = 1U;
+                    rt->in_gap         = 0U;
+                    rt->step_idx       = 0U;
+                    rt->phase_start_ms = now_ms;
+                }
+            } else if (m_rise) {
                 if (rt->active) {
                     rt->active  = 0U;
                     rt->looping = 0U;
@@ -990,9 +1012,20 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
                 rt->looping = 0U;
             }
         } else {
-            /* Play-to-End */
+            /* Play-to-End: M1/M2 trigger immediately on press; M3 triggers on short-press
+             * release (<800ms) so holding M3 3s/6s for macro record/clear never fires it. */
             rt->looping = 0U;
-            if (m_rise) {
+            if (m == 2U) {
+                if (m_rise && rt->active) {
+                    rt->active           = 0U;
+                    g_m3_cancel_consumed = 1U;
+                } else if (g_m3_short_release && !rt->active) {
+                    rt->active         = 1U;
+                    rt->in_gap         = 0U;
+                    rt->step_idx       = 0U;
+                    rt->phase_start_ms = now_ms;
+                }
+            } else if (m_rise) {
                 if (rt->active) {
                     rt->active = 0U;
                 } else {

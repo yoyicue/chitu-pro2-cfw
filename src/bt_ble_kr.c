@@ -560,12 +560,12 @@ static void kr_send_79_01_macro(const cfw_cfg_t *cfg, uint8_t sn)
         mbuf[pos++] = (uint8_t)((ms->cycle_ms >> 16) & 0xFFU);
         mbuf[pos++] = (uint8_t)((ms->cycle_ms >> 8) & 0xFFU);
         mbuf[pos++] = (uint8_t)(ms->cycle_ms & 0xFFU);
-        mbuf[pos++] = cnt;
+        uint16_t cnt_pos = pos++;
+        uint8_t  emitted = 0U;
 
-        for (uint8_t s = 0U; s < cnt && (pos + 18U) < sizeof(mbuf); s++) {
-            uint8_t keys[10];
-            uint8_t kcnt = cfw_macro_mask_to_keys(ms->steps[s].key_mask, keys);
-            if (kcnt > 10U) kcnt = 10U;
+        for (uint8_t s = 0U; s < cnt && (pos + 18U) <= sizeof(mbuf); s++) {
+            uint8_t keys[12];
+            uint8_t kcnt = cfw_macro_mask_to_keys(ms->steps[s].key_mask, keys, (uint8_t)sizeof(keys));
             mbuf[pos++] = s;
             mbuf[pos++] = (uint8_t)(ms->steps[s].hold_ms >> 8);
             mbuf[pos++] = (uint8_t)(ms->steps[s].hold_ms & 0xFFU);
@@ -575,7 +575,9 @@ static void kr_send_79_01_macro(const cfw_cfg_t *cfg, uint8_t sn)
             for (uint8_t k = 0U; k < kcnt; k++) {
                 mbuf[pos++] = keys[k];
             }
+            emitted++;
         }
+        mbuf[cnt_pos] = emitted;
     }
 
     if (pos == 0U) {
@@ -867,6 +869,10 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
         uint8_t src_k = (len >= 6U) ? buf[3] : buf[2];
         uint8_t dst_k = (len >= 6U) ? buf[4] : buf[3];
         if (cfw_cfg_set_single_remap(src_k, dst_k) == 0) {
+            int m_idx = find_macro_slot_idx(src_k);
+            if (m_idx >= 0 && dst_k != KR_KEY_NONE && dst_k != src_k) {
+                cfg->macro[m_idx].enabled = 0U;
+            }
             cfw_cfg_mark_dirty(now);
         }
         kr_send_ack4(0x3DU, 0x00U, sn);
@@ -917,6 +923,10 @@ void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len)
                     }
                 }
                 rs->grp_cnt = out_g;
+                int m_idx = find_macro_slot_idx(src_k);
+                if (m_idx >= 0 && out_g > 0U) {
+                    cfg->macro[m_idx].enabled = 0U;
+                }
                 cfw_cfg_mark_dirty(now);
             }
         }
