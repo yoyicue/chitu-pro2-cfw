@@ -225,10 +225,10 @@ struct ChituRegressCoreTests {
             KrRemapGroup(groupType: 0x01, codes: [0x01, 0x02, 0x03]),
         ])
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: trunc2x3, m3Macro: nil, macroTotalPages: 1)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: trunc2x3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: full3x3, m3Macro: nil, macroTotalPages: 1)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: full3x3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         let emptyM3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [])
         let macro12k = KrMacroSlotSummary(
@@ -238,12 +238,50 @@ struct ChituRegressCoreTests {
             steps: [KrMacroStep(index: 0, holdMs: 100, gapMs: 50, keys: Array(repeating: 0xA0, count: 12))]
         )
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: macro12k, macroTotalPages: 2)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: macro12k, macroTotalPages: 2, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 255)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 255, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
-        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 122)
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 254, fwCaps: KrCodec.capsRequiredForMacroWrite)
+        }
+        // Old firmware (`0x53/13` unsupported -> caps=0) with active M3 macro -> MUST reject before write!
+        #expect(KrCodec.parse5313Caps([0x06, 0x53, 0x13, 0x00, 0x04, 0x11]) == 0)
+        #expect(KrCodec.parse5313Caps([0x08, 0x53, 0x13, 0x00, 0x00, 0x03, 0x00, 0x11]) == KrCodec.capsRequiredForMacroWrite)
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 110, fwCaps: 0)
+        }
+        // Old firmware with NO active M3 macro still passes cleanly
+        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 1, fwCaps: 0)
+        // New firmware (`caps=0x0003`) + 122-page macro passes preflight cleanly
+        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 122, fwCaps: KrCodec.capsRequiredForMacroWrite)
+        // Atomic `0x2E` restore packet format
+        #expect(KrCodec.build2EMacroTrigger(macroKey: KrConstants.keyM3, method: 1, sn: 0x55) == [0x07, 0x2E, 0x00, 0x00, 0x03, 0x01, 0x55])
+    }
+
+    @Test func keyTestLifecycleNeverSwallowsExitFailureOrEnterTimeout() throws {
+        let okVal = try KrCodec.combineKeyTestLifecycle(enterError: nil, bodyResult: Result<String, Error>.success("ok"), exitError: nil)
+        #expect(okVal == "ok")
+        // Exit failure MUST fail even when body passed (prevents PASS with device stuck in 0x02!)
+        #expect(throws: KrProtocolError.self) {
+            _ = try KrCodec.combineKeyTestLifecycle(
+                enterError: nil,
+                bodyResult: Result<String, Error>.success("ok"),
+                exitError: KrBleError.timeout("exit timeout")
+            )
+        }
+        // Enter failure + exit failure surfaces both
+        do {
+            _ = try KrCodec.combineKeyTestLifecycle(
+                enterError: KrBleError.timeout("enter ack lost"),
+                bodyResult: Result<String, Error>.failure(KrProtocolError.incompleteStream("skipped")),
+                exitError: KrBleError.timeout("exit failed")
+            )
+            Issue.record("expected combined enter+exit error")
+        } catch {
+            #expect(error.localizedDescription.contains("exit cleanup"))
+        }
     }
 
     @Test func stickSweepTrackerFull360() {

@@ -335,6 +335,50 @@ public enum KrCodec {
     }
 
     public static let max3AStepKeys: Int = 10
+    public static let capFullMacroExport: UInt16 = 0x0001
+    public static let capAtomic2EReenable: UInt16 = 0x0002
+    public static let capsRequiredForMacroWrite: UInt16 = capFullMacroExport | capAtomic2EReenable
+
+    public static func build2EMacroTrigger(macroKey: UInt8, method: UInt8, sn: UInt8) -> [UInt8] {
+        [0x07, 0x2E, 0x00, 0x00, macroKey, method, sn]
+    }
+
+    public static func parse5313Caps(_ pkt: [UInt8]) -> UInt16 {
+        guard pkt.count >= 8, pkt[1] == 0x53, pkt[2] == 0x13, pkt[4] == 0x00 else {
+            return 0
+        }
+        return UInt16(pkt[5]) | (UInt16(pkt[6]) << 8)
+    }
+
+    /// Combines Key Test enter/body/exit outcomes so exit failure is NEVER silently swallowed.
+    public static func combineKeyTestLifecycle<T>(
+        enterError: Error?,
+        bodyResult: Result<T, Error>,
+        exitError: Error?
+    ) throws -> T {
+        if let enterErr = enterError {
+            if let exitErr = exitError {
+                throw KrProtocolError.unexpectedReply(
+                    "Key Test enter failed (\(enterErr.localizedDescription)) and exit cleanup also failed (\(exitErr.localizedDescription))"
+                )
+            }
+            throw enterErr
+        }
+        switch (bodyResult, exitError) {
+        case (.success(let value), nil):
+            return value
+        case (.success, let exitErr?):
+            throw KrProtocolError.unexpectedReply(
+                "Key Test exit (0x01 0x04) failed; device may remain in test mode 0x02: \(exitErr.localizedDescription)"
+            )
+        case (.failure(let bodyErr), nil):
+            throw bodyErr
+        case (.failure(let bodyErr), let exitErr?):
+            throw KrProtocolError.unexpectedReply(
+                "Key Test failed (\(bodyErr.localizedDescription)) and exit cleanup (0x01 0x04) also failed (\(exitErr.localizedDescription))"
+            )
+        }
+    }
 
     public static func build3ASetMacroStep(
         macroKey: UInt8,
@@ -369,13 +413,15 @@ public enum KrCodec {
         return pkt
     }
 
-    /// Preflight gate before any destructive KR5 M3 write: rejects configurations that cannot be
-    /// losslessly read back and restored over single-frame `0x6C/10` + `0x3A`.
+    /// Preflight gate before any destructive KR5 M3 write: requires lossless export + atomic restore
+    /// capability (`0x53/13`) when an M3 macro is active and rejects configs that cannot be restored
+    /// without truncation over single-frame `0x6C/10` + `0x2E`/`0x3A`.
     public static func validateKR5M3Restorable(
         full6C11Entries: [KrRemapSlotEntry],
         single6C12M3: KrRemapSlotEntry,
         m3Macro: KrMacroSlotSummary?,
-        macroTotalPages: UInt8
+        macroTotalPages: UInt8,
+        fwCaps: UInt16
     ) throws {
         guard let fullM3 = full6C11Entries.first(where: { $0.srcKr == KrConstants.keyM3 }) else {
             throw KrProtocolError.unexpectedReply("M3 slot absent from 0x6C/11 full remap dump (possible truncation)")
@@ -397,6 +443,14 @@ public enum KrCodec {
             )
         }
         if let m = m3Macro {
+            guard (fwCaps & capsRequiredForMacroWrite) == capsRequiredForMacroWrite else {
+                throw KrProtocolError.unexpectedReply(
+                    String(
+                        format: "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x%04X)",
+                        fwCaps
+                    )
+                )
+            }
             guard m.steps.count <= 80 else {
                 throw KrProtocolError.unexpectedReply("M3 macro exceeds 80 steps (\(m.steps.count))")
             }

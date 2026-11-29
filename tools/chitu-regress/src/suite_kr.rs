@@ -204,6 +204,43 @@ impl KeytestKeyTracker {
 
 pub const MAX_3A_STEP_KEYS: usize = 10;
 
+pub const KR_CAP_FULL_MACRO_EXPORT: u16 = 0x0001;
+pub const KR_CAP_ATOMIC_2E_REENABLE: u16 = 0x0002;
+pub const KR_CAPS_REQUIRED_FOR_MACRO_WRITE: u16 =
+    KR_CAP_FULL_MACRO_EXPORT | KR_CAP_ATOMIC_2E_REENABLE;
+
+pub fn build_2e_macro_trigger(macro_key: u8, method: u8, sn: u8) -> [u8; 7] {
+    [0x07, 0x2E, 0x00, 0x00, macro_key, method, sn]
+}
+
+pub fn parse_53_13_caps(pkt: &[u8]) -> u16 {
+    if pkt.len() >= 8 && pkt[1] == 0x53 && pkt[2] == 0x13 && pkt[4] == 0x00 {
+        u16::from_le_bytes([pkt[5], pkt[6]])
+    } else {
+        0
+    }
+}
+
+/// Combines Key Test enter/body/exit outcomes so exit failure is NEVER silently swallowed.
+pub fn combine_keytest_lifecycle<T>(
+    enter_res: Result<()>,
+    body_res: Result<T>,
+    exit_res: Result<()>,
+) -> Result<T> {
+    if let Err(e) = enter_res {
+        if let Err(ex) = exit_res {
+            bail!("Key Test enter failed ({e:#}) and exit cleanup also failed ({ex:#})");
+        }
+        return Err(e);
+    }
+    match (body_res, exit_res) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Ok(_), Err(ex)) => bail!("Key Test exit (0x01 0x04) failed; device may remain in test mode 0x02: {ex:#}"),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(ex)) => bail!("Key Test failed ({e:#}) and exit cleanup (0x01 0x04) also failed ({ex:#})"),
+    }
+}
+
 pub fn build_3a_macro_step(
     macro_key: u8,
     trigger_method: u8,
@@ -232,13 +269,15 @@ pub fn build_3a_macro_step(
     Ok(pkt)
 }
 
-/// Verifies before any destructive KR5 write that the controller's existing M3 remap and M3 macro
-/// were read back losslessly and can be restored without truncation over single-frame `0x6C/10` + `0x3A`.
+/// Verifies before any destructive KR5 write that the controller's firmware advertises lossless
+/// macro export + atomic restore (`0x53/13`) and that the existing M3 remap and M3 macro can be
+/// restored without truncation over single-frame `0x6C/10` + `0x2E`/`0x3A`.
 pub fn check_kr5_m3_restorable(
     full_6c11_entries: &[RemapSlotEntry],
     single_6c12_m3: &RemapSlotEntry,
     m3_macro: Option<&KrMacroSlotSummary>,
     macro_total_pages: u8,
+    fw_caps: u16,
 ) -> Result<()> {
     let full_m3 = full_6c11_entries
         .iter()
@@ -260,6 +299,10 @@ pub fn check_kr5_m3_restorable(
         "0x79/01 macro dump reached {macro_total_pages}/255 pages (near protocol ceiling; possible tail truncation)"
     );
     if let Some(m) = m3_macro {
+        ensure!(
+            (fw_caps & KR_CAPS_REQUIRED_FOR_MACRO_WRITE) == KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
+            "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x{fw_caps:04X})"
+        );
         ensure!(
             m.steps.len() <= 80,
             "M3 macro has {} steps > 80-step limit",
@@ -1122,7 +1165,9 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
                         .to_string(),
                 ));
             };
-            // 5a. Snapshot original M3 remap (`0x6C/12`) AND active M3 macro (`0x79/01`)
+            // 5a. Query firmware lossless capability bits (`0x53/13`), original M3 remap (`0x6C/12`),
+            //     AND active M3 macro (`0x79/01`) before issuing any write command.
+            let fw_caps = query_53_13_caps(&mut client).await;
             let sn0 = client.next_sn();
             let orig_raw = client
                 .transact(&[0x06, 0x6C, 0x12, 0x00, KR_KEY_M3, sn0], 0x6C, Some(0x12), Duration::from_millis(1200))
@@ -1133,12 +1178,13 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
                 .into_iter()
                 .find(|m| m.macro_key == KR_KEY_M3);
 
-            // 5b. Refuse to overwrite if existing user M3 config cannot be losslessly restored!
+            // 5b. Refuse to overwrite if firmware/config cannot be losslessly & atomically restored!
             if let Err(reason) = check_kr5_m3_restorable(
                 full_entries,
                 &orig,
                 orig_m3_macro.as_ref(),
                 orig_macro_pages,
+                fw_caps,
             ) {
                 return Ok(Kr5Outcome::Skipped(format!(
                     "protected existing M3 config (no write issued): {reason}"
@@ -1152,9 +1198,14 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             let sn1 = client.next_sn();
             let set_pkt = build_6c_10_set(0x00, &test_entry, sn1);
             let write_res: Result<()> = async {
-                let _ack = client
+                let ack = client
                     .transact(&set_pkt, 0x6C, Some(0x10), Duration::from_millis(1200))
                     .await?;
+                ensure!(
+                    ack.len() >= 5 && ack[4] == 0x00,
+                    "M3 0x6C/10 test write rejected with status 0x{:02X}",
+                    ack.get(4).copied().unwrap_or(0xFF)
+                );
                 let sn2 = client.next_sn();
                 let rb_raw = client
                     .transact(&[0x06, 0x6C, 0x12, 0x00, KR_KEY_M3, sn2], 0x6C, Some(0x12), Duration::from_millis(1200))
@@ -1171,54 +1222,118 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             .await;
 
             // ALWAYS restore original M3 remap AND original M3 macro even if verification above failed!
-            let sn_r = client.next_sn();
-            let restore_pkt = build_6c_10_set(0x00, &orig, sn_r);
-            let restore_res: Result<()> = async {
-                let _ = client
-                    .transact(&restore_pkt, 0x6C, Some(0x10), Duration::from_millis(1200))
-                    .await?;
-                let sn_v = client.next_sn();
-                let vr_raw = client
-                    .transact(&[0x06, 0x6C, 0x12, 0x00, KR_KEY_M3, sn_v], 0x6C, Some(0x12), Duration::from_millis(1200))
-                    .await?;
+            let remap_restore_res: Result<()> = async {
+                let rack = transact_retry(
+                    &mut client,
+                    3,
+                    |sn| build_6c_10_set(0x00, &orig, sn),
+                    0x6C,
+                    Some(0x10),
+                )
+                .await?;
+                ensure!(
+                    rack.len() >= 5 && rack[4] == 0x00,
+                    "M3 0x6C/10 restore rejected with status 0x{:02X}",
+                    rack.get(4).copied().unwrap_or(0xFF)
+                );
+                let vr_raw = transact_retry(
+                    &mut client,
+                    3,
+                    |sn| vec![0x06, 0x6C, 0x12, 0x00, KR_KEY_M3, sn],
+                    0x6C,
+                    Some(0x12),
+                )
+                .await?;
                 let vr = parse_6c_12_single(&vr_raw, KR_KEY_M3)?;
                 ensure!(vr == orig, "failed to restore original M3 remap");
-
-                if let Some(ref m) = orig_m3_macro {
-                    for (idx, hold_ms, gap_ms, keys) in &m.steps {
-                        let sn_s = client.next_sn();
-                        let spkt = build_3a_macro_step(
-                            KR_KEY_M3,
-                            m.trigger_method,
-                            *idx,
-                            *hold_ms,
-                            *gap_ms,
-                            keys,
-                            sn_s,
-                        )?;
-                        let _ = client
-                            .transact(&spkt, 0x3A, None, Duration::from_millis(1200))
-                            .await?;
-                    }
-                    let sn_c = client.next_sn();
-                    let cpkt = build_80_01_macro_cycle(0x03, KR_KEY_M3, m.cycle_ms, sn_c);
-                    let _ = client
-                        .transact(&cpkt, 0x80, Some(0x01), Duration::from_millis(1200))
-                        .await?;
-                    let (after_macros, _) = query_79_01_macros(&mut client).await?;
-                    let restored_m3 = after_macros.into_iter().find(|x| x.macro_key == KR_KEY_M3);
-                    ensure!(
-                        restored_m3.as_ref() == Some(m),
-                        "failed to restore original M3 macro ({} steps)",
-                        m.steps.len()
-                    );
-                }
                 Ok(())
             }
             .await;
 
-            write_res?;
-            restore_res?;
+            let macro_restore_res: Result<()> = if let Some(ref m) = orig_m3_macro {
+                async {
+                    // Prefer atomic single-packet `0x2E` re-enable (touches enabled flag only;
+                    // NEVER clears steps[0..79] like `0x3A` step 0 does!) with 3x idempotent retry.
+                    let ack2e = transact_retry(
+                        &mut client,
+                        3,
+                        |sn| build_2e_macro_trigger(KR_KEY_M3, m.trigger_method, sn).to_vec(),
+                        0x2E,
+                        None,
+                    )
+                    .await?;
+                    ensure!(
+                        ack2e.len() >= 3 && ack2e[2] == 0x00,
+                        "M3 0x2E atomic restore rejected with status 0x{:02X}",
+                        ack2e.get(2).copied().unwrap_or(0xFF)
+                    );
+                    let (after_atomic, _) = query_79_01_macros(&mut client).await?;
+                    if after_atomic.iter().find(|x| x.macro_key == KR_KEY_M3) != Some(m) {
+                        // Defensive fallback with 3x per-step idempotent retry if steps differed
+                        for (idx, hold_ms, gap_ms, keys) in &m.steps {
+                            let step_idx = *idx;
+                            let hold = *hold_ms;
+                            let gap = *gap_ms;
+                            let ks = keys.clone();
+                            let method = m.trigger_method;
+                            let ack3a = transact_retry_fallible(
+                                &mut client,
+                                3,
+                                move |sn| build_3a_macro_step(KR_KEY_M3, method, step_idx, hold, gap, &ks, sn),
+                                0x3A,
+                                None,
+                            )
+                            .await?;
+                            ensure!(
+                                ack3a.len() >= 3 && ack3a[2] == 0x00,
+                                "M3 0x3A step {step_idx} restore rejected with status 0x{:02X}",
+                                ack3a.get(2).copied().unwrap_or(0xFF)
+                            );
+                        }
+                        let cyc_ms = m.cycle_ms;
+                        let ack80 = transact_retry(
+                            &mut client,
+                            3,
+                            |sn| build_80_01_macro_cycle(0x03, KR_KEY_M3, cyc_ms, sn).to_vec(),
+                            0x80,
+                            Some(0x01),
+                        )
+                        .await?;
+                        ensure!(
+                            ack80.len() >= 4 && ack80[3] == 0x00,
+                            "M3 0x80/01 cycle restore rejected with status 0x{:02X}",
+                            ack80.get(3).copied().unwrap_or(0xFF)
+                        );
+                        let (after_macros, _) = query_79_01_macros(&mut client).await?;
+                        let restored_m3 = after_macros.into_iter().find(|x| x.macro_key == KR_KEY_M3);
+                        ensure!(
+                            restored_m3.as_ref() == Some(m),
+                            "failed to restore original M3 macro ({} steps)",
+                            m.steps.len()
+                        );
+                    }
+                    Ok(())
+                }
+                .await
+            } else {
+                Ok(())
+            };
+
+            let restore_res: Result<()> = match (remap_restore_res, macro_restore_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(e), Ok(())) => Err(e),
+                (Ok(()), Err(e)) => Err(e),
+                (Err(e1), Err(e2)) => Err(anyhow!("remap restore failed ({e1:#}) AND macro restore failed ({e2:#})")),
+            };
+
+            match (write_res, restore_res) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(re)) => return Err(re),
+                (Err(we), Ok(())) => return Err(we),
+                (Err(we), Err(re)) => {
+                    return Err(anyhow!("M3 test write failed ({we:#}) AND restore failed ({re:#})"));
+                }
+            }
             Ok(Kr5Outcome::Passed(format!(
                 "M3 write [0xA4,0xA7] -> readback OK -> restored original ({} remap grp, {} macro steps)",
                 orig.groups.len(),
@@ -1385,32 +1500,35 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
                 .join(",")
         };
 
-        // 8b. Enter Key Test mode (`0x01 0x02`), verify 17B `0x07` telemetry, then ALWAYS exit (`0x01 0x04`)
+        // 8b. Enter Key Test mode (`0x01 0x02`), verify 17B `0x07` telemetry, then ALWAYS exit (`0x01 0x04`).
+        //     If enter ACK times out, still run exit cleanup (controller may have entered 0x02);
+        //     if exit fails, KR8 MUST fail instead of reporting PASS with a device stuck in 0x02!
         let sn_on = client.next_sn();
-        let _ = client
+        let enter_res: Result<()> = client
             .transact(&[0x04, 0x01, 0x02, sn_on], 0x01, None, Duration::from_millis(1200))
-            .await?;
+            .await
+            .map(|_| ());
 
-        let test_res: Result<KrTestModeKeyEvent> = async {
-            let dl = Instant::now() + Duration::from_millis(1500);
-            while Instant::now() < dl {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if let Some(pkt) = client.recv_one(rem).await? {
-                    if pkt.len() >= 2 && pkt[1] == 0x07 {
-                        return parse_07_test_pkt(&pkt);
+        let test_res: Result<KrTestModeKeyEvent> = if enter_res.is_ok() {
+            async {
+                let dl = Instant::now() + Duration::from_millis(1500);
+                while Instant::now() < dl {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if let Some(pkt) = client.recv_one(rem).await? {
+                        if pkt.len() >= 2 && pkt[1] == 0x07 {
+                            return parse_07_test_pkt(&pkt);
+                        }
                     }
                 }
+                bail!("timed out waiting for 0x07 Key Test packet after 0x01 0x02")
             }
-            bail!("timed out waiting for 0x07 Key Test packet after 0x01 0x02")
-        }
-        .await;
+            .await
+        } else {
+            Err(anyhow!("skipped 0x07 wait because enter failed"))
+        };
 
-        let sn_off = client.next_sn();
-        let _ = client
-            .transact(&[0x04, 0x01, 0x04, sn_off], 0x01, None, Duration::from_millis(1200))
-            .await;
-
-        let ev = test_res?;
+        let exit_res = exit_keytest_mode(&mut client).await;
+        let ev = combine_keytest_lifecycle(enter_res, test_res, exit_res)?;
         ensure!(
             ev.lx.abs_diff(0x80) <= 12
                 && ev.ly.abs_diff(0x80) <= 12
@@ -1458,6 +1576,84 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
     Ok(rpt)
 }
 
+async fn query_53_13_caps(client: &mut KrClient) -> u16 {
+    let sn = client.next_sn();
+    match client
+        .transact(&[0x05, 0x53, 0x13, 0x00, sn], 0x53, Some(0x13), Duration::from_millis(1200))
+        .await
+    {
+        Ok(pkt) => parse_53_13_caps(&pkt),
+        Err(_) => 0,
+    }
+}
+
+async fn transact_retry<F>(
+    client: &mut KrClient,
+    attempts: usize,
+    build: F,
+    expect_cmd: u8,
+    expect_sub: Option<u8>,
+) -> Result<Vec<u8>>
+where
+    F: Fn(u8) -> Vec<u8>,
+{
+    let mut last_err = anyhow!("no attempts executed");
+    for _ in 0..attempts.max(1) {
+        let sn = client.next_sn();
+        let pkt = build(sn);
+        match client
+            .transact(&pkt, expect_cmd, expect_sub, Duration::from_millis(1200))
+            .await
+        {
+            Ok(reply) => return Ok(reply),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+async fn transact_retry_fallible<F>(
+    client: &mut KrClient,
+    attempts: usize,
+    build: F,
+    expect_cmd: u8,
+    expect_sub: Option<u8>,
+) -> Result<Vec<u8>>
+where
+    F: Fn(u8) -> Result<Vec<u8>>,
+{
+    let mut last_err = anyhow!("no attempts executed");
+    for _ in 0..attempts.max(1) {
+        let sn = client.next_sn();
+        let pkt = build(sn)?;
+        match client
+            .transact(&pkt, expect_cmd, expect_sub, Duration::from_millis(1200))
+            .await
+        {
+            Ok(reply) => return Ok(reply),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+async fn exit_keytest_mode(client: &mut KrClient) -> Result<()> {
+    let ack = transact_retry(
+        client,
+        2,
+        |sn| vec![0x04, 0x01, 0x04, sn],
+        0x01,
+        None,
+    )
+    .await?;
+    ensure!(
+        ack.len() >= 3 && ack[2] == 0x00,
+        "0x01 0x04 exit rejected with status 0x{:02X}",
+        ack.get(2).copied().unwrap_or(0xFF)
+    );
+    Ok(())
+}
+
 async fn query_79_01_macros(client: &mut KrClient) -> Result<(Vec<KrMacroSlotSummary>, u8)> {
     let sn_m = client.next_sn();
     client.send_raw(&[0x05, 0x79, 0x01, 0x03, sn_m]).await?;
@@ -1480,9 +1676,10 @@ async fn query_79_01_macros(client: &mut KrClient) -> Result<(Vec<KrMacroSlotSum
 
 async fn run_interactive_kr_keytest(client: &mut KrClient, timeout_secs: u64) -> Result<String> {
     let sn_on = client.next_sn();
-    let _ = client
+    let enter_res: Result<()> = client
         .transact(&[0x04, 0x01, 0x02, sn_on], 0x01, None, Duration::from_millis(1200))
-        .await?;
+        .await
+        .map(|_| ());
 
     let targets: &[(u8, &str)] = &[
         (0xA0, "A (East)"),
@@ -1506,7 +1703,8 @@ async fn run_interactive_kr_keytest(client: &mut KrClient, timeout_secs: u64) ->
         (0xAE, "CFG / T (Gear)"),
     ];
 
-    let run_res: Result<String> = async {
+    let run_res: Result<String> = if enter_res.is_ok() {
+        async {
         let mut passed = 0usize;
         let mut mismatches: Vec<String> = Vec::new();
         let wait_secs = timeout_secs.max(3);
@@ -1603,16 +1801,16 @@ async fn run_interactive_kr_keytest(client: &mut KrClient, timeout_secs: u64) ->
             "All {passed}/{} 0x07 App keycodes matched exclusively with clean release",
             targets.len()
         ))
-    }
-    .await;
+        }
+        .await
+    } else {
+        Err(anyhow!("skipped interactive keytest because enter failed"))
+    };
 
-    // ALWAYS exit Key Test mode (`0x01 0x04`) even if an I/O or parse error occurred above
-    let sn_off = client.next_sn();
-    let _ = client
-        .transact(&[0x04, 0x01, 0x04, sn_off], 0x01, None, Duration::from_millis(1200))
-        .await;
-
-    run_res
+    // ALWAYS exit Key Test mode (`0x01 0x04`) even if enter ACK timed out or an error occurred above,
+    // and NEVER return Ok if exit itself failed!
+    let exit_res = exit_keytest_mode(client).await;
+    combine_keytest_lifecycle(enter_res, run_res, exit_res)
 }
 
 /// Sends `kr 0x53/12` (`[06, 53, 12, 01, 01, sn]`) over USB HID `0x05/0x04` or BLE `0xFF01`
@@ -1861,9 +2059,9 @@ mod tests {
             ],
         };
         // Truncated 0x6C/12 vs full 0x6C/11 -> MUST reject before write!
-        assert!(check_kr5_m3_restorable(&full_3x3, &trunc_2x3, None, 1).is_err());
+        assert!(check_kr5_m3_restorable(&full_3x3, &trunc_2x3, None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
         // Even if equal, 3x3 = 22B > 20B 0x6C/10 frame -> MUST reject before write!
-        assert!(check_kr5_m3_restorable(&full_3x3, &full_3x3[0], None, 1).is_err());
+        assert!(check_kr5_m3_restorable(&full_3x3, &full_3x3[0], None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
 
         // 12-key macro step -> MUST reject before write!
         let empty_m3 = vec![RemapSlotEntry {
@@ -1876,17 +2074,41 @@ mod tests {
             cycle_ms: 800,
             steps: vec![(0, 100, 50, vec![0xA0; 12])],
         };
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_12k), 2).is_err());
-        // 255-page macro stream (at protocol ceiling) -> MUST reject before write!
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_12k), 2, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        // 255-page (and 254-page) macro stream -> MUST reject before write!
         let macro_ok = KrMacroSlotSummary {
             macro_key: KR_KEY_M3,
             trigger_method: 1,
             cycle_ms: 800,
             steps: vec![(0, 200, 600, vec![0xAD])],
         };
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 255).is_err());
-        // Normal 122-page (3x80 single-key) macro + empty M3 remap -> PASSES preflight cleanly!
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 122).is_ok());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 255, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 254, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        // Old firmware (`0x53/13` unsupported -> caps=0) with active M3 macro -> MUST reject before write!
+        assert_eq!(parse_53_13_caps(&[0x06, 0x53, 0x13, 0x00, 0x04, 0x11]), 0);
+        assert_eq!(parse_53_13_caps(&[0x08, 0x53, 0x13, 0x00, 0x00, 0x03, 0x00, 0x11]), 0x0003);
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 110, 0).is_err());
+        // Old firmware with NO active M3 macro still passes cleanly
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], None, 1, 0).is_ok());
+        // New firmware (`caps=0x0003`) + 122-page (3x80 single-key) macro -> PASSES preflight cleanly!
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 122, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
+        // Atomic `0x2E` restore packet format
+        assert_eq!(build_2e_macro_trigger(KR_KEY_M3, 1, 0x55), [0x07, 0x2E, 0x00, 0x00, 0x03, 0x01, 0x55]);
+    }
+
+    #[test]
+    fn keytest_lifecycle_never_swallows_exit_failure_or_enter_timeout() {
+        assert_eq!(combine_keytest_lifecycle(Ok(()), Ok("ok"), Ok(())).unwrap(), "ok");
+        // Exit failure MUST fail even when body passed (prevents PASS with device stuck in 0x02!)
+        assert!(combine_keytest_lifecycle(Ok(()), Ok("ok"), Err(anyhow!("exit timeout"))).is_err());
+        // Enter failure MUST fail and surface exit failure if cleanup also failed
+        let err = combine_keytest_lifecycle::<&str>(
+            Err(anyhow!("enter ack lost")),
+            Err(anyhow!("skipped")),
+            Err(anyhow!("exit failed")),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exit cleanup"));
     }
 
     #[test]

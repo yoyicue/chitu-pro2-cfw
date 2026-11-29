@@ -259,6 +259,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                     )
                     throw CancellationError()
                 }
+                let fwCaps = await self.query5313Caps()
                 let origRaw = try await self.transact([0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, self.nextSN()], expectCmd: 0x6C, expectSub: 0x12)
                 let orig = try KrCodec.parse6C12Single(origRaw, expectedSrc: KrConstants.keyM3)
                 let (origMacros, origMacroPages) = try await self.query7901Macros()
@@ -269,7 +270,8 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                         full6C11Entries: fullEntries,
                         single6C12M3: orig,
                         m3Macro: origM3Macro,
-                        macroTotalPages: origMacroPages
+                        macroTotalPages: origMacroPages,
+                        fwCaps: fwCaps
                     )
                 } catch {
                     rpt.recordSkip(
@@ -283,7 +285,12 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 let testEntry = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [KrRemapGroup(groupType: 0x00, codes: [0xA4, 0xA7])])
                 var writeError: Error?
                 do {
-                    _ = try await self.transact(KrCodec.build6C10Set(slot: 0x00, entry: testEntry, sn: self.nextSN()), expectCmd: 0x6C, expectSub: 0x10)
+                    let wack = try await self.transact(KrCodec.build6C10Set(slot: 0x00, entry: testEntry, sn: self.nextSN()), expectCmd: 0x6C, expectSub: 0x10)
+                    guard wack.count >= 5, wack[4] == 0x00 else {
+                        throw KrProtocolError.unexpectedReply(
+                            String(format: "M3 0x6C/10 test write rejected with status 0x%02X", wack.count >= 5 ? wack[4] : 0xFF)
+                        )
+                    }
                     let rbRaw = try await self.transact([0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, self.nextSN()], expectCmd: 0x6C, expectSub: 0x12)
                     let rb = try KrCodec.parse6C12Single(rbRaw, expectedSrc: KrConstants.keyM3)
                     if rb != testEntry {
@@ -292,37 +299,129 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 } catch {
                     writeError = error
                 }
-                _ = try await self.transact(KrCodec.build6C10Set(slot: 0x00, entry: orig, sn: self.nextSN()), expectCmd: 0x6C, expectSub: 0x10)
-                let vrRaw = try await self.transact([0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, self.nextSN()], expectCmd: 0x6C, expectSub: 0x12)
-                let vr = try KrCodec.parse6C12Single(vrRaw, expectedSrc: KrConstants.keyM3)
-                if let m = origM3Macro {
-                    for s in m.steps {
-                        let pkt = try KrCodec.build3ASetMacroStep(
-                            macroKey: KrConstants.keyM3,
-                            triggerMethod: m.triggerMethod,
-                            stepIndex: s.index,
-                            holdMs: s.holdMs,
-                            gapMs: s.gapMs,
-                            keys: s.keys,
-                            sn: self.nextSN()
-                        )
-                        _ = try await self.transact(pkt, expectCmd: 0x3A, expectSub: nil)
-                    }
-                    let cpkt = KrCodec.build8001SetMacroCycle(
-                        slot: 0x03,
-                        macroKey: KrConstants.keyM3,
-                        cycleMs: m.cycleMs,
-                        sn: self.nextSN()
+
+                // ALWAYS restore original M3 remap AND original M3 macro independently with retries
+                var remapRestoreError: Error?
+                do {
+                    let rack = try await self.transactRetry(
+                        attempts: 3,
+                        build: { sn in KrCodec.build6C10Set(slot: 0x00, entry: orig, sn: sn) },
+                        expectCmd: 0x6C,
+                        expectSub: 0x10
                     )
-                    _ = try await self.transact(cpkt, expectCmd: 0x80, expectSub: 0x01)
-                    let (afterMacros, _) = try await self.query7901Macros()
-                    guard afterMacros.first(where: { $0.macroKey == KrConstants.keyM3 }) == m else {
-                        throw KrProtocolError.unexpectedReply("failed to restore original M3 macro")
+                    guard rack.count >= 5, rack[4] == 0x00 else {
+                        throw KrProtocolError.unexpectedReply(
+                            String(format: "M3 0x6C/10 restore rejected with status 0x%02X", rack.count >= 5 ? rack[4] : 0xFF)
+                        )
+                    }
+                    let vrRaw = try await self.transactRetry(
+                        attempts: 3,
+                        build: { sn in [0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, sn] },
+                        expectCmd: 0x6C,
+                        expectSub: 0x12
+                    )
+                    let vr = try KrCodec.parse6C12Single(vrRaw, expectedSrc: KrConstants.keyM3)
+                    guard vr == orig else {
+                        throw KrProtocolError.unexpectedReply("failed to restore original M3 remap")
+                    }
+                } catch {
+                    remapRestoreError = error
+                }
+
+                var macroRestoreError: Error?
+                if let m = origM3Macro {
+                    do {
+                        // Prefer atomic single-packet `0x2E` re-enable (touches enabled flag only;
+                        // NEVER wipes steps[0..79] like `0x3A` step 0 does!) with 3x idempotent retry.
+                        let ack2e = try await self.transactRetry(
+                            attempts: 3,
+                            build: { sn in KrCodec.build2EMacroTrigger(macroKey: KrConstants.keyM3, method: m.triggerMethod, sn: sn) },
+                            expectCmd: 0x2E,
+                            expectSub: nil
+                        )
+                        guard ack2e.count >= 3, ack2e[2] == 0x00 else {
+                            throw KrProtocolError.unexpectedReply(
+                                String(format: "M3 0x2E atomic restore rejected with status 0x%02X", ack2e.count >= 3 ? ack2e[2] : 0xFF)
+                            )
+                        }
+                        let (afterAtomic, _) = try await self.query7901Macros()
+                        if afterAtomic.first(where: { $0.macroKey == KrConstants.keyM3 }) != m {
+                            // Defensive fallback with 3x per-step idempotent retry if steps differed
+                            for s in m.steps {
+                                let ack3a = try await self.transactRetry(
+                                    attempts: 3,
+                                    build: { sn in
+                                        try KrCodec.build3ASetMacroStep(
+                                            macroKey: KrConstants.keyM3,
+                                            triggerMethod: m.triggerMethod,
+                                            stepIndex: s.index,
+                                            holdMs: s.holdMs,
+                                            gapMs: s.gapMs,
+                                            keys: s.keys,
+                                            sn: sn
+                                        )
+                                    },
+                                    expectCmd: 0x3A,
+                                    expectSub: nil
+                                )
+                                guard ack3a.count >= 3, ack3a[2] == 0x00 else {
+                                    throw KrProtocolError.unexpectedReply(
+                                        String(format: "M3 0x3A step %u restore rejected with status 0x%02X", s.index, ack3a.count >= 3 ? ack3a[2] : 0xFF)
+                                    )
+                                }
+                            }
+                            let ack80 = try await self.transactRetry(
+                                attempts: 3,
+                                build: { sn in
+                                    KrCodec.build8001SetMacroCycle(
+                                        slot: 0x03,
+                                        macroKey: KrConstants.keyM3,
+                                        cycleMs: m.cycleMs,
+                                        sn: sn
+                                    )
+                                },
+                                expectCmd: 0x80,
+                                expectSub: 0x01
+                            )
+                            guard ack80.count >= 4, ack80[3] == 0x00 else {
+                                throw KrProtocolError.unexpectedReply(
+                                    String(format: "M3 0x80/01 cycle restore rejected with status 0x%02X", ack80.count >= 4 ? ack80[3] : 0xFF)
+                                )
+                            }
+                            let (afterMacros, _) = try await self.query7901Macros()
+                            guard afterMacros.first(where: { $0.macroKey == KrConstants.keyM3 }) == m else {
+                                throw KrProtocolError.unexpectedReply("failed to restore original M3 macro")
+                            }
+                        }
+                    } catch {
+                        macroRestoreError = error
                     }
                 }
-                if let err = writeError { throw err }
-                guard vr == orig else {
-                    throw KrProtocolError.unexpectedReply("failed to restore original M3 remap")
+
+                let restoreErr: Error?
+                switch (remapRestoreError, macroRestoreError) {
+                case (nil, nil):
+                    restoreErr = nil
+                case (let e?, nil):
+                    restoreErr = e
+                case (nil, let e?):
+                    restoreErr = e
+                case (let e1?, let e2?):
+                    restoreErr = KrProtocolError.unexpectedReply(
+                        "remap restore failed (\(e1.localizedDescription)) AND macro restore failed (\(e2.localizedDescription))"
+                    )
+                }
+                switch (writeError, restoreErr) {
+                case (nil, nil):
+                    break
+                case (nil, let re?):
+                    throw re
+                case (let we?, nil):
+                    throw we
+                case (let we?, let re?):
+                    throw KrProtocolError.unexpectedReply(
+                        "M3 test write failed (\(we.localizedDescription)) AND restore failed (\(re.localizedDescription))"
+                    )
                 }
                 let ms = UInt64(max(0, Date().timeIntervalSince(kr5Start) * 1000.0))
                 rpt.recordPass(
@@ -414,26 +513,50 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 ? "0 active macros"
                 : macros.map { "\(KrCodec.keyName($0.macroKey)):\($0.steps.count)steps" }.joined(separator: ",")
 
-            _ = try await self.transact([0x04, 0x01, 0x02, self.nextSN()], expectCmd: 0x01, expectSub: nil)
-            var testEvent: KrTestModeKeyEvent?
-            var testError: Error?
+            var enterError: Error?
             do {
-                let dl = Date().addingTimeInterval(1.5)
-                while Date() < dl {
-                    let remMs = max(50, UInt64(dl.timeIntervalSinceNow * 1000.0))
-                    if let pkt = try await self.recvOne(timeoutMs: remMs), pkt.count >= 2, pkt[1] == 0x07 {
-                        testEvent = try KrCodec.parse07TestKeyEvent(pkt)
-                        break
-                    }
-                }
+                _ = try await self.transact([0x04, 0x01, 0x02, self.nextSN()], expectCmd: 0x01, expectSub: nil)
             } catch {
-                testError = error
+                enterError = error
             }
-            _ = try? await self.transact([0x04, 0x01, 0x04, self.nextSN()], expectCmd: 0x01, expectSub: nil)
-            if let err = testError { throw err }
-            guard let ev = testEvent else {
-                throw KrProtocolError.incompleteStream("timed out waiting for 0x07 Key Test packet")
+
+            let bodyResult: Result<KrTestModeKeyEvent, Error>
+            if enterError == nil {
+                do {
+                    var found: KrTestModeKeyEvent?
+                    let dl = Date().addingTimeInterval(1.5)
+                    while Date() < dl {
+                        let remMs = max(50, UInt64(dl.timeIntervalSinceNow * 1000.0))
+                        if let pkt = try await self.recvOne(timeoutMs: remMs), pkt.count >= 2, pkt[1] == 0x07 {
+                            found = try KrCodec.parse07TestKeyEvent(pkt)
+                            break
+                        }
+                    }
+                    if let ev = found {
+                        bodyResult = .success(ev)
+                    } else {
+                        bodyResult = .failure(KrProtocolError.incompleteStream("timed out waiting for 0x07 Key Test packet"))
+                    }
+                } catch {
+                    bodyResult = .failure(error)
+                }
+            } else {
+                bodyResult = .failure(KrProtocolError.incompleteStream("skipped 0x07 wait because enter failed"))
             }
+
+            // ALWAYS exit Key Test mode (`0x01 0x04`) even if enter ACK timed out, and NEVER swallow exit failure!
+            var exitError: Error?
+            do {
+                try await self.exitKeyTestMode()
+            } catch {
+                exitError = error
+            }
+
+            let ev = try KrCodec.combineKeyTestLifecycle(
+                enterError: enterError,
+                bodyResult: bodyResult,
+                exitError: exitError
+            )
             let tol = 12
             guard abs(Int(ev.lx) - 0x80) <= tol,
                   abs(Int(ev.ly) - 0x80) <= tol,
@@ -453,6 +576,48 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     // MARK: - Internal Async Bridges
+
+    private func query5313Caps() async -> UInt16 {
+        do {
+            let pkt = try await self.transact([0x05, 0x53, 0x13, 0x00, self.nextSN()], expectCmd: 0x53, expectSub: 0x13)
+            return KrCodec.parse5313Caps(pkt)
+        } catch {
+            return 0
+        }
+    }
+
+    private func transactRetry(
+        attempts: Int,
+        build: (UInt8) throws -> [UInt8],
+        expectCmd: UInt8,
+        expectSub: UInt8?,
+        timeoutMs: UInt64 = 1500
+    ) async throws -> [UInt8] {
+        var lastError: Error = KrBleError.timeout("no attempts executed")
+        for _ in 0..<max(1, attempts) {
+            let pkt = try build(self.nextSN())
+            do {
+                return try await self.transact(pkt, expectCmd: expectCmd, expectSub: expectSub, timeoutMs: timeoutMs)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func exitKeyTestMode() async throws {
+        let ack = try await self.transactRetry(
+            attempts: 2,
+            build: { sn in [0x04, 0x01, 0x04, sn] },
+            expectCmd: 0x01,
+            expectSub: nil
+        )
+        guard ack.count >= 3, ack[2] == 0x00 else {
+            throw KrProtocolError.unexpectedReply(
+                String(format: "0x01 0x04 exit rejected with status 0x%02X", ack.count >= 3 ? ack[2] : 0xFF)
+            )
+        }
+    }
 
     private func query7901Macros() async throws -> ([KrMacroSlotSummary], UInt8) {
         self.queue.sync { self.rxQueue.removeAll() }
