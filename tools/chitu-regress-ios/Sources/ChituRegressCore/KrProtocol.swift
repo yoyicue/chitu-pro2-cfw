@@ -77,6 +77,39 @@ public struct KrRemapSlotEntry: Equatable, Sendable {
     }
 }
 
+public struct KrTestModeKeyEvent: Equatable, Sendable {
+    public let lx: UInt8
+    public let ly: UInt8
+    public let rx: UInt8
+    public let ry: UInt8
+    public let l2: UInt8
+    public let r2: UInt8
+    public let rawMask40: UInt64
+    public let keys: [UInt8]
+
+    public var isRestNeutral: Bool {
+        lx == 0x80 && ly == 0x80 && rx == 0x80 && ry == 0x80 && rawMask40 == 0 && keys.isEmpty
+    }
+
+    public var keyNames: [String] {
+        keys.map { KrCodec.keyName($0) }
+    }
+}
+
+public struct KrMacroStep: Equatable, Sendable {
+    public let index: UInt8
+    public let holdMs: UInt16
+    public let gapMs: UInt16
+    public let keys: [UInt8]
+}
+
+public struct KrMacroSlotSummary: Equatable, Sendable {
+    public let macroKey: UInt8
+    public let triggerMethod: UInt8
+    public let cycleMs: UInt32
+    public let steps: [KrMacroStep]
+}
+
 /// Reassembles `[len, cmd, sub, total_pages, page_idx(1..=total), data..., trail]` (`0x77/08`).
 public struct KrPagedSubReassembler: Sendable {
     private let expectedCmd: UInt8
@@ -299,5 +332,166 @@ public enum KrCodec {
         pkt.append(sn)
         pkt[0] = UInt8(pkt.count)
         return pkt
+    }
+
+    public static func build3ASetMacroStep(
+        macroKey: UInt8,
+        triggerMethod: UInt8,
+        stepIndex: UInt8,
+        holdMs: UInt16,
+        gapMs: UInt16,
+        keys: [UInt8],
+        sn: UInt8
+    ) -> [UInt8] {
+        let clipped = Array(keys.prefix(10))
+        var pkt: [UInt8] = [
+            UInt8(10 + clipped.count),
+            0x3A,
+            macroKey,
+            triggerMethod,
+            stepIndex,
+            UInt8(holdMs >> 8),
+            UInt8(holdMs & 0xFF),
+            UInt8(gapMs >> 8),
+            UInt8(gapMs & 0xFF),
+        ]
+        pkt.append(contentsOf: clipped)
+        pkt.append(sn)
+        return pkt
+    }
+
+    public static func build8001SetMacroCycle(
+        slot: UInt8,
+        macroKey: UInt8,
+        cycleMs: UInt32,
+        sn: UInt8
+    ) -> [UInt8] {
+        [
+            0x0A,
+            0x80,
+            0x01,
+            slot,
+            macroKey,
+            UInt8((cycleMs >> 24) & 0xFF),
+            UInt8((cycleMs >> 16) & 0xFF),
+            UInt8((cycleMs >> 8) & 0xFF),
+            UInt8(cycleMs & 0xFF),
+            sn,
+        ]
+    }
+
+    /// Canonical 40-bit `0x07` bit position -> Mobapad App 1-byte `kr` key code table.
+    public static let keyTestBitTable: [(bit: UInt8, code: UInt8, name: String)] = [
+        (0, 0xA0, "A"),
+        (1, 0xA1, "B"),
+        (2, 0xA2, "X"),
+        (3, 0xA3, "Y"),
+        (6, 0xD1, "LEFT"),
+        (7, 0xD2, "RIGHT"),
+        (8, 0xD3, "UP"),
+        (9, 0xD4, "DOWN"),
+        (11, 0xAB, "PLUS"),
+        (12, 0xA4, "L"),
+        (13, 0xA5, "ZL"),
+        (14, 0xA6, "L3"),
+        (15, 0xA7, "R"),
+        (16, 0xA8, "ZR"),
+        (17, 0xA9, "R3"),
+        (20, 0xAA, "MINUS"),
+        (21, 0xAC, "CAPTURE"),
+        (22, 0xAE, "CFG/T"),
+        (23, 0xAD, "HOME"),
+        (24, 0x01, "GL(M1)"),
+        (25, 0x02, "GR(M2)"),
+        (26, 0x03, "M(M3)"),
+    ]
+
+    public static func keyName(_ code: UInt8) -> String {
+        keyTestBitTable.first(where: { $0.code == code })?.name ?? "UNKNOWN"
+    }
+
+    public static func parse07TestKeyEvent(_ pkt: [UInt8]) throws -> KrTestModeKeyEvent {
+        guard pkt.count >= 17, pkt[0] == 0x11, pkt[1] == 0x07 else {
+            throw KrProtocolError.unexpectedReply("unexpected 0x07 key-test packet: \(hexString(pkt))")
+        }
+        let mask40: UInt64 =
+            UInt64(pkt[6])
+            | (UInt64(pkt[7]) << 8)
+            | (UInt64(pkt[8]) << 16)
+            | (UInt64(pkt[9]) << 24)
+            | (UInt64(pkt[12]) << 32)
+        var keys: [UInt8] = []
+        var knownMask: UInt64 = 0
+        for entry in keyTestBitTable {
+            let bitMask = UInt64(1) << UInt64(entry.bit)
+            knownMask |= bitMask
+            if (mask40 & bitMask) != 0 {
+                keys.append(entry.code)
+            }
+        }
+        guard (mask40 & ~knownMask) == 0 else {
+            throw KrProtocolError.malformedPacket(
+                String(format: "0x07 packet contains unmapped bits: 0x%010llX", mask40 & ~knownMask)
+            )
+        }
+        return KrTestModeKeyEvent(
+            lx: pkt[2],
+            ly: pkt[3],
+            rx: pkt[4],
+            ry: pkt[5],
+            l2: pkt[10],
+            r2: pkt[11],
+            rawMask40: mask40,
+            keys: keys
+        )
+    }
+
+    public static func parse7901Macros(_ payload: [UInt8]) throws -> [KrMacroSlotSummary] {
+        if payload.count <= 7 {
+            return []
+        }
+        var pos = 0
+        var out: [KrMacroSlotSummary] = []
+        while pos < payload.count {
+            guard pos + 7 <= payload.count else {
+                throw KrProtocolError.malformedPacket("truncated 0x79/01 macro slot header at \(pos)")
+            }
+            let macroKey = payload[pos]
+            let triggerMethod = payload[pos + 1]
+            let cycleMs =
+                (UInt32(payload[pos + 2]) << 24)
+                | (UInt32(payload[pos + 3]) << 16)
+                | (UInt32(payload[pos + 4]) << 8)
+                | UInt32(payload[pos + 5])
+            let stepCount = Int(payload[pos + 6])
+            pos += 7
+            var steps: [KrMacroStep] = []
+            steps.reserveCapacity(stepCount)
+            for _ in 0..<stepCount {
+                guard pos + 6 <= payload.count else {
+                    throw KrProtocolError.malformedPacket("truncated 0x79/01 macro step header at \(pos)")
+                }
+                let idx = payload[pos]
+                let holdMs = (UInt16(payload[pos + 1]) << 8) | UInt16(payload[pos + 2])
+                let gapMs = (UInt16(payload[pos + 3]) << 8) | UInt16(payload[pos + 4])
+                let kcnt = Int(payload[pos + 5])
+                pos += 6
+                guard pos + kcnt <= payload.count else {
+                    throw KrProtocolError.malformedPacket("truncated 0x79/01 macro step keys at \(pos)")
+                }
+                let keys = Array(payload[pos..<(pos + kcnt)])
+                pos += kcnt
+                steps.append(KrMacroStep(index: idx, holdMs: holdMs, gapMs: gapMs, keys: keys))
+            }
+            out.append(
+                KrMacroSlotSummary(
+                    macroKey: macroKey,
+                    triggerMethod: triggerMethod,
+                    cycleMs: cycleMs,
+                    steps: steps
+                )
+            )
+        }
+        return out
     }
 }

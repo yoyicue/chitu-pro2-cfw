@@ -246,10 +246,13 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
             rpt.recordSkip(id: "KR6", title: "Stick Deadzone Write+Restore (0x3F/1D,1E)", detail: "Read-Only mode enabled")
             rpt.recordSkip(id: "KR7", title: "Sleep Timer Write+Restore (0x33/01,32/01)", detail: "Read-Only mode enabled")
         } else {
-            // KR5: M3 write + readback + guaranteed restore
+            // KR5: M3 write + readback + guaranteed restore (including any active M3 macro!)
             await runAsyncCheck(&rpt, id: "KR5", title: "M3 Multi-Key Remap Write+Restore (0x6C/10,12)") {
                 let origRaw = try await self.transact([0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, self.nextSN()], expectCmd: 0x6C, expectSub: 0x12)
                 let orig = try KrCodec.parse6C12Single(origRaw, expectedSrc: KrConstants.keyM3)
+                let origMacros = try await self.query7901Macros()
+                let origM3Macro = origMacros.first(where: { $0.macroKey == KrConstants.keyM3 })
+
                 let testEntry = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [KrRemapGroup(groupType: 0x00, codes: [0xA4, 0xA7])])
                 var writeError: Error?
                 do {
@@ -265,11 +268,36 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 _ = try await self.transact(KrCodec.build6C10Set(slot: 0x00, entry: orig, sn: self.nextSN()), expectCmd: 0x6C, expectSub: 0x10)
                 let vrRaw = try await self.transact([0x06, 0x6C, 0x12, 0x00, KrConstants.keyM3, self.nextSN()], expectCmd: 0x6C, expectSub: 0x12)
                 let vr = try KrCodec.parse6C12Single(vrRaw, expectedSrc: KrConstants.keyM3)
+                if let m = origM3Macro {
+                    for s in m.steps {
+                        let pkt = KrCodec.build3ASetMacroStep(
+                            macroKey: KrConstants.keyM3,
+                            triggerMethod: m.triggerMethod,
+                            stepIndex: s.index,
+                            holdMs: s.holdMs,
+                            gapMs: s.gapMs,
+                            keys: s.keys,
+                            sn: self.nextSN()
+                        )
+                        _ = try await self.transact(pkt, expectCmd: 0x3A, expectSub: nil)
+                    }
+                    let cpkt = KrCodec.build8001SetMacroCycle(
+                        slot: 0x03,
+                        macroKey: KrConstants.keyM3,
+                        cycleMs: m.cycleMs,
+                        sn: self.nextSN()
+                    )
+                    _ = try await self.transact(cpkt, expectCmd: 0x80, expectSub: 0x01)
+                    let afterMacros = try await self.query7901Macros()
+                    guard afterMacros.first(where: { $0.macroKey == KrConstants.keyM3 }) == m else {
+                        throw KrProtocolError.unexpectedReply("failed to restore original M3 macro")
+                    }
+                }
                 if let err = writeError { throw err }
                 guard vr == orig else {
                     throw KrProtocolError.unexpectedReply("failed to restore original M3 remap")
                 }
-                return "M3 write [0xA4,0xA7] -> readback OK -> restored original (\(orig.groups.count) group(s))"
+                return "M3 write [0xA4,0xA7] -> readback OK -> restored (\(orig.groups.count) remap grp, \(origM3Macro?.steps.count ?? 0) macro steps)"
             }
 
             // KR6: Stick deadzone write + readback + guaranteed restore
@@ -280,7 +308,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 }
                 let origIn = origRaw[4]
                 let origOut = origRaw[5]
-                let testIn: UInt8 = origIn == 7 ? 9 : 7
+                let testIn: UInt8 = origIn == 0 ? 0 : (origIn == 7 ? 9 : 7)
                 let testOut: UInt8 = origOut == 95 ? 92 : 95
                 var writeError: Error?
                 do {
@@ -336,10 +364,71 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
             return "dock_wake=\(enabled ? "ON (0x01)" : "OFF (0x00)")"
         }
 
+        // KR9: Macro Readback (0x79/01) & Key Test Mode Telemetry (0x01/02 -> 0x07 -> 0x01/04)
+        await runAsyncCheck(&rpt, id: "KR9", title: "Macro Readback (0x79/01) & Key Test Telemetry (0x07)") {
+            let macros = try await self.query7901Macros()
+            let macroDesc = macros.isEmpty
+                ? "0 active macros"
+                : macros.map { "\(KrCodec.keyName($0.macroKey)):\($0.steps.count)steps" }.joined(separator: ",")
+
+            _ = try await self.transact([0x04, 0x01, 0x02, self.nextSN()], expectCmd: 0x01, expectSub: nil)
+            var testEvent: KrTestModeKeyEvent?
+            var testError: Error?
+            do {
+                let dl = Date().addingTimeInterval(1.5)
+                while Date() < dl {
+                    let remMs = max(50, UInt64(dl.timeIntervalSinceNow * 1000.0))
+                    if let pkt = try await self.recvOne(timeoutMs: remMs), pkt.count >= 2, pkt[1] == 0x07 {
+                        testEvent = try KrCodec.parse07TestKeyEvent(pkt)
+                        break
+                    }
+                }
+            } catch {
+                testError = error
+            }
+            _ = try? await self.transact([0x04, 0x01, 0x04, self.nextSN()], expectCmd: 0x01, expectSub: nil)
+            if let err = testError { throw err }
+            guard let ev = testEvent else {
+                throw KrProtocolError.incompleteStream("timed out waiting for 0x07 Key Test packet")
+            }
+            let tol = 12
+            guard abs(Int(ev.lx) - 0x80) <= tol,
+                  abs(Int(ev.ly) - 0x80) <= tol,
+                  abs(Int(ev.rx) - 0x80) <= tol,
+                  abs(Int(ev.ry) - 0x80) <= tol else {
+                throw KrProtocolError.unexpectedReply(
+                    "0x07 idle stick center out of range: (\(ev.lx),\(ev.ly),\(ev.rx),\(ev.ry))"
+                )
+            }
+            return String(
+                format: "0x79/01 [%@], 0x07 idle OK sticks=(0x%02X,0x%02X,0x%02X,0x%02X) keys=%@",
+                macroDesc, ev.lx, ev.ly, ev.rx, ev.ry, ev.keyNames.description
+            )
+        }
+
         return rpt
     }
 
     // MARK: - Internal Async Bridges
+
+    private func query7901Macros() async throws -> [KrMacroSlotSummary] {
+        self.queue.sync { self.rxQueue.removeAll() }
+        try self.sendRaw([0x05, 0x79, 0x01, 0x03, self.nextSN()])
+        var reasm = KrPagedSubReassembler(cmd: 0x79, sub: 0x01)
+        let deadline = Date().addingTimeInterval(4.0)
+        var payload: [UInt8]?
+        while Date() < deadline {
+            let remMs = max(50, UInt64(deadline.timeIntervalSinceNow * 1000.0))
+            if let pkt = try await self.recvOne(timeoutMs: remMs), let done = try reasm.feed(pkt) {
+                payload = done
+                break
+            }
+        }
+        guard let bytes = payload else {
+            throw KrProtocolError.incompleteStream("incomplete 0x79/01 macro dump")
+        }
+        return try KrCodec.parse7901Macros(bytes)
+    }
 
     private func waitPoweredOn(timeoutSeconds: Double) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in

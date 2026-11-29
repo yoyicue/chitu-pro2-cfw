@@ -134,6 +134,75 @@ struct ChituRegressCoreTests {
         #expect(try KrCodec.parse840BDockWake([0x06, 0x84, 0x0B, 0x03, 0x00, 0x0A]) == false)
     }
 
+    @Test func decodeAll22ButtonsIn07TestKeyEvent() throws {
+        var neutral = [UInt8](repeating: 0, count: 17)
+        neutral[0] = 0x11
+        neutral[1] = 0x07
+        neutral[2] = 0x80
+        neutral[3] = 0x80
+        neutral[4] = 0x80
+        neutral[5] = 0x80
+        let ev0 = try KrCodec.parse07TestKeyEvent(neutral)
+        #expect(ev0.isRestNeutral)
+
+        for entry in KrCodec.keyTestBitTable {
+            var pkt = neutral
+            let mask = UInt64(1) << UInt64(entry.bit)
+            pkt[6] = UInt8(mask & 0xFF)
+            pkt[7] = UInt8((mask >> 8) & 0xFF)
+            pkt[8] = UInt8((mask >> 16) & 0xFF)
+            pkt[9] = UInt8((mask >> 24) & 0xFF)
+            pkt[12] = UInt8((mask >> 32) & 0xFF)
+            let ev = try KrCodec.parse07TestKeyEvent(pkt)
+            #expect(!ev.isRestNeutral)
+            #expect(ev.keys == [entry.code])
+            #expect(ev.keyNames == [entry.name])
+        }
+    }
+
+    @Test func parse7901DefaultM3MacroAndEmpty() throws {
+        #expect(try KrCodec.parse7901Macros([0x00]).isEmpty)
+
+        var payload: [UInt8] = [KrConstants.keyM3, 0x01, 0x00, 0x00, 0x03, 0x20, 0x05]
+        let steps: [(UInt8, UInt16, UInt16, UInt8)] = [
+            (0, 200, 600, 0xAD),
+            (1, 200, 100, 0xD4),
+            (2, 200, 100, 0xD4),
+            (3, 200, 100, 0xD2),
+            (4, 200, 100, 0xA0),
+        ]
+        for (idx, hold, gap, key) in steps {
+            payload.append(idx)
+            payload.append(UInt8(hold >> 8))
+            payload.append(UInt8(hold & 0xFF))
+            payload.append(UInt8(gap >> 8))
+            payload.append(UInt8(gap & 0xFF))
+            payload.append(1)
+            payload.append(key)
+        }
+        let parsed = try KrCodec.parse7901Macros(payload)
+        #expect(parsed.count == 1)
+        #expect(parsed[0].macroKey == KrConstants.keyM3)
+        #expect(parsed[0].triggerMethod == 1)
+        #expect(parsed[0].cycleMs == 800)
+        #expect(parsed[0].steps.count == 5)
+        #expect(parsed[0].steps[0].keys == [0xAD])
+        #expect(parsed[0].steps[4].keys == [0xA0])
+
+        let stepPkt = KrCodec.build3ASetMacroStep(
+            macroKey: KrConstants.keyM3,
+            triggerMethod: 1,
+            stepIndex: 0,
+            holdMs: 200,
+            gapMs: 600,
+            keys: [0xAD],
+            sn: 0x42
+        )
+        #expect(stepPkt == [11, 0x3A, 0x03, 0x01, 0x00, 0x00, 0xC8, 0x02, 0x58, 0xAD, 0x42])
+        let cycPkt = KrCodec.build8001SetMacroCycle(slot: 0x03, macroKey: KrConstants.keyM3, cycleMs: 800, sn: 0x43)
+        #expect(cycPkt == [0x0A, 0x80, 0x01, 0x03, 0x03, 0x00, 0x00, 0x03, 0x20, 0x43])
+    }
+
     @Test func stickSweepTrackerFull360() {
         var sweep = StickSweepTracker()
         for deg in stride(from: 0.0, to: 360.0, by: 15.0) {

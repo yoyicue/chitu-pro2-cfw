@@ -173,6 +173,12 @@ struct KrArgs {
     /// Only execute read/dump checks (skip write+restore checks KR5/KR6/KR7)
     #[arg(long)]
     read_only: bool,
+    /// Run interactive guided 0x07 App keycode verification across physical buttons
+    #[arg(long)]
+    keytest: bool,
+    /// Per-button timeout in seconds for `--keytest`
+    #[arg(long, default_value_t = 10)]
+    keytest_timeout_secs: u64,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -323,6 +329,8 @@ async fn run() -> Result<bool> {
                 ble_name: args.ble_name,
                 ble_scan_secs: args.ble_scan_secs,
                 read_only: args.read_only,
+                interactive_keytest: args.keytest,
+                keytest_timeout_secs: args.keytest_timeout_secs,
             })
             .await?;
             report.add_suite(s);
@@ -429,6 +437,8 @@ async fn run_all_detected(args: &AllArgs, report: &mut RegressionReport) -> Resu
             ble_name: KR_BLE_DEFAULT_NAME.to_string(),
             ble_scan_secs: 6,
             read_only: args.kr_read_only,
+            interactive_keytest: false,
+            keytest_timeout_secs: 10,
         })
         .await
         {
@@ -529,6 +539,8 @@ async fn run_reboot(args: &RebootArgs) -> Result<()> {
             ble_name: KR_BLE_DEFAULT_NAME.to_string(),
             ble_scan_secs: 8,
             read_only: true,
+            interactive_keytest: false,
+            keytest_timeout_secs: 10,
         })
         .await?;
         println!("Done ({via} ACKed 0x53/12; CDC 1209:5242 will re-enumerate).");
