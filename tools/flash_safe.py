@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -27,6 +28,7 @@ import pack_chitu  # noqa: E402
 FLASH_SIZE = 0x100000
 BANK_A_ADDR = 0x003000
 BANK_B_ADDR = 0x07C000
+BANK_B_END_LIMIT = 0x0F0000
 KEY_MAC_ADDR = 0x0FF000
 
 
@@ -50,26 +52,25 @@ def find_uboot_tool(explicit: str | None) -> list[str]:
     )
 
 
-def validate_backup_1m(path: str) -> dict:
-    if not os.path.exists(path):
-        raise ValueError(f"Backup file not found: {path}")
-    raw = open(path, "rb").read()
-    if len(raw) != FLASH_SIZE:
-        raise ValueError(f"Backup size {len(raw)} B != expected 1 MiB ({FLASH_SIZE} B)")
-
-    # 1. Verify key_mac sector (0x0FF000) is not blank/erased
-    km = raw[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
-    if all(b == 0xFF for b in km) or all(b == 0x00 for b in km):
-        raise ValueError("key_mac sector (0x0FF000) looks blank — backup may be invalid!")
-
-    # 2. Verify Bank B (0x07C000) Stock golden image header & CRC-16
-    hdr_b = pack_chitu.xor32_fixed_ffff(raw[BANK_B_ADDR : BANK_B_ADDR + 32])
+def parse_bank_b_header(hdr_raw: bytes) -> tuple[int, int, int]:
+    """Validate 32-byte Bank-B dual-bank header; returns (seq, size, data_crc)."""
+    if len(hdr_raw) < 32:
+        raise ValueError(f"Bank B header too short ({len(hdr_raw)} B < 32 B)!")
+    hdr_b = pack_chitu.xor32_fixed_ffff(hdr_raw[:32])
     hcrc, flag, dcrc, seq, sz = struct.unpack("<HHHHI", hdr_b[:12])
     if flag != pack_chitu.DUAL_BANK_FLAG or hcrc != pack_chitu.crc16_jl(hdr_b[2:32]):
         raise ValueError("Bank B (0x07C000) does not have a valid 0xFE7F dual-bank header!")
-    if BANK_B_ADDR + 32 + sz > FLASH_SIZE:
-        raise ValueError(f"Bank B size 0x{sz:x} out of range!")
-    enc_b = raw[BANK_B_ADDR + 32 : BANK_B_ADDR + 32 + sz]
+    if sz < 64 or BANK_B_ADDR + 32 + sz > BANK_B_END_LIMIT:
+        raise ValueError(f"Bank B size 0x{sz:x} out of range (must fit below 0x{BANK_B_END_LIMIT:x})!")
+    return seq, sz, dcrc
+
+
+def validate_bank_b_bytes(bank_b_raw: bytes) -> dict:
+    """Validate full Bank-B dual-bank header, encrypted payload CRC-16, and app_area_head."""
+    seq, sz, dcrc = parse_bank_b_header(bank_b_raw)
+    if len(bank_b_raw) < 32 + sz:
+        raise ValueError(f"Bank B readback truncated ({len(bank_b_raw)} B < {32 + sz} B)!")
+    enc_b = bank_b_raw[32 : 32 + sz]
     calc_dcrc = pack_chitu.crc16_jl(enc_b)
     if calc_dcrc != dcrc:
         raise ValueError(f"Bank B CRC-16 mismatch (hdr=0x{dcrc:04x}, calc=0x{calc_dcrc:04x})!")
@@ -84,6 +85,22 @@ def validate_backup_1m(path: str) -> dict:
         "bank_b_crc": dcrc,
         "cfg_tool_ok": pack_chitu._extract_cfg_from_dec(dec_b) is not None,
     }
+
+
+def validate_backup_1m(path: str) -> dict:
+    if not os.path.exists(path):
+        raise ValueError(f"Backup file not found: {path}")
+    raw = open(path, "rb").read()
+    if len(raw) != FLASH_SIZE:
+        raise ValueError(f"Backup size {len(raw)} B != expected 1 MiB ({FLASH_SIZE} B)")
+
+    # 1. Verify key_mac sector (0x0FF000) is not blank/erased
+    km = raw[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
+    if all(b == 0xFF for b in km) or all(b == 0x00 for b in km):
+        raise ValueError("key_mac sector (0x0FF000) looks blank — backup may be invalid!")
+
+    # 2. Verify Bank B (0x07C000) recovery image header & CRC-16
+    return validate_bank_b_bytes(raw[BANK_B_ADDR:BANK_B_END_LIMIT])
 
 
 def run_uboot(args: argparse.Namespace, commands: list[str]) -> None:
@@ -149,9 +166,27 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 
 def cmd_rollback(args: argparse.Namespace) -> int:
-    print("Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) -> booting untouched Bank B Stock 0.22...")
+    print("Step 1/3: Reading live Bank B header (0x07C000) from device before touching Bank A...")
+    with tempfile.TemporaryDirectory(prefix="chitu_rollback_") as tmpdir:
+        hdr_path = os.path.join(tmpdir, "bank_b_hdr.bin")
+        run_uboot(args, [f"read 0x{BANK_B_ADDR:x} 0x1000 {hdr_path}"])
+        seq, sz, _ = parse_bank_b_header(open(hdr_path, "rb").read())
+
+        read_len = ((32 + sz + 0xFFF) // 0x1000) * 0x1000
+        if BANK_B_ADDR + read_len > BANK_B_END_LIMIT:
+            read_len = BANK_B_END_LIMIT - BANK_B_ADDR
+        print(f"Step 2/3: Reading & CRC-verifying live Bank B ({32 + sz} B, seq={seq})...")
+        bank_path = os.path.join(tmpdir, "bank_b_live.bin")
+        run_uboot(args, [f"read 0x{BANK_B_ADDR:x} 0x{read_len:x} {bank_path}"])
+        info = validate_bank_b_bytes(open(bank_path, "rb").read())
+        print(
+            f"  [OK] Live Bank B verified healthy: seq={info['bank_b_seq']}, "
+            f"size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}"
+        )
+
+    print("Step 3/3: Erasing ONLY Bank A 4 KB selector header (0x003000..0x003FFF) & resetting...")
     run_uboot(args, [f"erase 0x{BANK_A_ADDR:x} 0x1000", "reset"])
-    print("[DONE] Rolled back to Bank B Stock 0.22!")
+    print("[DONE] Rolled back to verified Bank B image!")
     return 0
 
 
