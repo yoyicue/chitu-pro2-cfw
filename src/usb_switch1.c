@@ -118,6 +118,8 @@ static void ns_on_ep_tx_done(uint8_t ep)
 
 static void ns_on_reset(void)
 {
+    uint8_t had_nfc = (g_sw_usb.report_mode == 0x31U || g_sw_usb.mcu_enabled
+                       || g_sw_usb.nfc_state != 0U) ? 1U : 0U;
     g_hid_active      = 0U;
     g_q_head          = 0U;
     g_q_tail          = 0U;
@@ -126,6 +128,9 @@ static void ns_on_reset(void)
     g_prev_sent_kr_04 = 0U;
     bt_ble_kr_reset_usb_tunnel();
     switch1_proto_init(&g_sw_usb, 1U);
+    if (had_nfc) {
+        g_sw_usb.mcu_req_op = (uint8_t)SW1_MCU_REQ_SUSPEND;
+    }
     g_sw_usb.rumble_dirty = 1U;
 }
 
@@ -243,6 +248,8 @@ void usb_switch1_set_mac(const uint8_t mac_le[6])
 
 void usb_switch1_tick(const gp_state_t *st)
 {
+    switch1_proto_poll_nfc_shutdown(&g_sw_usb);
+
     if (st == 0 || usb_core_active_profile() != &g_ns_profile || !usb_core_is_configured()) {
         return;
     }

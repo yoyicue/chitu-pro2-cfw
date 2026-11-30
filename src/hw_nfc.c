@@ -658,7 +658,11 @@ void hw_nfc_tick(uint32_t now_ms)
 void hw_nfc_power_down(void)
 {
     g_nfc.tag_present = g_nfc.sim_enabled ? 1U : 0U;
-    if (!g_nfc.detected || !g_nfc.rf_active) {
+    if (!g_nfc.rf_active) {
+        return;
+    }
+    if (!g_nfc.detected) {
+        g_nfc.rf_active = 0U;
         return;
     }
     if (!nfc_bus_begin()) {
@@ -674,6 +678,7 @@ int hw_nfc_poll_uid(uint8_t uid_out[HW_NFC_UID_LEN])
 {
     g_nfc.poll_cnt++;
     if (g_nfc.sim_enabled) {
+        g_nfc.rf_active = 1U;
         if (uid_out != NULL) {
             memcpy(uid_out, g_sim_uid, HW_NFC_UID_LEN);
         }
@@ -902,6 +907,7 @@ int hw_nfc_poll_uid(uint8_t uid_out[HW_NFC_UID_LEN])
     if (!g_nfc.sim_enabled) {
         return 0;
     }
+    g_nfc.rf_active = 1U;
     if (uid_out != NULL) {
         memcpy(uid_out, g_sim_uid, HW_NFC_UID_LEN);
     }

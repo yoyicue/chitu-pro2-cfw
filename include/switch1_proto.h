@@ -82,6 +82,9 @@ void switch1_proto_set_mac(switch1_proto_t *ctx, const uint8_t mac_le[6]);
 void switch1_proto_build_report30(switch1_proto_t *ctx, const gp_state_t *st,
                                   uint8_t *out, uint16_t out_len);
 
+/* Execute any pending NFC RF suspend/stop request safely on app_core (even outside 0x31 mode) */
+void switch1_proto_poll_nfc_shutdown(switch1_proto_t *ctx);
+
 /* Fill 362-byte 0x31 NFC/MCU Input Report (safe to call from app_core tick) */
 void switch1_proto_build_report31(switch1_proto_t *ctx, const gp_state_t *st,
                                   uint8_t out362[SWITCH1_REPORT31_LEN], uint32_t now_ms);

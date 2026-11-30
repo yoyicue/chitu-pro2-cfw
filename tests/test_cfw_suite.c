@@ -2990,7 +2990,103 @@ static void test_review_regression_gates(void)
         assert(hw_input_fast_edge_consume_home(&fe) == 0);
     }
 
-    printf("[PASS] Review Regression Gates (29/29: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch)\n");
+    /* 30. Exiting Amiibo 0x31 -> 0x30 (or MCU suspend / USB reset) immediately powers down NFC RF */
+    {
+        uint8_t tag_uid[HW_NFC_UID_LEN] = { 0x04U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U };
+        uint8_t tag_buf[HW_NFC_NTAG215_BYTES];
+        memset(tag_buf, 0xA5, sizeof(tag_buf));
+        hw_nfc_set_virtual_tag(1, tag_uid, tag_buf);
+        hw_nfc_power_down();
+
+        /* 30a. Classic BT / protocol path: 0x31 poll -> 0x22(suspend) + 0x03(0x30) -> RF off immediately */
+        switch1_proto_t sw_bt;
+        switch1_proto_init(&sw_bt, 0U);
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad = 8U;
+        uint8_t rep[64];
+        uint8_t r31[SWITCH1_REPORT31_LEN];
+        uint8_t r30[49];
+
+        uint8_t cmd_mode31[12]   = { 0x01U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x03U, 0x31U };
+        uint8_t cmd_mcu_res[12]  = { 0x01U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x22U, 0x01U };
+        uint8_t cmd_nfc_cfg[15]  = { 0x01U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x21U, 0x21U, 0x00U, 0x04U, 0x00U };
+        uint8_t cmd_nfc_go[13]   = { 0x11U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x02U, 0x01U, 0x00U };
+        uint8_t cmd_mcu_susp[12] = { 0x01U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x22U, 0x00U };
+        uint8_t cmd_mode30[12]   = { 0x01U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x03U, 0x30U };
+
+        switch1_proto_handle_output(&sw_bt, &st, cmd_mode31, sizeof(cmd_mode31), rep, sizeof(rep));
+        switch1_proto_handle_output(&sw_bt, &st, cmd_mcu_res, sizeof(cmd_mcu_res), rep, sizeof(rep));
+        switch1_proto_handle_output(&sw_bt, &st, cmd_nfc_cfg, sizeof(cmd_nfc_cfg), rep, sizeof(rep));
+        switch1_proto_handle_output(&sw_bt, &st, cmd_nfc_go, sizeof(cmd_nfc_go), rep, sizeof(rep));
+        switch1_proto_build_report31(&sw_bt, &st, r31, 1000U);
+        hw_nfc_info_t ni;
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 1U && sw_bt.nfc_state == 0x09U);
+
+        /* An unrelated idle context MUST NOT turn off the active NFC RF! */
+        switch1_proto_t sw_idle;
+        switch1_proto_init(&sw_idle, 0U);
+        switch1_proto_poll_nfc_shutdown(&sw_idle);
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 1U);
+
+        /* Suspend MCU + immediately switch back to 0x30 -> RF MUST shut down without another 0x31! */
+        switch1_proto_handle_output(&sw_bt, &st, cmd_mcu_susp, sizeof(cmd_mcu_susp), rep, sizeof(rep));
+        switch1_proto_handle_output(&sw_bt, &st, cmd_mode30, sizeof(cmd_mode30), rep, sizeof(rep));
+        switch1_proto_build_report30(&sw_bt, &st, r30, sizeof(r30));
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 0U && sw_bt.nfc_state == 0x00U);
+
+        /* 30b. USB Switch path: 0x31 active RF -> 0x22(0) + 0x03(0x30) -> usb_switch1_tick turns RF off */
+        const usb_profile_t *prof = usb_switch1_profile();
+        g_mock_usb_profile = prof;
+        g_mock_usb_configured = 1U;
+        g_mock_usb_tx_busy = 0U;
+        prof->on_reset();
+        prof->on_configured(1U);
+        prof->on_ep_rx(1U, cmd_mode31, sizeof(cmd_mode31));
+        prof->on_ep_rx(1U, cmd_mcu_res, sizeof(cmd_mcu_res));
+        prof->on_ep_rx(1U, cmd_nfc_cfg, sizeof(cmd_nfc_cfg));
+        prof->on_ep_rx(1U, cmd_nfc_go, sizeof(cmd_nfc_go));
+        g_mock_ms = 2000U;
+        for (uint32_t k = 0U; k < 16U; k++) {
+            g_mock_usb_tx_busy = 0U;
+            g_mock_ms += 20U;
+            usb_switch1_tick(&st);
+        }
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 1U);
+
+        prof->on_ep_rx(1U, cmd_mcu_susp, sizeof(cmd_mcu_susp));
+        prof->on_ep_rx(1U, cmd_mode30, sizeof(cmd_mode30));
+        g_mock_usb_tx_busy = 0U;
+        g_mock_ms += 20U;
+        usb_switch1_tick(&st);
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 0U);
+
+        /* 30c. USB reset while 0x31 RF is active also powers down RF on next tick */
+        prof->on_ep_rx(1U, cmd_mode31, sizeof(cmd_mode31));
+        prof->on_ep_rx(1U, cmd_mcu_res, sizeof(cmd_mcu_res));
+        prof->on_ep_rx(1U, cmd_nfc_cfg, sizeof(cmd_nfc_cfg));
+        prof->on_ep_rx(1U, cmd_nfc_go, sizeof(cmd_nfc_go));
+        for (uint32_t k = 0U; k < 16U; k++) {
+            g_mock_usb_tx_busy = 0U;
+            g_mock_ms += 20U;
+            usb_switch1_tick(&st);
+        }
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 1U);
+        prof->on_reset();
+        g_mock_usb_configured = 0U;
+        usb_switch1_tick(&st);
+        hw_nfc_get_info(&ni);
+        assert(ni.rf_active == 0U);
+        g_mock_usb_configured = 1U;
+    }
+
+    printf("[PASS] Review Regression Gates (30/30: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit)\n");
 }
 
 int main(int argc, char **argv)

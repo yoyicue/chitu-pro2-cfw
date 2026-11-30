@@ -327,12 +327,47 @@ void switch1_proto_set_mac(switch1_proto_t *ctx, const uint8_t mac_le[6])
     ctx->mac_le[3] = 0x58U;
 }
 
+void switch1_proto_poll_nfc_shutdown(switch1_proto_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    local_irq_disable();
+    uint8_t req = ctx->mcu_req_op;
+    int need_down = (req == (uint8_t)SW1_MCU_REQ_SUSPEND
+                     || req == (uint8_t)SW1_MCU_REQ_NFC_STOP) ? 1 : 0;
+    if (need_down) {
+        ctx->mcu_req_op = (uint8_t)SW1_MCU_REQ_NONE;
+    }
+    local_irq_enable();
+
+    if (need_down || ((ctx->report_mode != 0x31U || !ctx->mcu_enabled) && ctx->nfc_state != 0x00U)) {
+        hw_nfc_power_down();
+        ctx->nfc_state     = 0x00U;
+        ctx->nfc_read_frag = 0U;
+        ctx->nfc_frag_rep  = 0U;
+        ctx->nfc_miss_cnt  = 0U;
+
+        hw_nfc_info_t ni;
+        hw_nfc_get_info(&ni);
+        if (ni.rf_active) {
+            /* Shared PB7/PB9 bus was transiently busy: retry power-down on next tick */
+            local_irq_disable();
+            if (ctx->mcu_req_op == (uint8_t)SW1_MCU_REQ_NONE) {
+                ctx->mcu_req_op = (uint8_t)SW1_MCU_REQ_SUSPEND;
+            }
+            local_irq_enable();
+        }
+    }
+}
+
 void switch1_proto_build_report30(switch1_proto_t *ctx, const gp_state_t *st,
                                   uint8_t *out, uint16_t out_len)
 {
     if (ctx == NULL || out == NULL || out_len < SWITCH1_REPORT30_LEN) {
         return;
     }
+    switch1_proto_poll_nfc_shutdown(ctx);
     memset(out, 0, out_len);
     fill_header_inputs(ctx, out, 0x30U, st);
     fill_imu_block(ctx, st, out);

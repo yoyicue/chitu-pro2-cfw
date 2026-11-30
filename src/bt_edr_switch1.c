@@ -792,10 +792,7 @@ void bt_edr_switch1_tick(const gp_state_t *st, uint32_t now_ms)
     }
 #endif
 
-    if (g_sw_edr.mcu_req_op == (uint8_t)SW1_MCU_REQ_SUSPEND && !g_edr_st.connected) {
-        g_sw_edr.mcu_req_op = (uint8_t)SW1_MCU_REQ_NONE;
-        hw_nfc_power_down();
-    }
+    switch1_proto_poll_nfc_shutdown(&g_sw_edr);
 
     uint8_t hci_req = 0U;
     if (switch1_proto_consume_hci_state(&g_sw_edr, &hci_req)) {
