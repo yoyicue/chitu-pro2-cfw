@@ -413,10 +413,26 @@ public enum KrCodec {
         return pkt
     }
 
+    private static let remap6C11BudgetBytes = 254
+    private static let remap6C11StickSwapBytes = 5
+    private static let remap6C11TempM3Bytes = 6 // [M3, grp_cnt=1, type=0, cnt=2, L, R]
+    private static let remap6C11ButtonSlotCount = 20
+
+    private static func remapEntry6C11Bytes(_ entry: KrRemapSlotEntry) -> Int {
+        guard let first = entry.groups.first, !first.codes.isEmpty else {
+            return 2
+        }
+        return 2 + entry.groups.reduce(0) { $0 + 2 + $1.codes.count }
+    }
+
+    private static func isStickGroupKey(_ srcKr: UInt8) -> Bool {
+        srcKr == 0xD0 || srcKr == 0xE0 || srcKr == 0xF0
+    }
+
     /// Preflight gate before any destructive KR5 M3 write: unconditionally requires lossless export
     /// + atomic restore capability (`0x53/13`) even when `m3Macro == nil` (older firmware with a
     /// fixed 1024B export buffer can silently omit M3 when M1/M2 are populated), and rejects configs
-    /// that cannot be restored without truncation.
+    /// that cannot be restored without truncation (including the 254B `0x6C/11` table budget).
     public static func validateKR5M3Restorable(
         full6C11Entries: [KrRemapSlotEntry],
         single6C12M3: KrRemapSlotEntry,
@@ -430,6 +446,12 @@ public enum KrCodec {
                     format: "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x%04X); cannot verify whether M3 has a hidden macro",
                     fwCaps
                 )
+            )
+        }
+        let btnSlots = full6C11Entries.filter { !isStickGroupKey($0.srcKr) }.count
+        guard btnSlots >= remap6C11ButtonSlotCount else {
+            throw KrProtocolError.unexpectedReply(
+                "0x6C/11 remap dump only contains \(btnSlots)/\(remap6C11ButtonSlotCount) button slots (legacy table truncated at 254B ceiling); refusing destructive KR5 write"
             )
         }
         guard let fullM3 = full6C11Entries.first(where: { $0.srcKr == KrConstants.keyM3 }) else {
@@ -446,6 +468,25 @@ public enum KrCodec {
                     format: "M3 remap contains non-gamepad group type 0x%02X rejected by 0x6C/10 restore; refusing destructive KR5 write",
                     grp.groupType
                 )
+            )
+        }
+        let stickSwaps = full6C11Entries.filter { isStickGroupKey($0.srcKr) }.count
+        let total6C11Bytes = full6C11Entries.reduce(0) { $0 + remapEntry6C11Bytes($1) }
+        guard total6C11Bytes <= remap6C11BudgetBytes else {
+            throw KrProtocolError.unexpectedReply(
+                "0x6C/11 remap table uses \(total6C11Bytes)B > \(remap6C11BudgetBytes)B firmware budget; refusing destructive KR5 write"
+            )
+        }
+        guard stickSwaps >= 3 || total6C11Bytes + remap6C11StickSwapBytes <= remap6C11BudgetBytes else {
+            throw KrProtocolError.unexpectedReply(
+                "0x6C/11 remap table uses \(total6C11Bytes)/\(remap6C11BudgetBytes)B with only \(stickSwaps)/3 stick group swaps visible (a hidden 5B group swap may be truncated above the 254B restore budget); refusing destructive KR5 write"
+            )
+        }
+        let m3Bytes = remapEntry6C11Bytes(fullM3)
+        let tempTotal = max(0, total6C11Bytes - m3Bytes) + remap6C11TempM3Bytes
+        guard tempTotal <= remap6C11BudgetBytes else {
+            throw KrProtocolError.unexpectedReply(
+                "temporary KR5 M3=L+R write would require \(tempTotal)B > \(remap6C11BudgetBytes)B budget; refusing destructive KR5 write"
             )
         }
         let restoreLen = build6C10Set(slot: 0x00, entry: fullM3, sn: 0x00).count

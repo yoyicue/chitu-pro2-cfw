@@ -110,6 +110,11 @@ struct ChituRegressCoreTests {
         #expect(parsed == entry)
 
         // KR5 preflight MUST reject legacy mixed gamepad + mouse/keyboard M3 remaps before writing!
+        let padKeys: [UInt8] = [
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9,
+            0xAA, 0xAB, 0xAC, 0xD1, 0xD2, 0xD3, 0xD4, 0x01, 0x02,
+        ]
+        let base19 = padKeys.map { KrRemapSlotEntry(srcKr: $0, groups: [KrRemapGroup(groupType: 0x00, codes: [$0])]) }
         let mixedLegacy = KrRemapSlotEntry(
             srcKr: KrConstants.keyM3,
             groups: [
@@ -119,7 +124,7 @@ struct ChituRegressCoreTests {
         )
         #expect(throws: Error.self) {
             try KrCodec.validateKR5M3Restorable(
-                full6C11Entries: [mixedLegacy],
+                full6C11Entries: base19 + [mixedLegacy],
                 single6C12M3: mixedLegacy,
                 m3Macro: nil,
                 macroTotalPages: 1,
@@ -127,7 +132,7 @@ struct ChituRegressCoreTests {
             )
         }
         try KrCodec.validateKR5M3Restorable(
-            full6C11Entries: [entry],
+            full6C11Entries: base19 + [entry],
             single6C12M3: entry,
             m3Macro: nil,
             macroTotalPages: 1,
@@ -239,7 +244,21 @@ struct ChituRegressCoreTests {
         let cycPkt = KrCodec.build8001SetMacroCycle(slot: 0x03, macroKey: KrConstants.keyM3, cycleMs: 800, sn: 0x43)
         #expect(cycPkt == [0x0A, 0x80, 0x01, 0x03, 0x03, 0x00, 0x00, 0x03, 0x20, 0x43])
 
-        // KR5 lossless preflight gate: reject truncated 3x3 remap, >10-key macro, or 255-page ceiling
+        // KR5 lossless preflight gate: reject truncated 3x3 remap, >10-key macro, 255-page ceiling,
+        // non-gamepad legacy M3 groups, or near-254B tables with hidden truncated stick group swaps
+        func make20Slots(m3: KrRemapSlotEntry, swaps: [UInt8] = []) -> [KrRemapSlotEntry] {
+            let others: [UInt8] = [
+                0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9,
+                0xAA, 0xAB, 0xAC, 0xD1, 0xD2, 0xD3, 0xD4, 0x01, 0x02,
+            ]
+            var out = others.map { KrRemapSlotEntry(srcKr: $0, groups: [KrRemapGroup(groupType: 0x00, codes: [$0])]) }
+            out.append(m3)
+            for sg in swaps {
+                out.append(KrRemapSlotEntry(srcKr: sg, groups: [KrRemapGroup(groupType: 0x00, codes: [0xD0])]))
+            }
+            return out
+        }
+
         let full3x3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [
             KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2]),
             KrRemapGroup(groupType: 0x01, codes: [0x01, 0x02, 0x03]),
@@ -249,13 +268,15 @@ struct ChituRegressCoreTests {
             KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2]),
             KrRemapGroup(groupType: 0x01, codes: [0x01, 0x02, 0x03]),
         ])
+        let full3x3Table = make20Slots(m3: full3x3)
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: trunc2x3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: full3x3Table, single6C12M3: trunc2x3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [full3x3], single6C12M3: full3x3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: full3x3Table, single6C12M3: full3x3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         let emptyM3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [])
+        let emptyM3Table = make20Slots(m3: emptyM3)
         let macro12k = KrMacroSlotSummary(
             macroKey: KrConstants.keyM3,
             triggerMethod: 1,
@@ -263,27 +284,50 @@ struct ChituRegressCoreTests {
             steps: [KrMacroStep(index: 0, holdMs: 100, gapMs: 50, keys: Array(repeating: 0xA0, count: 12))]
         )
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: macro12k, macroTotalPages: 2, fwCaps: KrCodec.capsRequiredForMacroWrite)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: macro12k, macroTotalPages: 2, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 255, fwCaps: KrCodec.capsRequiredForMacroWrite)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 255, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 254, fwCaps: KrCodec.capsRequiredForMacroWrite)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 254, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         // Old firmware (`0x53/13` unsupported -> caps=0) MUST reject BEFORE write even when
         // m3Macro appears nil (older 1024B 0x79/01 can omit M3 when M1/M2 are populated)!
         #expect(KrCodec.parse5313Caps([0x06, 0x53, 0x13, 0x00, 0x04, 0x11]) == 0)
         #expect(KrCodec.parse5313Caps([0x08, 0x53, 0x13, 0x00, 0x00, 0x03, 0x00, 0x11]) == KrCodec.capsRequiredForMacroWrite)
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 110, fwCaps: 0)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 110, fwCaps: 0)
         }
         #expect(throws: KrProtocolError.self) {
-            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 74, fwCaps: 0)
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 74, fwCaps: 0)
+        }
+        // Oversized 253B table with only 1/3 stick swaps visible (2nd swap possibly truncated >254B) MUST reject!
+        let bigM3 = KrRemapSlotEntry(srcKr: KrConstants.keyM3, groups: [
+            KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2, 0xA3]),
+            KrRemapGroup(groupType: 0x00, codes: [0xA4, 0xA5]),
+        ])
+        var oversized253: [KrRemapSlotEntry] = []
+        for idx in 0..<19 {
+            let grps = idx < 8
+                ? [KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2, 0xA3]),
+                   KrRemapGroup(groupType: 0x00, codes: [0xA4, 0xA5, 0xA6])]
+                : [KrRemapGroup(groupType: 0x00, codes: [0xA0, 0xA1, 0xA2, 0xA3]),
+                   KrRemapGroup(groupType: 0x00, codes: [0xA4, 0xA5])]
+            oversized253.append(KrRemapSlotEntry(srcKr: UInt8(0xA0 + idx), groups: grps))
+        }
+        oversized253.append(bigM3)
+        oversized253.append(KrRemapSlotEntry(srcKr: 0xD0, groups: [KrRemapGroup(groupType: 0x00, codes: [0xE0])]))
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: oversized253, single6C12M3: bigM3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
+        }
+        // Partial button table (<20 button slots) MUST reject!
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
         // New firmware (`caps=0x0003`) + 122-page macro or empty M3 passes preflight cleanly
-        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 122, fwCaps: KrCodec.capsRequiredForMacroWrite)
-        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
+        try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 122, fwCaps: KrCodec.capsRequiredForMacroWrite)
+        try KrCodec.validateKR5M3Restorable(full6C11Entries: emptyM3Table, single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
         // Atomic `0x2E` restore packet format & concurrent-edit detection (never falls back to destructive 0x3A!)
         #expect(KrCodec.build2EMacroTrigger(macroKey: KrConstants.keyM3, method: 1, sn: 0x55) == [0x07, 0x2E, 0x00, 0x00, 0x03, 0x01, 0x55])
         try KrCodec.verifyKR5MacroAfterAtomic2E(expected: parsed[0], actual: parsed[0])

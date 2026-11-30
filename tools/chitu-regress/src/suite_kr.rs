@@ -269,10 +269,32 @@ pub fn build_3a_macro_step(
     Ok(pkt)
 }
 
+const KR_6C11_BUDGET_BYTES: usize = 254;
+const KR_6C11_STICK_SWAP_BYTES: usize = 5;
+const KR_6C11_TEMP_M3_BYTES: usize = 6; // [M3, grp_cnt=1, type=0, cnt=2, L, R]
+const KR_6C11_BUTTON_SLOT_COUNT: usize = 20;
+
+fn remap_entry_6c11_bytes(entry: &RemapSlotEntry) -> usize {
+    if entry.groups.is_empty() || entry.groups[0].1.is_empty() {
+        2
+    } else {
+        2 + entry
+            .groups
+            .iter()
+            .map(|(_, codes)| 2 + codes.len())
+            .sum::<usize>()
+    }
+}
+
+fn is_stick_group_key(src_kr: u8) -> bool {
+    matches!(src_kr, 0xD0 | 0xE0 | 0xF0)
+}
+
 /// Verifies before any destructive KR5 write that the controller's firmware advertises lossless
 /// macro export + atomic restore (`0x53/13`) — unconditionally, even when `m3_macro` appears None
 /// because older firmware with a fixed 1024B buffer can silently omit M3 when M1/M2 are full —
-/// and that the existing M3 remap and M3 macro can be restored without truncation.
+/// and that the existing M3 remap (including the full 254B `0x6C/11` budget & stick group swaps)
+/// and M3 macro can be restored without truncation.
 pub fn check_kr5_m3_restorable(
     full_6c11_entries: &[RemapSlotEntry],
     single_6c12_m3: &RemapSlotEntry,
@@ -283,6 +305,14 @@ pub fn check_kr5_m3_restorable(
     ensure!(
         (fw_caps & KR_CAPS_REQUIRED_FOR_MACRO_WRITE) == KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
         "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x{fw_caps:04X}); cannot verify whether M3 has a hidden macro"
+    );
+    let btn_slots = full_6c11_entries
+        .iter()
+        .filter(|e| !is_stick_group_key(e.src_kr))
+        .count();
+    ensure!(
+        btn_slots >= KR_6C11_BUTTON_SLOT_COUNT,
+        "0x6C/11 remap dump only contains {btn_slots}/{KR_6C11_BUTTON_SLOT_COUNT} button slots (legacy table truncated at 254B ceiling); refusing destructive KR5 write"
     );
     let full_m3 = full_6c11_entries
         .iter()
@@ -300,6 +330,25 @@ pub fn check_kr5_m3_restorable(
             "M3 remap contains non-gamepad group type 0x{gtype:02X} rejected by 0x6C/10 restore; refusing destructive KR5 write"
         );
     }
+    let stick_swaps = full_6c11_entries
+        .iter()
+        .filter(|e| is_stick_group_key(e.src_kr))
+        .count();
+    let total_6c11_bytes: usize = full_6c11_entries.iter().map(remap_entry_6c11_bytes).sum();
+    ensure!(
+        total_6c11_bytes <= KR_6C11_BUDGET_BYTES,
+        "0x6C/11 remap table uses {total_6c11_bytes}B > {KR_6C11_BUDGET_BYTES}B firmware budget; refusing destructive KR5 write"
+    );
+    ensure!(
+        stick_swaps >= 3 || total_6c11_bytes + KR_6C11_STICK_SWAP_BYTES <= KR_6C11_BUDGET_BYTES,
+        "0x6C/11 remap table uses {total_6c11_bytes}/{KR_6C11_BUDGET_BYTES}B with only {stick_swaps}/3 stick group swaps visible (a hidden 5B group swap may be truncated above the 254B restore budget); refusing destructive KR5 write"
+    );
+    let m3_bytes = remap_entry_6c11_bytes(full_m3);
+    let temp_total = total_6c11_bytes.saturating_sub(m3_bytes) + KR_6C11_TEMP_M3_BYTES;
+    ensure!(
+        temp_total <= KR_6C11_BUDGET_BYTES,
+        "temporary KR5 M3=L+R write would require {temp_total}B > {KR_6C11_BUDGET_BYTES}B budget; refusing destructive KR5 write"
+    );
     let restore_remap_len = build_6c_10_set(0x00, full_m3, 0x00).len();
     ensure!(
         restore_remap_len <= 20,
@@ -2044,14 +2093,38 @@ mod tests {
 
     #[test]
     fn kr5_preflight_blocks_lossy_complex_remaps_and_12key_macros() {
-        let full_3x3 = vec![RemapSlotEntry {
+        let make_20_slots = |m3: RemapSlotEntry, extra_codes_per_slot: usize, swaps: &[u8]| {
+            let other_keys: [u8; 19] = [
+                0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9,
+                0xAA, 0xAB, 0xAC, 0xD1, 0xD2, 0xD3, 0xD4, 0x01, 0x02,
+            ];
+            let mut v = Vec::with_capacity(20 + swaps.len());
+            for &k in &other_keys {
+                let codes = vec![k; extra_codes_per_slot.max(1)];
+                v.push(RemapSlotEntry {
+                    src_kr: k,
+                    groups: vec![(0x00, codes)],
+                });
+            }
+            v.push(m3);
+            for &sg in swaps {
+                v.push(RemapSlotEntry {
+                    src_kr: sg,
+                    groups: vec![(0x00, vec![0xD0])],
+                });
+            }
+            v
+        };
+
+        let full_3x3_entry = RemapSlotEntry {
             src_kr: KR_KEY_M3,
             groups: vec![
                 (0x00, vec![0xA0, 0xA1, 0xA2]),
                 (0x01, vec![0x01, 0x02, 0x03]),
                 (0x02, vec![0x04, 0x05, 0x06]),
             ],
-        }];
+        };
+        let full_3x3 = make_20_slots(full_3x3_entry.clone(), 1, &[]);
         let trunc_2x3 = RemapSlotEntry {
             src_kr: KR_KEY_M3,
             groups: vec![
@@ -2062,51 +2135,94 @@ mod tests {
         // Truncated 0x6C/12 vs full 0x6C/11 -> MUST reject before write!
         assert!(check_kr5_m3_restorable(&full_3x3, &trunc_2x3, None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
         // Even if equal, 3x3 = 22B > 20B 0x6C/10 frame -> MUST reject before write!
-        assert!(check_kr5_m3_restorable(&full_3x3, &full_3x3[0], None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        assert!(check_kr5_m3_restorable(&full_3x3, &full_3x3_entry, None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
 
         // Legacy mixed M3 remap (gamepad A + keyboard key, <=20B wire length) -> MUST reject before write
         // because gamepad-only firmware rejects restoring type=0x01/0x02 with 0x02!
-        let mixed_legacy_m3 = vec![RemapSlotEntry {
+        let mixed_m3_entry = RemapSlotEntry {
             src_kr: KR_KEY_M3,
             groups: vec![
                 (0x00, vec![0xA1]),
                 (0x02, vec![0x04]),
             ],
-        }];
+        };
+        let mixed_legacy_m3 = make_20_slots(mixed_m3_entry.clone(), 1, &[]);
         let mixed_err = check_kr5_m3_restorable(
             &mixed_legacy_m3,
-            &mixed_legacy_m3[0],
+            &mixed_m3_entry,
             None,
             1,
             KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
         )
         .unwrap_err();
         assert!(format!("{mixed_err:#}").contains("non-gamepad group type 0x02"));
-        let gamepad_only_m3 = vec![RemapSlotEntry {
+        let gamepad_m3_entry = RemapSlotEntry {
             src_kr: KR_KEY_M3,
             groups: vec![(0x00, vec![0xA1, 0xA0])],
-        }];
+        };
+        let gamepad_only_m3 = make_20_slots(gamepad_m3_entry.clone(), 1, &[]);
         assert!(check_kr5_m3_restorable(
             &gamepad_only_m3,
-            &gamepad_only_m3[0],
+            &gamepad_m3_entry,
             None,
             1,
             KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
         )
         .is_ok());
 
+        // Legacy oversized table where 20 button slots fit in 248B + 1 stick swap (total 253B)
+        // while a 2nd stick swap was truncated above the 254B ceiling -> MUST reject before write!
+        // 19 button slots with 2 groups each: build exact 248B across 20 button slots + 1 swap = 253B.
+        let big_m3_entry = RemapSlotEntry {
+            src_kr: KR_KEY_M3,
+            groups: vec![(0x00, vec![0xA0, 0xA1, 0xA2, 0xA3]), (0x00, vec![0xA4, 0xA5])], // 2 + 6 + 4 = 12B
+        };
+        let mut oversized_253 = Vec::new();
+        for idx in 0..19u8 {
+            // 19 * 12B = 228B; make 8 of them 13B -> 236B; + 12B M3 = 248B; + 1 swap (5B) = 253B
+            let grp = if idx < 8 {
+                vec![(0x00, vec![0xA0, 0xA1, 0xA2, 0xA3]), (0x00, vec![0xA4, 0xA5, 0xA6])] // 13B
+            } else {
+                vec![(0x00, vec![0xA0, 0xA1, 0xA2, 0xA3]), (0x00, vec![0xA4, 0xA5])] // 12B
+            };
+            oversized_253.push(RemapSlotEntry { src_kr: 0xA0 + idx, groups: grp });
+        }
+        oversized_253.push(big_m3_entry.clone());
+        oversized_253.push(RemapSlotEntry { src_kr: 0xD0, groups: vec![(0x00, vec![0xE0])] });
+        let ov_err = check_kr5_m3_restorable(
+            &oversized_253,
+            &big_m3_entry,
+            None,
+            1,
+            KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
+        )
+        .unwrap_err();
+        assert!(format!("{ov_err:#}").contains("hidden 5B group swap"));
+
+        // Truncated button table (<20 button slots) -> MUST reject before write!
+        let partial_table = vec![gamepad_m3_entry.clone()];
+        assert!(check_kr5_m3_restorable(
+            &partial_table,
+            &gamepad_m3_entry,
+            None,
+            1,
+            KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
+        )
+        .is_err());
+
         // 12-key macro step -> MUST reject before write!
-        let empty_m3 = vec![RemapSlotEntry {
+        let empty_m3_entry = RemapSlotEntry {
             src_kr: KR_KEY_M3,
             groups: vec![],
-        }];
+        };
+        let empty_m3 = make_20_slots(empty_m3_entry.clone(), 1, &[]);
         let macro_12k = KrMacroSlotSummary {
             macro_key: KR_KEY_M3,
             trigger_method: 1,
             cycle_ms: 800,
             steps: vec![(0, 100, 50, vec![0xA0; 12])],
         };
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_12k), 2, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, Some(&macro_12k), 2, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
         // 255-page (and 254-page) macro stream -> MUST reject before write!
         let macro_ok = KrMacroSlotSummary {
             macro_key: KR_KEY_M3,
@@ -2114,17 +2230,17 @@ mod tests {
             cycle_ms: 800,
             steps: vec![(0, 200, 600, vec![0xAD])],
         };
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 255, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 254, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, Some(&macro_ok), 255, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, Some(&macro_ok), 254, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
         // Old firmware (`0x53/13` unsupported -> caps=0) MUST reject BEFORE write even when
         // m3_macro appears None (older 1024B 0x79/01 can omit the entire M3 slot when M1/M2 are full)!
         assert_eq!(parse_53_13_caps(&[0x06, 0x53, 0x13, 0x00, 0x04, 0x11]), 0);
         assert_eq!(parse_53_13_caps(&[0x08, 0x53, 0x13, 0x00, 0x00, 0x03, 0x00, 0x11]), 0x0003);
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 110, 0).is_err());
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], None, 74, 0).is_err());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, Some(&macro_ok), 110, 0).is_err());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, None, 74, 0).is_err());
         // New firmware (`caps=0x0003`) + 122-page (3x80 single-key) macro or empty M3 -> PASSES preflight cleanly!
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 122, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, Some(&macro_ok), 122, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3_entry, None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
         // Atomic `0x2E` restore packet format & concurrent-modification detection (no destructive 0x3A fallback)
         assert_eq!(build_2e_macro_trigger(KR_KEY_M3, 1, 0x55), [0x07, 0x2E, 0x00, 0x00, 0x03, 0x01, 0x55]);
         assert!(verify_kr5_macro_after_atomic_2e(&macro_ok, Some(&macro_ok)).is_ok());
