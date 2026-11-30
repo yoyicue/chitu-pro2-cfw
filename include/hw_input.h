@@ -83,4 +83,48 @@ int     hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw);
 uint8_t hw_input_udlr_to_dpad(uint8_t udlr_mask);
 uint8_t hw_input_dpad_to_udlr(uint8_t dpad);
 
+/* Fast-scan (1..4 ms) button rising-edge latch consumed by the 200 ms combo/arbitration loop so
+ * brief taps of A (save stick calibration) or Home (wireless reconnect) are never dropped. */
+typedef struct {
+    uint32_t prev_btns;
+    uint8_t  stick_cal_a_rise;
+    uint8_t  home_rise;
+} hw_input_fast_edge_t;
+
+static inline void hw_input_fast_edge_init(hw_input_fast_edge_t *fe, uint32_t initial_btns)
+{
+    fe->prev_btns        = initial_btns;
+    fe->stick_cal_a_rise = 0U;
+    fe->home_rise        = 0U;
+}
+
+static inline void hw_input_fast_edge_sample(hw_input_fast_edge_t *fe, uint32_t raw_btns,
+                                             uint8_t stick_cal_active)
+{
+    uint32_t rise = raw_btns & ~fe->prev_btns;
+    fe->prev_btns = raw_btns;
+    if (!stick_cal_active) {
+        fe->stick_cal_a_rise = 0U;
+    } else if ((rise & GP_BTN_A) != 0U && (raw_btns & (GP_BTN_CFG | GP_BTN_HOME)) == 0U) {
+        fe->stick_cal_a_rise = 1U;
+    }
+    if ((rise & GP_BTN_HOME) != 0U && (raw_btns & (GP_BTN_X | GP_BTN_Y | GP_BTN_CFG)) == 0U) {
+        fe->home_rise = 1U;
+    }
+}
+
+static inline int hw_input_fast_edge_consume_stick_cal_a(hw_input_fast_edge_t *fe)
+{
+    int v = fe->stick_cal_a_rise ? 1 : 0;
+    fe->stick_cal_a_rise = 0U;
+    return v;
+}
+
+static inline int hw_input_fast_edge_consume_home(hw_input_fast_edge_t *fe)
+{
+    int v = fe->home_rise ? 1 : 0;
+    fe->home_rise = 0U;
+    return v;
+}
+
 #endif /* __HW_INPUT_H__ */

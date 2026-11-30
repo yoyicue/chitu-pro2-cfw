@@ -2943,7 +2943,54 @@ static void test_review_regression_gates(void)
         assert(bt_edr_switch1_should_send_3f(0, 250U) == 1);
     }
 
-    printf("[PASS] Review Regression Gates (28/28: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change)\n");
+    /* 29. Fast-scan edge latch captures 80 ms short A (stick cal save) & Home (reconnect) inside 200 ms window */
+    {
+        hw_input_fast_edge_t fe;
+        hw_input_fast_edge_init(&fe, 0U);
+
+        /* 29a. 80 ms (20 x 4 ms) A press strictly inside (0..200 ms) while stick cal is active */
+        for (uint32_t t = 4U; t <= 196U; t += 4U) {
+            uint32_t btns = (t >= 40U && t < 120U) ? GP_BTN_A : 0U;
+            hw_input_fast_edge_sample(&fe, btns, 1U);
+        }
+        /* At t=200 ms raw button is already 0, yet latched A edge MUST be consumed once! */
+        assert(hw_input_fast_edge_consume_stick_cal_a(&fe) == 1);
+        assert(hw_input_fast_edge_consume_stick_cal_a(&fe) == 0);
+
+        /* 29b. A pressed while stick cal is INACTIVE MUST NOT leak stale edge when cal starts later */
+        hw_input_fast_edge_sample(&fe, GP_BTN_A, 0U);
+        hw_input_fast_edge_sample(&fe, 0U, 0U);
+        assert(hw_input_fast_edge_consume_stick_cal_a(&fe) == 0);
+
+        /* 29c. CFG+A or Home+A during stick cal MUST NOT trigger save */
+        hw_input_fast_edge_sample(&fe, GP_BTN_CFG | GP_BTN_A, 1U);
+        hw_input_fast_edge_sample(&fe, 0U, 1U);
+        assert(hw_input_fast_edge_consume_stick_cal_a(&fe) == 0);
+
+        /* 29d. 80 ms (20 x 4 ms) Home press strictly inside (0..200 ms) latches reconnect edge */
+        for (uint32_t t = 4U; t <= 196U; t += 4U) {
+            uint32_t btns = (t >= 40U && t < 120U) ? GP_BTN_HOME : 0U;
+            hw_input_fast_edge_sample(&fe, btns, 0U);
+        }
+        assert(hw_input_fast_edge_consume_home(&fe) == 1);
+        assert(hw_input_fast_edge_consume_home(&fe) == 0);
+
+        /* 29e. Holding Home across two 200 ms ticks triggers edge ONLY on first tick */
+        hw_input_fast_edge_sample(&fe, GP_BTN_HOME, 0U);
+        assert(hw_input_fast_edge_consume_home(&fe) == 1);
+        hw_input_fast_edge_sample(&fe, GP_BTN_HOME, 0U);
+        assert(hw_input_fast_edge_consume_home(&fe) == 0);
+        hw_input_fast_edge_sample(&fe, 0U, 0U);
+
+        /* 29f. X+Y+Home or CFG+Home combos MUST NOT latch standalone Home reconnect */
+        hw_input_fast_edge_sample(&fe, GP_BTN_X | GP_BTN_Y | GP_BTN_HOME, 0U);
+        hw_input_fast_edge_sample(&fe, 0U, 0U);
+        hw_input_fast_edge_sample(&fe, GP_BTN_CFG | GP_BTN_HOME, 0U);
+        hw_input_fast_edge_sample(&fe, 0U, 0U);
+        assert(hw_input_fast_edge_consume_home(&fe) == 0);
+    }
+
+    printf("[PASS] Review Regression Gates (29/29: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch)\n");
 }
 
 int main(int argc, char **argv)

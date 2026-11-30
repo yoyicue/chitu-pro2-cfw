@@ -1907,8 +1907,8 @@ void cfw_main(void)
     uint8_t  vbus_cand        = g_raw.vbus_present;
     uint32_t vbus_cand_ms     = now0;
     hw_dock_init(&g_dock, now0);
-    int      prev_home        = 0;
-    int      prev_btna        = 0;
+    hw_input_fast_edge_t fast_edges;
+    hw_input_fast_edge_init(&fast_edges, g_raw_state.buttons);
     int      prev_dtr         = 0;
     int      prev_cr          = 0;
 
@@ -2004,6 +2004,8 @@ void cfw_main(void)
         if ((uint32_t)(now - last_btn_ms) >= btn_period) {
             last_btn_ms = now;
             hw_input_scan_buttons(&g_raw_state, &g_raw);
+            hw_input_fast_edge_sample(&fast_edges, g_raw_state.buttons,
+                                      hw_input_stick_cal_is_active());
             cfw_input_engine_tick(&g_raw_state, &g_state, now);
 
             {
@@ -2527,13 +2529,12 @@ void cfw_main(void)
         /* 7. Stock-Aligned Button Combos, Wireless Arbitration & Auto-Sleep every 200 ms */
         if ((uint32_t)(now - last_combo_ms) >= 200U) {
             last_combo_ms = now;
-            uint32_t rb    = g_raw_state.buttons;
-            int      home  = ((rb & GP_BTN_HOME) != 0U) ? 1 : 0;
-            int      btna  = ((rb & GP_BTN_A)    != 0U) ? 1 : 0;
-            int      cfgk  = ((rb & GP_BTN_CFG)  != 0U) ? 1 : 0;
+            uint32_t rb         = g_raw_state.buttons;
+            int      a_cal_rise = hw_input_fast_edge_consume_stick_cal_a(&fast_edges);
+            int      home_rise  = hw_input_fast_edge_consume_home(&fast_edges);
 
-            /* Finish active physical stick calibration on 'A' press */
-            if (hw_input_stick_cal_is_active() && btna && !prev_btna && !cfgk && !home) {
+            /* Finish active physical stick calibration on latched 'A' press */
+            if (hw_input_stick_cal_is_active() && a_cal_rise) {
                 hw_stick_cal_t new_sc;
                 int sc_ok = hw_input_stick_cal_finish(&new_sc);
                 bt_ble_kr_notify_stick_cal_done(sc_ok);
@@ -2862,7 +2863,7 @@ void cfw_main(void)
                                     ;
                     if (can_edr_page && !wired_suppress && !g_dock.dock_standby
                         && !sw_wake_pending && !bt_core_edr_wake_is_active()
-                        && !bt_edr_switch1_is_connected() && home && !prev_home
+                        && !bt_edr_switch1_is_connected() && home_rise
                         && bt_bond_store_get_last_edr_ex(prof_idx, 0)) {
                         if (pair_forced) {
                             pair_forced    = 0U;
@@ -2916,8 +2917,6 @@ void cfw_main(void)
                     (void)hw_power_enter_soft_poweroff(sr, 0);
                 }
             }
-            prev_home = home;
-            prev_btna = btna;
             wdt_clear();
         }
 
