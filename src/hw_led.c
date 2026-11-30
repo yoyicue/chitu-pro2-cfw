@@ -617,16 +617,20 @@ void hw_led_tick(uint32_t now_ms, const hw_led_input_t *in)
 
     commit_logo_if_changed(r, g, b);
 
-    /* Player 1-4 LEDs (+ Active Turbo rate blink overlay) */
+    /* Player 1-4 LEDs (+ Active Turbo rate blink overlay; brightness 0 turns P1-P4 off) */
     uint8_t p4 = 0x01U;
     if (in->connected) {
-        p4 = (in->host_led_mask != 0U) ? (in->host_led_mask & 0x0FU) : 0x01U;
-        if (in->turbo_firing) {
-            /* Blink assigned player mask at active Turbo rate (clamped to 20 Hz tick resolution) */
-            uint32_t hz  = (in->turbo_rate_hz > 0U) ? in->turbo_rate_hz : 8U;
-            uint32_t div = (hz >= 10U) ? 1U : (10U / hz);
-            if (((g_tick_cnt / div) & 1U) != 0U) {
-                p4 = 0x00U;
+        if (cfw_cfg_get()->aisle_light_bright == 0U && !in->turbo_firing) {
+            p4 = 0x00U;
+        } else {
+            p4 = (in->host_led_mask != 0U) ? (in->host_led_mask & 0x0FU) : 0x01U;
+            if (in->turbo_firing) {
+                /* Blink assigned player mask at active Turbo rate (clamped to 20 Hz tick resolution) */
+                uint32_t hz  = (in->turbo_rate_hz > 0U) ? in->turbo_rate_hz : 8U;
+                uint32_t div = (hz >= 10U) ? 1U : (10U / hz);
+                if (((g_tick_cnt / div) & 1U) != 0U) {
+                    p4 = 0x00U;
+                }
             }
         }
     } else if (in->mode == (uint8_t)HW_LED_MODE_SWITCH1) {

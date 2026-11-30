@@ -1160,6 +1160,8 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
         cfw_cfg_reset_defaults(1);
         bt_ble_kr_sync_from_cfg();
         local_irq_disable();
+        kr_discard_macro_rec_queue();
+        g_macro_rec_owner = 0U;
         g_cfg_reset_dirty = 1U;
         if (g_kr.poll_rate_hz != prev_hz) {
             g_poll_rate_dirty = 1U;
@@ -1611,6 +1613,11 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
         kr_send_ack4(dst, 0x3CU, 0x00U, sn);
     } else if (cmd == 0x46U) {
         uint8_t my_owner = (dst == KR_DST_USB) ? 2U : 1U;
+        cfw_input_status_t ist;
+        cfw_input_get_status(&ist);
+        if (ist.macro_recording != (uint8_t)CFW_MACRO_REC_BLE) {
+            g_macro_rec_owner = 0U;
+        }
         if (g_macro_rec_owner != 0U && g_macro_rec_owner != my_owner) {
             kr_send_ack4(dst, 0x46U, 0x01U, sn);
         } else {
@@ -1623,6 +1630,11 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
         }
     } else if (cmd == 0x47U) {
         uint8_t my_owner = (dst == KR_DST_USB) ? 2U : 1U;
+        cfw_input_status_t ist;
+        cfw_input_get_status(&ist);
+        if (ist.macro_recording != (uint8_t)CFW_MACRO_REC_BLE) {
+            g_macro_rec_owner = 0U;
+        }
         if (g_macro_rec_owner != 0U && g_macro_rec_owner != my_owner) {
             kr_send_ack4(dst, 0x47U, 0x01U, sn);
         } else {
@@ -2528,6 +2540,14 @@ void bt_ble_kr_sync_from_cfg(void)
     g_kr.sleep_min    = cfg->sleep_min;
     g_kr.poll_rate_hz = cfg->poll_rate_hz;
     g_kr.dock_wake    = cfg->dock_wake;
+}
+
+void bt_ble_kr_reset_macro_rec_owner(void)
+{
+    local_irq_disable();
+    kr_discard_macro_rec_queue();
+    g_macro_rec_owner = 0U;
+    local_irq_enable();
 }
 
 static void kr_process_ota_rx_q(uint32_t now_ms)

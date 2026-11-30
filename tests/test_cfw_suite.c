@@ -42,6 +42,7 @@
 #include "hw_power.h"
 #include "switch1_proto.h"
 #include "usb_core.h"
+#include "usb_cdc.h"
 #include "usb_switch1.h"
 #include "usb_xbox360.h"
 #include "usb_xbox_gip.h"
@@ -148,13 +149,45 @@ static uint8_t  g_mock_usb_fail_next_tx;
 static uint32_t g_mock_usb_tx_cnt;
 static uint8_t  g_mock_usb_tx_ids[256];
 static uint8_t  g_mock_usb_tx_kr_cmds[256];
+static uint8_t  g_mock_cdc_tx_buf[2048];
+static uint32_t g_mock_cdc_tx_len;
 
 const usb_profile_t *usb_core_active_profile(void) { return g_mock_usb_profile; }
 int  usb_core_is_configured(void) { return g_mock_usb_configured ? 1 : 0; }
 const char *usb_core_get_serial(void) { return "000000000000"; }
+void usb_core_set_serial(const char *serial) { (void)serial; }
+void usb_core_start(const usb_profile_t *profile)
+{
+    g_mock_usb_profile    = profile;
+    g_mock_usb_configured = 1U;
+    g_mock_usb_tx_busy    = 0U;
+    if (profile != NULL && profile->on_reset != NULL) {
+        profile->on_reset();
+    }
+    if (profile != NULL && profile->on_configured != NULL) {
+        profile->on_configured(1U);
+    }
+}
+void usb_core_stop(void)
+{
+    g_mock_usb_profile    = NULL;
+    g_mock_usb_configured = 0U;
+    g_mock_usb_tx_busy    = 0U;
+}
+void usb_core_get_stats(usb_core_stats_t *out)
+{
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        out->configured = g_mock_usb_configured;
+    }
+}
 void usb_core_ep_config_in(uint8_t ep, uint8_t intr_en) { (void)ep; (void)intr_en; }
 void usb_core_ep_config_out(uint8_t ep, uint8_t intr_en) { (void)ep; (void)intr_en; }
 void usb_core_ep0_ack(void) {}
+void usb_core_ep0_recv(void *dst, uint16_t len, void (*on_done)(uint16_t got))
+{
+    (void)dst; (void)len; (void)on_done;
+}
 void usb_core_ep0_send(const void *data, uint16_t len, uint16_t wLength)
 {
     (void)data; (void)len; (void)wLength;
@@ -162,15 +195,22 @@ void usb_core_ep0_send(const void *data, uint16_t len, uint16_t wLength)
 int usb_core_ep_tx_busy(uint8_t ep) { (void)ep; return g_mock_usb_tx_busy ? 1 : 0; }
 int usb_core_ep_tx_locked(uint8_t ep, const void *data, uint16_t len)
 {
-    (void)ep;
     if (g_mock_usb_fail_next_tx) {
         g_mock_usb_fail_next_tx = 0U;
         return 0;
     }
-    if (!g_mock_usb_configured || g_mock_usb_tx_busy || data == NULL || len == 0U) {
+    if (!g_mock_usb_configured || g_mock_usb_tx_busy) {
         return 0;
     }
+    if (data == NULL || len == 0U) {
+        g_mock_usb_tx_busy = 1U;
+        return 1;
+    }
     const uint8_t *b = (const uint8_t *)data;
+    if (ep == 3U && g_mock_cdc_tx_len + len <= sizeof(g_mock_cdc_tx_buf)) {
+        memcpy(&g_mock_cdc_tx_buf[g_mock_cdc_tx_len], b, len);
+        g_mock_cdc_tx_len += len;
+    }
     if (g_mock_usb_tx_cnt < 256U) {
         g_mock_usb_tx_ids[g_mock_usb_tx_cnt]     = b[0];
         g_mock_usb_tx_kr_cmds[g_mock_usb_tx_cnt] = (len >= 3U) ? b[2] : 0U;
@@ -4123,7 +4163,95 @@ static void test_review_regression_gates(void)
         bt_ble_hogp_on_disconnect();
     }
 
-    printf("[PASS] Review Regression Gates (53/53: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home)\n");
+    /* 54. Factory reset (`0x05/01`) clears macro-recording transport ownership so BLE is never wedged busy */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* USB starts macro recording (0x46) -> owns session; BLE 0x46 gets busy (0x01) */
+        uint8_t start_rec[3] = { 3U, 0x46U, 0x11U };
+        bt_ble_kr_process_usb_packet(start_rec, sizeof(start_rec));
+        uint8_t ursp[20], ulen = 0U;
+        assert(bt_ble_kr_peek_usb_reply(ursp, &ulen) && ursp[1] == 0x46U && ursp[2] == 0x00U);
+        bt_ble_kr_consume_usb_reply();
+
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, start_rec, sizeof(start_rec));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x46U && g_cap_pkts[0].data[2] == 0x01U);
+
+        /* Factory reset via USB (0x05/01) + main-loop engine reset -> clears owner cleanly */
+        uint8_t rst[5] = { 5U, 0x05U, 0x01U, 0x03U, 0x12U };
+        bt_ble_kr_process_usb_packet(rst, sizeof(rst));
+        assert(bt_ble_kr_peek_usb_reply(ursp, &ulen) && ursp[1] == 0x05U);
+        bt_ble_kr_consume_usb_reply();
+        assert(bt_ble_kr_consume_cfg_reset() == 1);
+        cfw_input_engine_reset_state();
+        bt_ble_kr_reset_macro_rec_owner();
+
+        /* BLE 0x46 now succeeds with 0x00 (NOT busy 0x01!) */
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, start_rec, sizeof(start_rec));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x46U && g_cap_pkts[0].data[2] == 0x00U);
+        cfw_input_engine_reset_state();
+        bt_ble_kr_reset_macro_rec_owner();
+    }
+
+    /* 55. Player indicator brightness 0 (`0x70/0A`) turns off connected P1-P4 LEDs while reading back 0 */
+    {
+        cfw_cfg_reset_defaults(1);
+        hw_led_init(160U);
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        hw_led_input_t lin;
+        memset(&lin, 0, sizeof(lin));
+        lin.mode          = (uint8_t)HW_LED_MODE_SWITCH1;
+        lin.connected     = 1U;
+        lin.host_led_mask = 0x01U;
+        hw_led_tick(100U, &lin);
+        hw_led_status_t linfo;
+        hw_led_get_status(&linfo);
+        assert(linfo.cur_p4_mask == 0x01U);
+
+        /* Write brightness 0 via BLE 0x70/0A -> 0x70/0B returns 0 AND P1-P4 turns OFF */
+        uint8_t set_b0[6] = { 6U, 0x70U, 0x0AU, 0x03U, 0U, 0x31U };
+        uint8_t qry_b[5]  = { 5U, 0x70U, 0x0BU, 0x03U, 0x32U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_b0, sizeof(set_b0));
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_b, sizeof(qry_b));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x70U &&
+               g_cap_pkts[0].data[2] == 0x0BU && g_cap_pkts[0].data[4] == 0U);
+        hw_led_tick(150U, &lin);
+        hw_led_get_status(&linfo);
+        assert(linfo.cur_p4_mask == 0x00U);
+    }
+
+    /* 56. USB CDC TX ring holds full >=1200B `bt` diagnostic output without tail truncation */
+    {
+        g_mock_cdc_tx_len = 0U;
+        usb_cdc_init();
+        /* Construct 1200B burst ending with "BondFlash: ok\r\n" while EP3 IN is slow to drain */
+        char big_diag[1216];
+        memset(big_diag, 'X', 1185U);
+        memcpy(&big_diag[1185], "BondFlash: ok\r\n", 16U); /* includes NUL */
+        usb_cdc_puts(big_diag);
+        /* Drain all queued 64B Bulk IN packets via on_ep_tx_done */
+        const usb_profile_t *cp = usb_core_active_profile();
+        assert(cp != NULL && cp->on_ep_tx_done != NULL);
+        for (uint32_t k = 0U; k < 64U && g_mock_usb_tx_busy; k++) {
+            g_mock_usb_tx_busy = 0U;
+            cp->on_ep_tx_done(3U);
+        }
+        assert(g_mock_cdc_tx_len == 1200U);
+        assert(memcmp(&g_mock_cdc_tx_buf[1185], "BondFlash: ok\r\n", 15U) == 0);
+        usb_cdc_deinit();
+    }
+
+    printf("[PASS] Review Regression Gates (56/56: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst)\n");
 }
 
 int main(int argc, char **argv)

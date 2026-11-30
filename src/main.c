@@ -573,6 +573,7 @@ static void cdc_cmd_cfg(const char *arg)
     if (str_eq(arg, "reset")) {
         cfw_cfg_reset_defaults(1);
         cfw_input_engine_reset_state();
+        bt_ble_kr_reset_macro_rec_owner();
         g_pc_use_x360 = cfw_cfg_get()->pc_use_x360;
         apply_runtime_cfg();
         int rc = cfw_cfg_flush_until_clean();
@@ -583,6 +584,7 @@ static void cdc_cmd_cfg(const char *arg)
     if (str_eq(arg, "erase")) {
         int rc = cfw_cfg_erase_all();
         cfw_input_engine_reset_state();
+        bt_ble_kr_reset_macro_rec_owner();
         g_pc_use_x360 = 0U;
         apply_runtime_cfg();
         usb_cdc_puts("Cfg erase : rc="); cdc_put_i32(rc);
@@ -2119,6 +2121,7 @@ void cfw_main(void)
                 if (bt_ble_kr_consume_cfg_reset()) {
                     uint8_t prev_iv = current_xbox_poll_iv();
                     cfw_input_engine_reset_state();
+                    bt_ble_kr_reset_macro_rec_owner();
                     g_pc_use_x360 = cfw_cfg_get()->pc_use_x360;
                     apply_runtime_cfg();
                     maybe_reenum_xbox_usb(vbus_stable, prev_iv);

@@ -23,7 +23,7 @@
 #define CDC_EP_BULK_IN  3U
 
 #define CDC_RX_RING_SIZE 256U
-#define CDC_TX_RING_SIZE 512U
+#define CDC_TX_RING_SIZE 2048U
 
 static const uint8_t g_cdc_desc_device[18] = {
     18, 0x01,               /* bLength, DEVICE */
@@ -247,9 +247,26 @@ uint32_t usb_cdc_tx_write(const void *data, uint32_t len)
     return written;
 }
 
+static void cdc_write_all_bounded(const uint8_t *src, uint32_t len, uint32_t max_wait_ms)
+{
+    uint32_t off   = 0U;
+    uint32_t start = br23_millis();
+    while (off < len) {
+        uint32_t n = usb_cdc_tx_write(&src[off], len - off);
+        if (n > 0U) {
+            off  += n;
+            start = br23_millis();
+            continue;
+        }
+        if (!usb_cdc_is_configured() || (uint32_t)(br23_millis() - start) >= max_wait_ms) {
+            break;
+        }
+    }
+}
+
 void usb_cdc_putc(char c)
 {
-    (void)usb_cdc_tx_write(&c, 1U);
+    cdc_write_all_bounded((const uint8_t *)&c, 1U, 40U);
 }
 
 void usb_cdc_puts(const char *s)
@@ -259,7 +276,7 @@ void usb_cdc_puts(const char *s)
         len++;
     }
     if (len > 0U) {
-        (void)usb_cdc_tx_write(s, len);
+        cdc_write_all_bounded((const uint8_t *)s, len, 40U);
     }
 }
 

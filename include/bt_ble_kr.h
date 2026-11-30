@@ -92,6 +92,7 @@ int  bt_ble_kr_consume_stick_cfg_changed(void);
 int  bt_ble_kr_consume_cfg_reset(void);
 int  bt_ble_kr_consume_cal_cmd(kr_cal_cmd_t *cmd_out);
 int  bt_ble_kr_consume_cdc_req(void);
+void bt_ble_kr_reset_macro_rec_owner(void);
 
 void bt_ble_kr_get_stats(bt_ble_kr_stats_t *out);
 
