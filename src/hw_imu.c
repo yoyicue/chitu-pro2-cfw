@@ -90,10 +90,8 @@ void hw_imu_normalize_axes(uint8_t chip_id, int16_t raw[6])
 }
 
 /* Single source of truth for per-chip 16-bit register byte order:
- *   1 = little-endian (LSM330TR, BMI160, QMI8658 AX_L@0x35/AX_H@0x36, LSM6DS* family)
- *   0 = big-endian    (ICM/MPU, ICM426xx, SC7I22)
- * Note: QMI8658 CTRL1=0x60 enables ADDR_AI (bit 6) and MSB-first serial bit order (bit 5);
- * its 16-bit axis registers 0x35..0x40 (AX_L..GZ_H) remain little-endian (low byte first). */
+ *   1 = little-endian (LSM330TR, BMI160, QMI8658 CTRL1=0x40 BE=0, LSM6DS* family)
+ *   0 = big-endian    (ICM/MPU, ICM426xx, SC7I22) */
 uint8_t hw_imu_chip_is_le(uint8_t chip_id)
 {
     if (chip_id == 1U || chip_id == 13U || (chip_id >= 14U && chip_id <= 21U)) {
@@ -576,9 +574,9 @@ static const uint8_t init_icm426[] = {
 static const uint8_t init_bmi160[] = {
     0x11, 0x7E, 0x15, 0x7E, 0x28, 0x40, 0x08, 0x41, 0x28, 0x42, 0x00, 0x43
 };
-/* QMI8658: CTRL1=0x60 (ADDR_AI), CTRL2=0x24 (+/-8g, 500Hz, aST=0), CTRL3=0x74 (+/-2048dps, 500Hz, gST=0) */
+/* QMI8658: CTRL1=0x40 (ADDR_AI=1, BE=0 LE), CTRL2=0x24 (+/-8g, 500Hz, aST=0), CTRL3=0x74 (+/-2048dps, 500Hz, gST=0) */
 static const uint8_t init_qmi8658[] = {
-    0x60, 0x02, 0x24, 0x03, 0x74, 0x04, 0x00, 0x06,
+    0x40, 0x02, 0x24, 0x03, 0x74, 0x04, 0x00, 0x06,
     0x01, 0x0B, 0x12, 0x0A, 0x00, 0x0A, 0xC3, 0x08
 };
 static const uint8_t init_lsm_69_alt[] = {
@@ -652,13 +650,26 @@ static void i2c_bus_recover_locked(void)
     I2C_DLY_H();
 }
 
+static void imu_neutralize_fault(gp_imu_sample_t *out_sample)
+{
+    g_imu.raw_gx = 0;
+    g_imu.raw_gy = 0;
+    g_imu.raw_gz = 0;
+    if (g_imu.calibrating) {
+        g_imu.cal_still_cnt = 0U;
+    }
+    if (out_sample != 0) {
+        *out_sample = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
+    }
+}
+
 static void imu_schedule_reprobe(uint32_t now, int immediate)
 {
     g_imu.detected        = 0U;
     g_imu_consec_err      = 0U;
     g_imu_drdy_miss       = 0U;
     g_imu_reinit_active   = 0U;
-    hw_imu_health_reset(&g_imu_health);
+    hw_imu_health_on_reinit(&g_imu_health);
     g_imu_last_reprobe_ms = now;
     if (immediate) {
         g_imu_reprobe_now = 1U;
@@ -787,7 +798,7 @@ static int imu_reprobe_step_nb(uint32_t now)
     g_imu_reinit_active   = 0U;
     g_imu_reprobe_now     = 0U;
     g_imu_last_reprobe_ms = now;
-    hw_imu_health_reset(&g_imu_health);
+    hw_imu_health_on_reinit(&g_imu_health);
     return 1;
 }
 
@@ -887,9 +898,15 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
     if (!g_imu.detected || g_imu.table_idx >= IMU_TABLE_LEN) {
         /* Strictly non-blocking re-probe/re-init (zero br23_delay_ms so button scan never stalls) */
         if (!imu_reprobe_step_nb(now)) {
+            if (g_imu_health.frozen_latched) {
+                imu_neutralize_fault(out_sample);
+            }
             return 0;
         }
         if (!g_imu.detected || g_imu.table_idx >= IMU_TABLE_LEN) {
+            if (g_imu_health.frozen_latched) {
+                imu_neutralize_fault(out_sample);
+            }
             return 0;
         }
     }
@@ -915,9 +932,7 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
         if ((drdy & 0x01U) == 0U) {
             i2c_bus_release();
             if (++g_imu_drdy_miss >= HW_IMU_STALE_LIMIT) {
-                g_imu.raw_gx = 0;
-                g_imu.raw_gy = 0;
-                g_imu.raw_gz = 0;
+                imu_neutralize_fault(out_sample);
                 imu_trigger_fault_reinit(now);
             }
             return 0;
@@ -939,15 +954,18 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
     g_imu_consec_err = 0U;
 
     /* Detect sensors that still ACK I2C reads after brownout/standby reset while outputting
-     * all-0x00/all-0xFF or frozen registers, and recover them non-blockingly. */
+     * all-0x00/all-0xFF or frozen registers, neutralize output/cal, and recover non-blockingly. */
     hw_imu_health_ev_t hev = hw_imu_health_feed(&g_imu_health, buf);
     if (hev == HW_IMU_HEALTH_DEAD_SAMPLE) {
+        if (g_imu_health.frozen_latched) {
+            imu_neutralize_fault(out_sample);
+        } else if (g_imu.calibrating) {
+            g_imu.cal_still_cnt = 0U;
+        }
         return 0;
     }
     if (hev == HW_IMU_HEALTH_REINIT) {
-        g_imu.raw_gx = 0;
-        g_imu.raw_gy = 0;
-        g_imu.raw_gz = 0;
+        imu_neutralize_fault(out_sample);
         imu_trigger_fault_reinit(now);
         return 0;
     }

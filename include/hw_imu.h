@@ -103,6 +103,7 @@ typedef enum {
 typedef struct {
     uint8_t  prev_buf[12];
     uint8_t  has_prev;
+    uint8_t  frozen_latched;
     uint16_t dead_cnt;
     uint16_t frozen_cnt;
 } hw_imu_health_t;
@@ -115,9 +116,22 @@ static inline void hw_imu_health_reset(hw_imu_health_t *h)
     for (uint32_t i = 0U; i < 12U; i++) {
         h->prev_buf[i] = 0U;
     }
-    h->has_prev   = 0U;
+    h->has_prev       = 0U;
+    h->frozen_latched = 0U;
+    h->dead_cnt       = 0U;
+    h->frozen_cnt     = 0U;
+}
+
+static inline void hw_imu_health_on_reinit(hw_imu_health_t *h)
+{
+    if (h == 0) {
+        return;
+    }
     h->dead_cnt   = 0U;
     h->frozen_cnt = 0U;
+    if (!h->frozen_latched) {
+        h->has_prev = 0U;
+    }
 }
 
 static inline hw_imu_health_ev_t hw_imu_health_feed(hw_imu_health_t *h, const uint8_t buf12[12])
@@ -132,7 +146,9 @@ static inline hw_imu_health_ev_t hw_imu_health_feed(hw_imu_health_t *h, const ui
         and_all &= buf12[i];
     }
     if (or_all == 0U || and_all == 0xFFU) {
-        h->has_prev   = 0U;
+        if (!h->frozen_latched) {
+            h->has_prev = 0U;
+        }
         h->frozen_cnt = 0U;
         if (h->dead_cnt < HW_IMU_DEAD_LIMIT) {
             h->dead_cnt++;
@@ -158,18 +174,19 @@ static inline hw_imu_health_ev_t hw_imu_health_feed(hw_imu_health_t *h, const ui
                 h->frozen_cnt++;
             }
             if (h->frozen_cnt >= HW_IMU_FROZEN_LIMIT) {
-                h->has_prev   = 0U;
-                h->frozen_cnt = 0U;
+                h->frozen_latched = 1U;
+                h->frozen_cnt     = 0U;
                 return HW_IMU_HEALTH_REINIT;
             }
-            return HW_IMU_HEALTH_OK;
+            return h->frozen_latched ? HW_IMU_HEALTH_DEAD_SAMPLE : HW_IMU_HEALTH_OK;
         }
     }
     for (uint32_t i = 0U; i < 12U; i++) {
         h->prev_buf[i] = buf12[i];
     }
-    h->has_prev   = 1U;
-    h->frozen_cnt = 1U;
+    h->has_prev       = 1U;
+    h->frozen_cnt     = 1U;
+    h->frozen_latched = 0U;
     return HW_IMU_HEALTH_OK;
 }
 
