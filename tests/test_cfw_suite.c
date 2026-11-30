@@ -4354,7 +4354,82 @@ static void test_review_regression_gates(void)
         }
     }
 
-    printf("[PASS] Review Regression Gates (59/59: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe)\n");
+    /* 60. IMU dead/frozen output health watchdog & dock-wake non-blocking reinit dedupe */
+    {
+        hw_imu_health_t h;
+        hw_imu_health_reset(&h);
+
+        /* 39x all-0x00 -> DEAD_SAMPLE (suppressed), 40th (200 ms) -> REINIT */
+        uint8_t zero12[12] = { 0 };
+        for (uint32_t k = 0U; k + 1U < HW_IMU_DEAD_LIMIT; k++) {
+            assert(hw_imu_health_feed(&h, zero12) == HW_IMU_HEALTH_DEAD_SAMPLE);
+        }
+        assert(hw_imu_health_feed(&h, zero12) == HW_IMU_HEALTH_REINIT);
+
+        /* 39x all-0xFF -> DEAD_SAMPLE, 40th -> REINIT */
+        uint8_t ff12[12];
+        memset(ff12, 0xFF, sizeof(ff12));
+        for (uint32_t k = 0U; k + 1U < HW_IMU_DEAD_LIMIT; k++) {
+            assert(hw_imu_health_feed(&h, ff12) == HW_IMU_HEALTH_DEAD_SAMPLE);
+        }
+        assert(hw_imu_health_feed(&h, ff12) == HW_IMU_HEALTH_REINIT);
+
+        /* 199x bit-identical non-zero samples -> OK, 200th (1000 ms) -> REINIT */
+        uint8_t frozen12[12] = {
+            0xFFU, 0xD9U, 0xFDU, 0x30U, 0x0EU, 0xC8U,
+            0x00U, 0x01U, 0x00U, 0x00U, 0xFFU, 0xFFU
+        };
+        for (uint32_t k = 0U; k + 1U < HW_IMU_FROZEN_LIMIT; k++) {
+            assert(hw_imu_health_feed(&h, frozen12) == HW_IMU_HEALTH_OK);
+        }
+        assert(hw_imu_health_feed(&h, frozen12) == HW_IMU_HEALTH_REINIT);
+
+        /* 1000x stationary flat samples with +/-1 LSB thermal noise -> ALWAYS OK */
+        for (uint32_t k = 0U; k < 1000U; k++) {
+            uint8_t live12[12] = {
+                0xFFU, (uint8_t)(0xD8U + (k & 1U)), 0xFDU, 0x30U, 0x0EU, 0xC8U,
+                0x00U, (uint8_t)((k >> 1) & 1U), 0x00U, 0x00U, 0xFFU, 0xFFU
+            };
+            assert(hw_imu_health_feed(&h, live12) == HW_IMU_HEALTH_OK);
+        }
+
+        /* Dock-wake / VBUS-drop hw_imu_request_reinit() dedupes within 500 ms, skips active cal,
+         * and keeps hw_imu_read() strictly non-blocking (0 ms br23_delay_ms). */
+        hw_imu_info_t ii0, ii1, ii2, ii3, ii4;
+        g_mock_ms = 200000U;
+        hw_imu_get_info(&ii0);
+        hw_imu_request_reinit();
+        hw_imu_get_info(&ii1);
+        assert(ii1.reinit_cnt == ii0.reinit_cnt + 1U);
+
+        g_mock_ms += 100U; /* < 500 ms -> deduped (e.g. VBUS drop + HW_DOCK_EV_LEAVE_WAKE) */
+        hw_imu_request_reinit();
+        hw_imu_get_info(&ii2);
+        assert(ii2.reinit_cnt == ii1.reinit_cnt);
+
+        g_mock_ms += 500U; /* >= 500 ms -> allowed */
+        hw_imu_request_reinit();
+        hw_imu_get_info(&ii3);
+        assert(ii3.reinit_cnt == ii2.reinit_cnt + 1U);
+
+        gp_imu_sample_t smp = { 0, 0, 4096, 0, 0, 0 };
+        for (uint32_t k = 0U; k < 200U; k++) {
+            uint32_t before = g_mock_ms;
+            (void)hw_imu_read(&smp);
+            assert(g_mock_ms == before);
+            g_mock_ms += 5U;
+        }
+
+        /* Active IMU calibration must not be preempted by hw_imu_request_reinit() */
+        g_mock_ms += 1000U;
+        hw_imu_cal_start(g_mock_ms);
+        hw_imu_request_reinit();
+        hw_imu_get_info(&ii4);
+        assert(ii4.reinit_cnt == ii3.reinit_cnt);
+        hw_imu_cal_cancel();
+    }
+
+    printf("[PASS] Review Regression Gates (60/60: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit)\n");
 }
 
 int main(int argc, char **argv)

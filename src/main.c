@@ -864,7 +864,8 @@ static void cdc_cmd_imu(void)
     usb_cdc_puts("]=0x"); cdc_put_hex(imu.who_val, 2U);
     usb_cdc_puts(" cal="); usb_cdc_puts(imu.cal_source == 2U ? "CFW" : (imu.cal_source == 1U ? "VM37_Z" : "NONE"));
     usb_cdc_puts(" ok="); cdc_put_u32(imu.ok_cnt);
-    usb_cdc_puts(" err="); cdc_put_u32(imu.err_cnt); usb_cdc_puts("\r\n");
+    usb_cdc_puts(" err="); cdc_put_u32(imu.err_cnt);
+    usb_cdc_puts(" reinit="); cdc_put_u32(imu.reinit_cnt); usb_cdc_puts("\r\n");
 
     usb_cdc_puts("Raw Accel : ax="); cdc_put_i32(imu.raw_ax);
     usb_cdc_puts(" ay="); cdc_put_i32(imu.raw_ay);
@@ -1849,12 +1850,14 @@ void cfw_main(void)
     while ((uint32_t)(br23_millis() - pb11_on_ms) < 55U) {
         os_time_dly(1);
     }
-    /* Shift a clean (0,0,0) WS2812 reset frame while PA7 stays LOW before any mode LED */
+    /* Shift a clean (0,0,0) WS2812 reset frame while PA7 stays LOW before any mode LED.
+     * Initialize NFC before IMU so MFRC522 SPI probe and power-down finish on shared
+     * PB7/PB9 before IMU I2C bus recovery and register configuration. */
     hw_led_blank_boot();
-    (void)hw_imu_init();
     hw_haptics_init(g_nvram.vm92_valid ? g_nvram.dac_trim_l : 0,
                     g_nvram.vm92_valid ? g_nvram.dac_trim_r : 0);
     (void)hw_nfc_init();
+    (void)hw_imu_init();
 
     apply_runtime_cfg();
     if (!cfw_cfg_get()->stick_cal_valid) {
@@ -2257,6 +2260,8 @@ void cfw_main(void)
                 } else {
                     /* Power down USB PHY & reset configured/active flags immediately on unplug */
                     usb_core_stop();
+                    /* Re-initialize IMU non-blockingly after 5V-to-VBAT power-path switchover */
+                    hw_imu_request_reinit();
                 }
             } else if (g_usb_mode != CFW_USB_OFF_CHARGE) {
                 /* Re-attach USB profile cleanly when VBUS arrives */
@@ -2664,6 +2669,7 @@ void cfw_main(void)
 #endif
                     } else if (dock_ev == HW_DOCK_EV_LEAVE_WAKE) {
                         hw_power_note_activity(now);
+                        hw_imu_request_reinit();
                         pair_forced     = 0U;
                         edr_reconn_rem  = 0U;
                         edr_reconn_next = 0U;

@@ -29,10 +29,15 @@ typedef struct {
     uint16_t cal_still_cnt; /* Consecutive samples inside +/-256 LSB window */
     uint32_t ok_cnt;
     uint32_t err_cnt;
+    uint32_t reinit_cnt;
 } hw_imu_info_t;
 
 /* Auto-probe IMU on PB7/PB9 and initialize ODR/full-scale registers. Returns 1 if found. */
 int  hw_imu_init(void);
+
+/* Request an immediate strictly non-blocking IMU bus recovery and register re-init
+ * (e.g. after charging-dock lift-off or 5V-to-VBAT power-path switchover). */
+void hw_imu_request_reinit(void);
 
 /* Set 6-axis zero-bias offsets directly (where off[2] = avg_az - (+/-4096)) */
 void hw_imu_set_offsets(const int16_t off6[6]);
@@ -82,6 +87,90 @@ static inline uint32_t hw_imu_reprobe_backoff_ms(uint8_t backoff_shift)
 static inline uint32_t hw_imu_init_pair_settle_ms(uint8_t pair_idx)
 {
     return (pair_idx == 0U) ? 20U : 5U;
+}
+
+/* Consecutive all-0x00/all-0xFF (200 ms) or bit-identical frozen (1000 ms) 12B bursts
+ * before triggering non-blocking IMU bus recovery and register re-initialization. */
+#define HW_IMU_DEAD_LIMIT    40U
+#define HW_IMU_FROZEN_LIMIT  200U
+
+typedef enum {
+    HW_IMU_HEALTH_OK = 0,
+    HW_IMU_HEALTH_DEAD_SAMPLE = 1,
+    HW_IMU_HEALTH_REINIT = 2
+} hw_imu_health_ev_t;
+
+typedef struct {
+    uint8_t  prev_buf[12];
+    uint8_t  has_prev;
+    uint16_t dead_cnt;
+    uint16_t frozen_cnt;
+} hw_imu_health_t;
+
+static inline void hw_imu_health_reset(hw_imu_health_t *h)
+{
+    if (h == 0) {
+        return;
+    }
+    for (uint32_t i = 0U; i < 12U; i++) {
+        h->prev_buf[i] = 0U;
+    }
+    h->has_prev   = 0U;
+    h->dead_cnt   = 0U;
+    h->frozen_cnt = 0U;
+}
+
+static inline hw_imu_health_ev_t hw_imu_health_feed(hw_imu_health_t *h, const uint8_t buf12[12])
+{
+    if (h == 0 || buf12 == 0) {
+        return HW_IMU_HEALTH_OK;
+    }
+    uint8_t or_all  = 0U;
+    uint8_t and_all = 0xFFU;
+    for (uint32_t i = 0U; i < 12U; i++) {
+        or_all  |= buf12[i];
+        and_all &= buf12[i];
+    }
+    if (or_all == 0U || and_all == 0xFFU) {
+        h->has_prev   = 0U;
+        h->frozen_cnt = 0U;
+        if (h->dead_cnt < HW_IMU_DEAD_LIMIT) {
+            h->dead_cnt++;
+        }
+        if (h->dead_cnt >= HW_IMU_DEAD_LIMIT) {
+            h->dead_cnt = 0U;
+            return HW_IMU_HEALTH_REINIT;
+        }
+        return HW_IMU_HEALTH_DEAD_SAMPLE;
+    }
+
+    h->dead_cnt = 0U;
+    if (h->has_prev) {
+        int same = 1;
+        for (uint32_t i = 0U; i < 12U; i++) {
+            if (h->prev_buf[i] != buf12[i]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            if (h->frozen_cnt < HW_IMU_FROZEN_LIMIT) {
+                h->frozen_cnt++;
+            }
+            if (h->frozen_cnt >= HW_IMU_FROZEN_LIMIT) {
+                h->has_prev   = 0U;
+                h->frozen_cnt = 0U;
+                return HW_IMU_HEALTH_REINIT;
+            }
+            return HW_IMU_HEALTH_OK;
+        }
+    }
+    for (uint32_t i = 0U; i < 12U; i++) {
+        h->prev_buf[i] = buf12[i];
+    }
+    h->has_prev   = 1U;
+    h->frozen_cnt = 1U;
+    return HW_IMU_HEALTH_OK;
 }
 
 /* Non-blocking 6-axis static self-calibration (+/-256 LSB stillness window for ~2.0 s):
