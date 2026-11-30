@@ -13,9 +13,10 @@ Safety guarantee:
 import argparse
 import asyncio
 import binascii
-import glob
 import os
+import re
 import struct
+import subprocess
 import sys
 import time
 
@@ -23,6 +24,11 @@ ENC_KEY = 0xA80F
 BANK_A_ADDR = 0x003000
 BANK_A_MAX = 0x00079000
 DUAL_BANK_FLAG = 0xFE7F
+
+CHITU_CDC_VID = 0x1209
+CHITU_CDC_PID = 0x5242
+SWITCH_PRO_VID = 0x057E
+SWITCH_PRO_PID = 0x2009
 
 UUID_FF01 = "0000ff01-0000-1000-8000-00805f9b34fb"
 UUID_FF02 = "0000ff02-0000-1000-8000-00805f9b34fb"
@@ -89,21 +95,141 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
-def find_cdc_port(explicit_port: str | None) -> str | None:
+def _read_hex_file(path: str) -> int | None:
+    try:
+        return int(open(path, "r", encoding="utf-8").read().strip(), 16)
+    except (OSError, ValueError):
+        return None
+
+
+def _sysfs_tty_vid_pid(dev_name: str, sys_tty_root: str = "/sys/class/tty") -> tuple[int, int] | None:
+    cur = os.path.realpath(os.path.join(sys_tty_root, dev_name, "device"))
+    for _ in range(4):
+        vid = _read_hex_file(os.path.join(cur, "idVendor"))
+        pid = _read_hex_file(os.path.join(cur, "idProduct"))
+        if vid is not None and pid is not None:
+            return vid, pid
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _macos_ioreg_cdc_ports() -> list[str]:
+    if sys.platform != "darwin":
+        return []
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-c", "IOUSBHostDevice", "-l"],
+            text=True,
+            errors="replace",
+            timeout=3.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    matches: list[str] = []
+    vid_re = re.compile(r'"idVendor"\s*=\s*(\d+)')
+    pid_re = re.compile(r'"idProduct"\s*=\s*(\d+)')
+    dev_re = re.compile(r'"IOCalloutDevice"\s*=\s*"([^"]+)"')
+    for block in out.split("+-o "):
+        vm = vid_re.search(block)
+        pm = pid_re.search(block)
+        if vm and pm and int(vm.group(1)) == CHITU_CDC_VID and int(pm.group(1)) == CHITU_CDC_PID:
+            for dm in dev_re.finditer(block):
+                matches.append(dm.group(1))
+    return sorted(set(matches))
+
+
+def find_cdc_ports(sys_tty_root: str = "/sys/class/tty", dev_root: str = "/dev") -> list[str]:
+    """Return verified chitu-pro2-cfw CDC serial ports matching USB VID:PID 1209:5242."""
+    matches: list[str] = []
+    try:
+        from serial.tools import list_ports  # type: ignore
+
+        for p in list_ports.comports():
+            if p.vid == CHITU_CDC_VID and p.pid == CHITU_CDC_PID and p.device:
+                if sys.platform == "darwin" and p.device.startswith("/dev/tty."):
+                    continue
+                matches.append(p.device)
+    except Exception:
+        pass
+
+    if os.path.isdir(sys_tty_root):
+        try:
+            for name in sorted(os.listdir(sys_tty_root)):
+                if not (name.startswith("ttyACM") or name.startswith("ttyUSB")):
+                    continue
+                if _sysfs_tty_vid_pid(name, sys_tty_root) == (CHITU_CDC_VID, CHITU_CDC_PID):
+                    dev_path = os.path.join(dev_root, name)
+                    if os.path.exists(dev_path):
+                        matches.append(dev_path)
+        except OSError:
+            pass
+
+    if not matches and sys.platform == "darwin":
+        matches.extend(_macos_ioreg_cdc_ports())
+
+    return sorted(set(matches))
+
+
+def find_cdc_port(
+    explicit_port: str | None,
+    sys_tty_root: str = "/sys/class/tty",
+    dev_root: str = "/dev",
+) -> str | None:
     if explicit_port:
         return explicit_port
-    candidates = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/cu.usbmodem*"))
-    return candidates[0] if candidates else None
+    ports = find_cdc_ports(sys_tty_root=sys_tty_root, dev_root=dev_root)
+    if len(ports) > 1:
+        raise RuntimeError(
+            f"Multiple chitu-pro2-cfw CDC ports found ({', '.join(ports)}); pass --port explicitly."
+        )
+    return ports[0] if ports else None
 
 
-def cmd_usb_uboot(args: argparse.Namespace) -> int:
-    port = find_cdc_port(args.port)
-    if port and os.path.exists(port):
-        print(f"Sending hands-free UBOOT command over CDC port {port}...")
-        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+def find_switch_hidraw_paths(
+    sys_hidraw_root: str = "/sys/class/hidraw", dev_root: str = "/dev"
+) -> list[str]:
+    """Return verified Linux hidraw nodes matching Switch Pro USB VID:PID 057E:2009."""
+    if not os.path.isdir(sys_hidraw_root):
+        return []
+    matches: list[str] = []
+    try:
+        names = sorted(os.listdir(sys_hidraw_root))
+    except OSError:
+        return []
+    for name in names:
+        if not name.startswith("hidraw"):
+            continue
+        uevent = os.path.join(sys_hidraw_root, name, "device", "uevent")
+        try:
+            text = open(uevent, "r", encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.startswith("HID_ID="):
+                parts = line.split("=", 1)[1].strip().split(":")
+                if len(parts) == 3:
+                    try:
+                        vid = int(parts[1], 16)
+                        pid = int(parts[2], 16)
+                    except ValueError:
+                        continue
+                    if vid == SWITCH_PRO_VID and pid == SWITCH_PRO_PID:
+                        dev_path = os.path.join(dev_root, name)
+                        if os.path.exists(dev_path):
+                            matches.append(dev_path)
+    return sorted(set(matches))
+
+
+def _send_cdc_uboot(port: str) -> None:
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
         try:
             import fcntl
             import termios
+
             attrs = termios.tcgetattr(fd)
             attrs[0] = 0
             attrs[1] = 0
@@ -116,7 +242,24 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
             pass
         os.write(fd, b"\r\nuboot\r\n")
         time.sleep(0.25)
+    finally:
         os.close(fd)
+
+
+def cmd_usb_uboot(args: argparse.Namespace) -> int:
+    try:
+        port = find_cdc_port(args.port)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    if args.port and (not port or not os.path.exists(port)):
+        print(f"ERROR: Explicit CDC port not found: {args.port}")
+        return 1
+
+    if port and os.path.exists(port):
+        print(f"Sending hands-free UBOOT command over verified CDC port {port}...")
+        _send_cdc_uboot(port)
         print("OK! Controller is entering BR23UBOOT1.00 (USB ID 4c4a:2342).")
         print(
             f"Flash Bank A safely with:\n"
@@ -124,13 +267,20 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # Fallback: try hidraw / hidapi Switch 0x05 vendor tunnel (`06 53 10 01 01 01`)
-    for hidraw in sorted(glob.glob("/dev/hidraw*")):
+    # Fallback: try verified Switch Pro (057E:2009) hidraw 0x05 vendor tunnel (`06 53 10 01 01 01`)
+    hidraws = find_switch_hidraw_paths()
+    if len(hidraws) > 1:
+        print(
+            f"ERROR: Multiple Switch Pro hidraw devices found ({', '.join(hidraws)}); "
+            "disconnect extra controllers or pass --port."
+        )
+        return 1
+    for hidraw in hidraws:
         try:
             pkt = bytes([0x05, 0x06, 0x53, 0x10, 0x01, 0x01, 0x01]) + bytes(57)
             with open(hidraw, "wb", buffering=0) as f:
                 f.write(pkt)
-            print(f"Sent 0x53/10 UBOOT frame over {hidraw}.")
+            print(f"Sent 0x53/10 UBOOT frame over verified hidraw {hidraw}.")
             print(
                 f"Flash Bank A safely with:\n"
                 f'  sudo jluboottool.py --chip BR23 "write 0x{BANK_A_ADDR:04x} <path_to_bankA.bin>" "reset"'
@@ -139,7 +289,10 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
         except OSError:
             continue
 
-    print("No accessible CDC (/dev/ttyACM*) or hidraw device found (check permissions or pass --port).")
+    print(
+        "No chitu-pro2-cfw CDC (1209:5242) or Switch Pro hidraw (057E:2009) device found "
+        "(check permissions or pass --port)."
+    )
     return 1
 
 
