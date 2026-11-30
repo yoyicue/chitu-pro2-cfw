@@ -3503,7 +3503,48 @@ static void test_review_regression_gates(void)
         assert(cfw_cfg_get()->macro[1].enabled == 1U && cfw_cfg_get()->macro[1].steps[0].key_mask == GP_BTN_Y);
     }
 
-    printf("[PASS] Review Regression Gates (38/38: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear)\n");
+    /* 39. Remapped normal key (`A -> B`) with Turbo on `A` triggers from physical `A` and pulses `B`, never from `GR -> A` */
+    {
+        cfw_cfg_reset_defaults(1); /* Default GR (M2) -> A */
+        cfw_input_engine_init();
+        assert(cfw_cfg_set_single_remap(KR_KEY_A, KR_KEY_B) == 0);
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* Enable Semi-Auto Turbo on physical A via CFG+A */
+        raw_st.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        raw_st.buttons = GP_BTN_CFG | GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 110U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 120U);
+
+        /* Hold physical A for 500 ms -> MUST pulse B (both ON and OFF samples), never steady B */
+        raw_st.buttons = GP_BTN_A;
+        uint32_t b_on = 0U, b_off = 0U;
+        for (uint32_t t = 200U; t < 700U; t += 4U) {
+            cfw_input_engine_tick(&raw_st, &out_st, t);
+            assert((out_st.buttons & GP_BTN_A) == 0U);
+            if (out_st.buttons == GP_BTN_B) b_on++;
+            else if (out_st.buttons == 0U)  b_off++;
+        }
+        assert(b_on > 30U && b_off > 30U);
+
+        /* Release A, then hold GR (default mapped to A) for 500 ms -> steady A, ZERO turbo! */
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 720U);
+        raw_st.buttons = GP_BTN_M2;
+        for (uint32_t t = 800U; t < 1300U; t += 4U) {
+            cfw_input_engine_tick(&raw_st, &out_st, t);
+            cfw_input_status_t ist;
+            cfw_input_get_status(&ist);
+            assert(out_st.buttons == GP_BTN_A && ist.turbo_firing == 0U);
+        }
+    }
+
+    printf("[PASS] Review Regression Gates (39/39: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap)\n");
 }
 
 int main(int argc, char **argv)

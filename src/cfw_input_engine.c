@@ -910,7 +910,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
     shape_stick_pair(&lx, &ly, 0U, &cfg->stick[0], raw_btns, raw_udlr);
     shape_stick_pair(&rx, &ry, 1U, &cfg->stick[1], raw_btns, raw_udlr);
 
-    /* 4. 20-Slot Multi-Target Key Remap (skipping M1/M2/M3 when a macro is enabled on them) */
+    /* 4. 20-Slot Multi-Target Key Remap (skipping keys whose output is driven by Macro or Turbo) */
     uint32_t mapped_btns = raw_btns & GP_BTN_HOME;
     uint8_t  mapped_dp   = 0U;
     uint8_t  mapped_ls   = 0U;
@@ -920,12 +920,14 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         uint8_t src_kr = cfg->remap[i].src_kr;
         if (src_kr >= KR_KEY_M1 && src_kr <= KR_KEY_M3) {
             uint32_t m_idx = (uint32_t)(src_kr - KR_KEY_M1);
-            int tidx = cfw_cfg_find_turbo_idx(src_kr);
             if (g_m_combo_consumed[m_idx]
-                || (cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U)
-                || (tidx >= 0 && cfg->turbo[tidx].mode < 2U)) {
+                || (cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U)) {
                 continue;
             }
+        }
+        int tidx = cfw_cfg_find_turbo_idx(src_kr);
+        if (tidx >= 0 && cfg->turbo[tidx].mode < 2U) {
+            continue;
         }
         if (!raw_kr_is_pressed(src_kr, raw_btns, raw_udlr) || cfg->remap[i].grp_cnt == 0U) {
             continue;
@@ -933,7 +935,8 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         collect_remap_targets(&cfg->remap[i], &mapped_btns, &mapped_dp, &mapped_ls, &mapped_rs);
     }
 
-    /* 5. 20-Key Semi-Auto & Full-Auto Turbo Engine */
+    /* 5. 20-Key Semi-Auto & Full-Auto Turbo Engine (triggered by physical source key, pulsing
+     *    all remapped targets additively so OFF-phase never strips other physically held keys) */
     g_turbo_firing_now = 0U;
     for (uint32_t i = 0U; i < CFW_TURBO_SLOTS; i++) {
         uint8_t mode = cfg->turbo[i].mode;
@@ -942,12 +945,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
             g_turbo_prev_pressed[i] = 0U;
             continue;
         }
-        uint8_t  kr_k = cfg->turbo[i].kr_key;
-        uint8_t  t_dp = 0U;
-        uint8_t  t_ls = 0U;
-        uint8_t  t_rs = 0U;
-        uint32_t t_bt = cfw_kr_to_gp_btn(kr_k, &t_dp);
-
+        uint8_t kr_k = cfg->turbo[i].kr_key;
         int is_down = 0;
         if (g_turbo_combo_lock[i]) {
             is_down = 0;
@@ -955,10 +953,8 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
             uint32_t m_idx = (uint32_t)(kr_k - KR_KEY_M1);
             is_down = (!g_m_combo_consumed[m_idx]
                        && raw_kr_is_pressed(kr_k, raw_btns, raw_udlr)) ? 1 : 0;
-        } else if (t_bt != 0U) {
-            is_down = ((mapped_btns & t_bt) != 0U) ? 1 : 0;
-        } else if (t_dp != 0U) {
-            is_down = ((mapped_dp & t_dp) == t_dp) ? 1 : 0;
+        } else {
+            is_down = raw_kr_is_pressed(kr_k, raw_btns, raw_udlr);
         }
 
         int rising = (is_down && !g_turbo_prev_pressed[i]) ? 1 : 0;
@@ -984,18 +980,24 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
             continue;
         }
 
-        /* If turbo is configured directly on M1/M2/M3, apply pulse to ALL mapped target(s) */
+        uint32_t t_bt = 0U;
+        uint8_t  t_dp = 0U;
+        uint8_t  t_ls = 0U;
+        uint8_t  t_rs = 0U;
+        int r_idx = cfw_cfg_find_remap_idx(kr_k);
         if (kr_k >= KR_KEY_M1 && kr_k <= KR_KEY_M3) {
-            t_bt = 0U;
-            t_dp = 0U;
             uint32_t m_idx = (uint32_t)(kr_k - KR_KEY_M1);
-            int r_idx = cfw_cfg_find_remap_idx(kr_k);
-            if (r_idx >= 0 && !(cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U)) {
-                collect_remap_targets(&cfg->remap[r_idx], &t_bt, &t_dp, &t_ls, &t_rs);
-            }
-            if (t_bt == 0U && t_dp == 0U && t_ls == 0U && t_rs == 0U) {
+            if (cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U) {
                 continue;
             }
+        }
+        if (r_idx >= 0) {
+            collect_remap_targets(&cfg->remap[r_idx], &t_bt, &t_dp, &t_ls, &t_rs);
+        } else {
+            t_bt = cfw_kr_to_gp_btn(kr_k, &t_dp);
+        }
+        if (t_bt == 0U && t_dp == 0U && t_ls == 0U && t_rs == 0U) {
+            continue;
         }
 
         uint8_t  hz     = (cfg->turbo[i].rate_hz >= 1U && cfg->turbo[i].rate_hz <= 25U)
@@ -1009,21 +1011,11 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         g_turbo_firing_now = 1U;
         g_turbo_rate_now   = hz;
 
-        if (kr_k >= KR_KEY_M1 && kr_k <= KR_KEY_M3) {
-            /* M1..M3 static remap is skipped in Step 4 while turbo is enabled; OR only on ON-phase
-             * so OFF-phase never strips buttons/directions physically held by other inputs. */
-            if (pulse) {
-                mapped_btns |= t_bt;
-                mapped_dp   |= t_dp;
-                mapped_ls   |= t_ls;
-                mapped_rs   |= t_rs;
-            }
-        } else if (pulse) {
+        if (pulse) {
             mapped_btns |= t_bt;
             mapped_dp   |= t_dp;
-        } else {
-            mapped_btns &= ~t_bt;
-            mapped_dp   &= (uint8_t)(~t_dp);
+            mapped_ls   |= t_ls;
+            mapped_rs   |= t_rs;
         }
     }
 
