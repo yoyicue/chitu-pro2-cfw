@@ -3448,7 +3448,62 @@ static void test_review_regression_gates(void)
         assert((out_st.buttons & GP_BTN_A) != 0U);
     }
 
-    printf("[PASS] Review Regression Gates (37/37: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch)\n");
+    /* 38. [P1] Holding front M (M3) for Semi-Auto Turbo NEVER enters 3s recording or clears GL/GR macros at 6s */
+    {
+        memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+        assert(cfw_cfg_store_init() == 0);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+
+        /* Save active macros on GL (M1) and GR (M2) */
+        cfg->macro[0].enabled        = 1U;
+        cfg->macro[0].trigger_method = 1U;
+        cfg->macro[0].step_count     = 1U;
+        cfg->macro[0].steps[0]       = (cfw_macro_step_t){ GP_BTN_X, 40U, 20U };
+        cfg->macro[1].enabled        = 1U;
+        cfg->macro[1].trigger_method = 1U;
+        cfg->macro[1].step_count     = 1U;
+        cfg->macro[1].steps[0]       = (cfw_macro_step_t){ GP_BTN_Y, 40U, 20U };
+
+        /* Remap M3 -> A (disables M3 default sleep macro) and enable 10 Hz Semi-Auto Turbo on M3 */
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        uint8_t map_m3_a[10] = { 10U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 1U, 0x00U, 1U, KR_KEY_A, 0xA7U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, map_m3_a, sizeof(map_m3_a));
+        int m3_tidx = cfw_cfg_find_turbo_idx(KR_KEY_M3);
+        assert(m3_tidx >= 0);
+        cfg->turbo[m3_tidx].mode    = 0U;  /* Semi-Auto Hold-to-Turbo */
+        cfg->turbo[m3_tidx].rate_hz = 10U; /* 100 ms period */
+        cfw_cfg_mark_dirty(100U);
+        assert(cfw_cfg_flush_until_clean() == 0);
+
+        /* Hold M3 alone continuously for 7.0 seconds (0..7000 ms, past both 3s record & 6s clear-all!) */
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad    = 8U;
+        raw_st.buttons = GP_BTN_M3;
+        uint32_t on_hits = 0U, off_hits = 0U;
+        for (uint32_t t = 1000U; t <= 8000U; t += 20U) {
+            cfw_input_engine_tick(&raw_st, &out_st, t);
+            cfw_input_status_t ist;
+            cfw_input_get_status(&ist);
+            assert(ist.macro_recording == (uint8_t)CFW_MACRO_REC_IDLE);
+            if (out_st.buttons == GP_BTN_A) on_hits++;
+            else if (out_st.buttons == 0U)  off_hits++;
+        }
+        assert(on_hits > 100U && off_hits > 100U);
+
+        /* GL & GR macros MUST remain 100% intact even after flush + simulated reboot! */
+        assert(cfw_cfg_get()->macro[0].enabled == 1U && cfw_cfg_get()->macro[0].step_count == 1U);
+        assert(cfw_cfg_get()->macro[1].enabled == 1U && cfw_cfg_get()->macro[1].step_count == 1U);
+        assert(cfw_cfg_flush_until_clean() == 0);
+        assert(cfw_cfg_store_init() == 0);
+        assert(cfw_cfg_get()->macro[0].enabled == 1U && cfw_cfg_get()->macro[0].steps[0].key_mask == GP_BTN_X);
+        assert(cfw_cfg_get()->macro[1].enabled == 1U && cfw_cfg_get()->macro[1].steps[0].key_mask == GP_BTN_Y);
+    }
+
+    printf("[PASS] Review Regression Gates (38/38: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear)\n");
 }
 
 int main(int argc, char **argv)

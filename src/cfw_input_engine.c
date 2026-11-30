@@ -614,12 +614,16 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
     }
 
     /* Hold front M (M3) alone for 3.0s -> start On-Controller Macro Recording.
-     * Suppressed when M3 is configured as Hold-to-Loop (trigger_method == 2) so holding
-     * M3 to play a macro can never trigger 3s recording or 6s clear-all! */
-    int m3_hold_loop = (cfg->macro[2].enabled && cfg->macro[2].step_count > 0U
-                        && cfg->macro[2].trigger_method == 2U) ? 1 : 0;
+     * Suppressed when M3 is configured as Hold-to-Loop (trigger_method == 2) OR when
+     * M3 has Semi-Auto Hold-to-Turbo enabled (mode == 0 without an active M3 macro),
+     * so holding M3 to fire turbo or loop a macro never enters recording at 3s or wipes macros at 6s! */
+    int m3_has_macro = (cfg->macro[2].enabled && cfg->macro[2].step_count > 0U) ? 1 : 0;
+    int m3_hold_loop = (m3_has_macro && cfg->macro[2].trigger_method == 2U) ? 1 : 0;
+    int m3_tidx      = cfw_cfg_find_turbo_idx(KR_KEY_M3);
+    int m3_hold_turbo = (!m3_has_macro && m3_tidx >= 0 && cfg->turbo[m3_tidx].mode == 0U) ? 1 : 0;
+    int m3_suppress_hold_rec = (m3_hold_loop || m3_hold_turbo) ? 1 : 0;
     g_m3_short_release = 0U;
-    if (!m3_hold_loop && !g_m_combo_consumed[2]
+    if (!m3_suppress_hold_rec && !g_m_combo_consumed[2]
         && (raw_btns & GP_BTN_M3) != 0U && (raw_btns & GP_BTN_CFG) == 0U) {
         if (!g_m3_hold_active && (rise_btns & GP_BTN_M3) != 0U) {
             g_m3_hold_active     = 1U;
@@ -643,7 +647,7 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
             }
         }
     } else {
-        if (g_m3_hold_active && !m3_hold_loop && !g_m_combo_consumed[2]
+        if (g_m3_hold_active && !m3_suppress_hold_rec && !g_m_combo_consumed[2]
             && !g_m3_rec_triggered && !g_m3_cancel_consumed
             && (raw_btns & GP_BTN_M3) == 0U
             && (uint32_t)(now_ms - g_m3_down_ms) < 800U) {
