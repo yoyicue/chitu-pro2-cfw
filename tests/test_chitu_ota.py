@@ -196,6 +196,74 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
         self.assertIn("flash_safe.py flash", out)
         self.assertNotIn("jluboottool.py", out)
 
+    def test_ble_uboot_requires_zero_status_ack_and_fails_on_silence_or_error_code(self) -> None:
+        import asyncio
+
+        def run_case(replies: list[bytes]) -> tuple[int, str, int]:
+            attempts = 0
+
+            class FakeBleakClient:
+                def __init__(self, _target: str, timeout: float = 12.0) -> None:
+                    self._cb = None
+
+                async def __aenter__(self):
+                    nonlocal attempts
+                    attempts += 1
+                    return self
+
+                async def __aexit__(self, *_exc) -> None:
+                    pass
+
+                async def start_notify(self, _uuid: str, cb) -> None:
+                    self._cb = cb
+
+                async def write_gatt_char(self, _uuid: str, _data: bytes, response: bool = False) -> None:
+                    if self._cb is not None:
+                        for pkt in replies:
+                            self._cb(0, pkt)
+
+            fake_bleak = types.SimpleNamespace(BleakClient=FakeBleakClient, BleakScanner=None)
+            real_wait_for = asyncio.wait_for
+
+            async def fast_wait_for(coro, timeout=None):
+                return await real_wait_for(coro, timeout=min(timeout or 0.05, 0.02))
+
+            async def fast_sleep(_s: float) -> None:
+                return None
+
+            buf = io.StringIO()
+            args = argparse.Namespace(addr="AA:BB:CC:DD:EE:FF", uboot=True, image=None)
+            with (
+                mock.patch.dict(sys.modules, {"bleak": fake_bleak}),
+                mock.patch.object(chitu_ota.asyncio, "sleep", side_effect=fast_sleep),
+                mock.patch.object(chitu_ota.asyncio, "wait_for", side_effect=fast_wait_for),
+                redirect_stdout(buf),
+            ):
+                # Shorten loop deadline via immediate timeout if queue is empty
+                rc = asyncio.run(chitu_ota.run_ble_ota(args))
+            return rc, buf.getvalue(), attempts
+
+        # 1. Valid 0x53/10 ACK with status=0x00 (after unrelated 0x07 noise) -> PASS (0)
+        rc_ok, out_ok, att_ok = run_case([
+            bytes([0x11, 0x07, 0x80, 0x80, 0x80, 0x80, 0x00]),
+            bytes([0x06, 0x53, 0x10, 0x01, 0x00, 0x02]),
+        ])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(att_ok, 1)
+        self.assertIn("BR23UBOOT1.00", out_ok)
+
+        # 2. Explicit failure status 0x04 -> FAIL (1) immediately, no false success print
+        rc_err, out_err, att_err = run_case([bytes([0x06, 0x53, 0x10, 0x01, 0x04, 0x02])])
+        self.assertEqual(rc_err, 1)
+        self.assertEqual(att_err, 1)
+        self.assertIn("0x04", out_err)
+        self.assertNotIn("rebooting cleanly", out_err)
+
+        # 3. Complete silence (no ACK) -> FAIL (1), no false success print
+        rc_sil, out_sil, _ = run_case([])
+        self.assertEqual(rc_sil, 1)
+        self.assertNotIn("rebooting cleanly", out_sil)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ChituOtaPortSelectionTests)

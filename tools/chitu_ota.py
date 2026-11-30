@@ -343,6 +343,13 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
     return 1
 
 
+def parse_ble_uboot_ack(pkt: bytes) -> int | None:
+    """Return status byte from a 0x53/10 FF02 UBOOT ACK packet, or None if unrelated."""
+    if len(pkt) >= 5 and pkt[1] == 0x53 and pkt[2] == 0x10:
+        return pkt[4]
+    return None
+
+
 async def run_ble_ota(args: argparse.Namespace) -> int:
     from bleak import BleakClient, BleakScanner
 
@@ -363,34 +370,48 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
     q_ff02: asyncio.Queue[bytes] = asyncio.Queue()
 
     if args.uboot:
-        # Stock 0.22 on Linux/macOS xHCI can periodically drop GATT discovery mid-handshake
-        # due to host USB -110 resets; retry up to 4 times without requiring FF02 notify.
-        last_err: Exception | None = None
+        last_err: str = "no 0x53/10 UBOOT ACK received"
         for attempt in range(1, 5):
+            while not q_ff02.empty():
+                q_ff02.get_nowait()
             try:
                 async with BleakClient(target, timeout=12.0) as client:
-                    has_ff02 = False
-                    try:
-                        await client.start_notify(UUID_FF02, lambda _h, d: q_ff02.put_nowait(bytes(d)))
-                        has_ff02 = True
-                    except Exception:
-                        pass
+                    await client.start_notify(UUID_FF02, lambda _h, d: q_ff02.put_nowait(bytes(d)))
                     await client.write_gatt_char(
                         UUID_FF01, bytes([0x06, 0x53, 0x10, 0x01, 0x01, 0x02]), response=False
                     )
-                    # Wait briefly so CoreBluetooth/BlueZ actually flushes the write-without-response
-                    # before exiting the BleakClient context (unsolicited 0x07/0x31 notifications must not cut it short).
-                    await asyncio.sleep(0.6)
-                    if has_ff02:
-                        while not q_ff02.empty():
-                            pkt = q_ff02.get_nowait()
-                            if len(pkt) >= 2 and pkt[1] == 0x53:
-                                print(f"FF02 ACK: {pkt.hex(' ')}")
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    ack_status: int | None = None
+                    ack_pkt = b""
+                    while True:
+                        rem = deadline - asyncio.get_running_loop().time()
+                        if rem <= 0:
+                            break
+                        try:
+                            pkt = await asyncio.wait_for(q_ff02.get(), timeout=rem)
+                        except asyncio.TimeoutError:
+                            break
+                        st = parse_ble_uboot_ack(pkt)
+                        if st is not None:
+                            ack_status = st
+                            ack_pkt = pkt
+                            break
+                    if ack_status is None:
+                        last_err = "timed out waiting for 0x53/10 FF02 ACK"
+                        print(f"Attempt {attempt}/4 failed ({last_err}), retrying...")
+                        await asyncio.sleep(0.5)
+                        continue
+                    print(f"FF02 ACK: {ack_pkt.hex(' ')}")
+                    if ack_status != 0x00:
+                        print(f"ERROR: device rejected 0x53/10 UBOOT command (status=0x{ack_status:02x}).")
+                        return 1
+                    # Brief settle so BLE peripheral flushes ACK before link teardown
+                    await asyncio.sleep(0.25)
                     print("Device rebooting cleanly into BR23UBOOT1.00 (4c4a:2342)!")
                     print("Note: Regular USB-C data cable must ALREADY be plugged into the host.")
                     return 0
             except Exception as exc:
-                last_err = exc
+                last_err = str(exc)
                 print(f"Attempt {attempt}/4 failed ({exc}), retrying...")
                 await asyncio.sleep(1.0)
         print(f"ERROR: failed to trigger BLE UBOOT after 4 attempts: {last_err}")
