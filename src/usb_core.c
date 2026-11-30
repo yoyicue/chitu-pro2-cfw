@@ -104,6 +104,7 @@ static void (*g_ep0_rx_cb)(uint16_t got);
 static volatile uint8_t  g_pending_addr = 0xFFU;
 static volatile uint8_t  g_configured;
 static volatile uint8_t  g_alt_setting;
+static volatile uint8_t  g_usb_suspended;
 static volatile uint8_t  g_ep_tx_busy[5];
 static volatile uint8_t  g_tx_intr_mask;
 static volatile uint8_t  g_rx_intr_mask;
@@ -414,9 +415,10 @@ static void ep0_handle_setup(void)
             return;
 
         case USB_REQ_SET_CONFIGURATION:
-            g_configured = (uint8_t)(req.wValue & 0xFFU);
-            g_alt_setting = 0U;
-            g_stats.configured = g_configured;
+            g_configured    = (uint8_t)(req.wValue & 0xFFU);
+            g_alt_setting   = 0U;
+            g_usb_suspended = 0U;
+            g_stats.configured  = g_configured;
             g_stats.alt_setting = 0U;
             g_tx_intr_mask = 0x01U;
             g_rx_intr_mask = 0x00U;
@@ -425,8 +427,17 @@ static void ep0_handle_setup(void)
             }
             musb_write(MUSB_INTRTX1E, g_tx_intr_mask);
             musb_write(MUSB_INTRRX1E, g_rx_intr_mask);
-            if (g_configured != 0U && p->on_configured != 0) {
-                p->on_configured(g_configured);
+            if (g_configured != 0U) {
+                /* Arm single-shot SUSPEND while configured (remains masked on dumb chargers) */
+                musb_write(MUSB_INTRUSBE, (uint8_t)(INTRUSB_RESET | INTRUSB_SUSPEND));
+                if (p->on_configured != 0) {
+                    p->on_configured(g_configured);
+                }
+            } else {
+                musb_write(MUSB_INTRUSBE, INTRUSB_RESET);
+                if (p->on_reset != 0) {
+                    p->on_reset();
+                }
             }
             usb_core_ep0_ack();
             return;
@@ -602,15 +613,12 @@ BR23_ISR static void usb_ctrl_isr(void)
     intr_tx  &= intr_txe;
     intr_rx  &= intr_rxe;
 
-    if (intr_usb & INTRUSB_SUSPEND) {
-        g_stats.suspend_count++;
-    }
-
     if (intr_usb & INTRUSB_RESET) {
         g_stats.reset_count++;
         g_pending_addr  = 0xFFU;
         g_configured    = 0U;
         g_alt_setting   = 0U;
+        g_usb_suspended = 0U;
         g_ep0_state     = EP0_IDLE;
         g_ep0_tx_rem    = 0U;
         g_ep0_tx_zlp    = 0U;
@@ -627,6 +635,7 @@ BR23_ISR static void usb_ctrl_isr(void)
 
         JL_USB->EP0_ADR = (uint32_t)(uintptr_t)g_ep0_dma;
         musb_write(MUSB_FADDR, 0x00U);
+        musb_write(MUSB_INTRUSBE, INTRUSB_RESET);
         musb_write(MUSB_INTRTX1E, 0x01U);
         musb_write(MUSB_INTRTX2E, 0x00U);
         musb_write(MUSB_INTRRX1E, 0x00U);
@@ -635,6 +644,18 @@ BR23_ISR static void usb_ctrl_isr(void)
         if (g_profile != 0 && g_profile->on_reset != 0) {
             g_profile->on_reset();
         }
+    } else if (intr_usb & INTRUSB_SUSPEND) {
+        g_stats.suspend_count++;
+        g_usb_suspended = 1U;
+        /* Mask SUSPEND while idle so suspended bus cannot storm IRQs; re-arm on RESUME/activity */
+        musb_write(MUSB_INTRUSBE, (uint8_t)(INTRUSB_RESET | INTRUSB_RESUME));
+        if (g_profile != 0 && g_profile->on_suspend != 0) {
+            g_profile->on_suspend();
+        }
+    } else if ((intr_usb & INTRUSB_RESUME) || (g_usb_suspended && (intr_tx != 0U || intr_rx != 0U))) {
+        g_usb_suspended = 0U;
+        musb_write(MUSB_INTRUSBE,
+                   g_configured ? (uint8_t)(INTRUSB_RESET | INTRUSB_SUSPEND) : INTRUSB_RESET);
     }
 
     if (intr_tx & (1U << 0)) {
@@ -749,6 +770,7 @@ void usb_core_stop(void)
     g_profile       = 0;
     g_configured    = 0U;
     g_alt_setting   = 0U;
+    g_usb_suspended = 0U;
     for (uint32_t e = 1U; e <= 4U; e++) {
         g_ep_tx_busy[e] = 0U;
     }
@@ -782,6 +804,7 @@ void usb_core_start(const usb_profile_t *profile)
     g_pending_addr  = 0xFFU;
     g_configured    = 0U;
     g_alt_setting   = 0U;
+    g_usb_suspended = 0U;
     g_tx_intr_mask  = 0x01U;
     g_rx_intr_mask  = 0x00U;
     g_stats.irq_count     = 0U;

@@ -4699,7 +4699,57 @@ static void test_review_regression_gates(void)
         assert(hi.amp_l_lo == 0U && hi.amp_r_lo == 0U);
     }
 
-    printf("[PASS] Review Regression Gates (63/63: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026, Legacy 2647B Cfg Migration & X360 Continuous Rumble)\n");
+    /* Gate 64: USB Suspend & SET_CONFIGURATION(0) deconfigure clear wired rumble immediately */
+    {
+        const usb_profile_t *x360 = usb_xbox360_profile();
+        const usb_profile_t *gip  = usb_xbox_gip_profile();
+        const usb_profile_t *sw1  = usb_switch1_profile();
+        assert(x360->on_suspend != NULL && gip->on_suspend != NULL && sw1->on_suspend != NULL);
+
+        /* 64a. Wired Xbox 360 continuous rumble stopped on USB Suspend */
+        uint8_t r_pkt[8] = { 0x00U, 0x08U, 0x00U, 0xC8U, 0xB4U, 0x00U, 0x00U, 0x00U };
+        uint8_t rl = 0U, rr = 0U;
+        x360->on_reset();
+        (void)usb_xbox360_consume_rumble(&rl, &rr);
+        x360->on_ep_rx(1U, r_pkt, sizeof(r_pkt));
+        assert(usb_xbox360_consume_rumble(&rl, &rr) == 1 && rl == 0xC8U && rr == 0xB4U);
+        hw_haptics_set_xbox(rl, rr, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, 20000U);
+        hw_haptics_tick(20004U);
+        hw_haptics_info_t hi;
+        hw_haptics_get_info(&hi);
+        assert(hi.amp_l_lo > 0U && hi.amp_r_lo > 0U);
+
+        x360->on_suspend();
+        assert(usb_xbox360_consume_rumble(&rl, &rr) == 1 && rl == 0U && rr == 0U);
+        hw_haptics_set_xbox(rl, rr, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, 20010U);
+        hw_haptics_get_info(&hi);
+        assert(hi.amp_l_lo == 0U && hi.amp_r_lo == 0U);
+
+        /* 64b. Wired Xbox 360 continuous rumble stopped on SET_CONFIGURATION(0) -> on_reset */
+        x360->on_ep_rx(1U, r_pkt, sizeof(r_pkt));
+        assert(usb_xbox360_consume_rumble(&rl, &rr) == 1 && rl == 0xC8U && rr == 0xB4U);
+        hw_haptics_set_xbox(rl, rr, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, 21000U);
+        x360->on_reset();
+        assert(usb_xbox360_consume_rumble(&rl, &rr) == 1 && rl == 0U && rr == 0U);
+        hw_haptics_set_xbox(rl, rr, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, 21010U);
+        hw_haptics_get_info(&hi);
+        assert(hi.amp_l_lo == 0U && hi.amp_r_lo == 0U);
+
+        /* 64c. GIP & Switch1 on_suspend emit zero / neutral rumble */
+        uint8_t lt = 0U, rt = 0U;
+        uint32_t dur = 0U;
+        gip->on_suspend();
+        assert(usb_xbox_gip_consume_rumble(&rl, &rr, &lt, &rt, &dur) == 1);
+        assert(rl == 0U && rr == 0U && lt == 0U && rt == 0U);
+
+        uint8_t sw_r8[8] = {0};
+        sw1->on_suspend();
+        assert(usb_switch1_consume_rumble(sw_r8) == 1);
+        assert(sw_r8[0] == 0x00U && sw_r8[1] == 0x01U && sw_r8[2] == 0x40U && sw_r8[3] == 0x40U);
+        assert(sw_r8[4] == 0x00U && sw_r8[5] == 0x01U && sw_r8[6] == 0x40U && sw_r8[7] == 0x40U);
+    }
+
+    printf("[PASS] Review Regression Gates (64/64: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026, Legacy 2647B Cfg Migration & X360 Continuous Rumble, USB Suspend/Deconfig Rumble Stop)\n");
 }
 
 int main(int argc, char **argv)

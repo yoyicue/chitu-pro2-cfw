@@ -48,6 +48,7 @@ typedef struct {
     uint16_t       ms_os_compat_len;
 
     void (*on_reset)(void);
+    void (*on_suspend)(void);
     void (*on_configured)(uint8_t cfg);
     void (*on_set_interface)(uint8_t iface, uint8_t alt);
     int  (*on_ep0_setup)(const usb_setup_pkt_t *req);

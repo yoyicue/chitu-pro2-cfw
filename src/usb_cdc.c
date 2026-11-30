@@ -179,6 +179,7 @@ static const usb_profile_t g_cdc_profile = {
     .ms_os_compat_desc  = 0,
     .ms_os_compat_len   = 0,
     .on_reset           = cdc_on_reset,
+    .on_suspend         = 0,
     .on_configured      = cdc_on_configured,
     .on_set_interface   = 0,
     .on_ep0_setup       = cdc_on_ep0_setup,

@@ -108,6 +108,13 @@ static void x360_on_reset(void)
     g_x360_last_valid   = 0U;
 }
 
+static void x360_on_suspend(void)
+{
+    g_x360_rumble_l     = 0U;
+    g_x360_rumble_r     = 0U;
+    g_x360_rumble_dirty = 1U;
+}
+
 static void x360_on_configured(uint8_t cfg)
 {
     (void)cfg;
@@ -174,6 +181,7 @@ static const usb_profile_t g_x360_profile = {
     .ms_os_compat_desc  = g_x360_ms_compat,
     .ms_os_compat_len   = sizeof(g_x360_ms_compat),
     .on_reset           = x360_on_reset,
+    .on_suspend         = x360_on_suspend,
     .on_configured      = x360_on_configured,
     .on_set_interface   = 0,
     .on_ep0_setup       = x360_on_ep0_setup,

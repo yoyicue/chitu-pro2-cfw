@@ -135,6 +135,15 @@ static void ns_on_reset(void)
     g_sw_usb.rumble_dirty = 1U;
 }
 
+static void ns_on_suspend(void)
+{
+    g_sw_usb.rumble_raw[0] = 0x00U; g_sw_usb.rumble_raw[1] = 0x01U;
+    g_sw_usb.rumble_raw[2] = 0x40U; g_sw_usb.rumble_raw[3] = 0x40U;
+    g_sw_usb.rumble_raw[4] = 0x00U; g_sw_usb.rumble_raw[5] = 0x01U;
+    g_sw_usb.rumble_raw[6] = 0x40U; g_sw_usb.rumble_raw[7] = 0x40U;
+    g_sw_usb.rumble_dirty  = 1U;
+}
+
 static void ns_on_configured(uint8_t cfg)
 {
     (void)cfg;
@@ -230,6 +239,7 @@ static const usb_profile_t g_ns_profile = {
     .ms_os_compat_desc   = 0,
     .ms_os_compat_len    = 0,
     .on_reset            = ns_on_reset,
+    .on_suspend          = ns_on_suspend,
     .on_configured       = ns_on_configured,
     .on_set_interface    = 0,
     .on_ep0_setup        = ns_on_ep0_setup,

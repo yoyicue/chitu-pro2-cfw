@@ -374,6 +374,16 @@ static void gip_on_reset(void)
     g_desc_ack_ms       = 0U;
 }
 
+static void gip_on_suspend(void)
+{
+    g_gip_rumble_l      = 0U;
+    g_gip_rumble_r      = 0U;
+    g_gip_rumble_lt     = 0U;
+    g_gip_rumble_rt     = 0U;
+    g_gip_rumble_dur_ms = 0U;
+    g_gip_rumble_dirty  = 1U;
+}
+
 static void gip_on_configured(uint8_t cfg)
 {
     (void)cfg;
@@ -524,6 +534,7 @@ static const usb_profile_t g_gip_profile = {
     .ms_os_compat_desc  = g_gip_ms_compat,
     .ms_os_compat_len   = sizeof(g_gip_ms_compat),
     .on_reset           = gip_on_reset,
+    .on_suspend         = gip_on_suspend,
     .on_configured      = gip_on_configured,
     .on_set_interface   = gip_on_set_interface,
     .on_ep0_setup       = 0,
