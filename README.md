@@ -40,7 +40,7 @@
   - **安卓手机**：兼容莫派官方 App 2.9.0，Root 设备已跑通免驱动直连回归测试。
 - **目前不支持或待实机验收的地方**
   - **不能直连 Xbox Series 或 Xbox One 主机**：微软主机强制要求专用硬件加密芯片，第三方固件无法绕过。
-  - **暂不支持 Switch 2 专属协议**：代码架构已预留扩展位，当前 `v1.x` 专注 Switch 1 Pro 完整体验，详见 [Switch 2 协议笔记](docs/protocol-switch2-notes.md)。
+  - **暂不支持模拟 Switch 2 Pro 手柄原生协议**：Switch 2 主机本身向下兼容 Switch 1 Pro 手柄，可以按 Switch 1 Pro 模式连接游玩，但暂不支持 Switch 2 Pro 手柄的独占协议特性，如无线唤醒 Switch 2 主机、C 键与私有 BLE 或 WinUSB 协议；代码架构已预留扩展位，详见 [Switch 2 Pro 协议进展笔记](docs/protocol-switch2-notes.md)。
   - **Mac 不能直接刷机**：macOS 系统内核会锁死刷机磁盘，备份和刷机请用 Windows、Linux，或者 Mac 里的 Linux 虚拟机。
   - **待真机最后验收的 3 项**：原装充电底座实测，源码已按原厂 `0.22` 逻辑写齐，等实体底座到货逐项核验放座休眠、离座回连和灯带观感；Switch 游戏内 Amiibo 写入；苹果设备下的 Xbox 低延迟蓝牙模式。
 
