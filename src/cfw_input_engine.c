@@ -303,6 +303,60 @@ static uint32_t eval_curve2_1000(uint32_t in_1000, const uint8_t px[2], const ui
     return eval_curve3_1000(in_1000, x3, y3);
 }
 
+/* Evaluate 3-point piecewise-linear curve directly on [0..max_mag] with exact identity preservation */
+static uint32_t eval_curve3_mag(uint32_t mag, uint32_t max_mag,
+                                const uint8_t px[3], const uint8_t py[3])
+{
+    if (mag == 0U || max_mag == 0U) {
+        return 0U;
+    }
+    if (mag >= max_mag) {
+        return max_mag;
+    }
+    if (px[0] == py[0] && px[1] == py[1] && px[2] == py[2]
+        && px[0] <= px[1] && px[1] <= px[2] && px[2] <= 100U) {
+        return mag;
+    }
+    for (uint32_t i = 0U; i < 3U; i++) {
+        if (px[i] > 100U || py[i] > 100U) {
+            return mag;
+        }
+    }
+    uint32_t x[5] = {
+        0U,
+        (max_mag * (uint32_t)px[0]) / 100U,
+        (max_mag * (uint32_t)px[1]) / 100U,
+        (max_mag * (uint32_t)px[2]) / 100U,
+        max_mag
+    };
+    uint32_t y[5] = {
+        0U,
+        (max_mag * (uint32_t)py[0]) / 100U,
+        (max_mag * (uint32_t)py[1]) / 100U,
+        (max_mag * (uint32_t)py[2]) / 100U,
+        max_mag
+    };
+    for (uint32_t i = 1U; i < 5U; i++) {
+        if (x[i] < x[i - 1U]) {
+            return mag;
+        }
+    }
+    for (uint32_t s = 0U; s < 4U; s++) {
+        if (mag <= x[s + 1U]) {
+            uint32_t dx = x[s + 1U] - x[s];
+            if (dx == 0U) {
+                return y[s + 1U];
+            }
+            int32_t dy = (int32_t)y[s + 1U] - (int32_t)y[s];
+            int32_t out = (int32_t)y[s] + ((int32_t)(mag - x[s]) * dy) / (int32_t)dx;
+            if (out < 0)                return 0U;
+            if (out > (int32_t)max_mag) return max_mag;
+            return (uint32_t)out;
+        }
+    }
+    return mag;
+}
+
 static void shape_stick_pair(int16_t *io_x, int16_t *io_y, uint32_t s_idx,
                              const cfw_stick_cfg_t *sc, uint32_t raw_btns, uint8_t raw_udlr)
 {
@@ -1266,10 +1320,43 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         int32_t dy = (gv * (int32_t)sens * yp) / 160;
         if (cfg->motion.x_rev == 2U) dx = -dx;
         if (cfg->motion.y_rev == 2U) dy = -dy;
+        if (dx != 0 || dy != 0) {
+            int32_t  cdx = clamp_i16(dx);
+            int32_t  cdy = clamp_i16(dy);
+            uint32_t ux  = (uint32_t)((cdx < 0) ? -cdx : cdx);
+            uint32_t uy  = (uint32_t)((cdy < 0) ? -cdy : cdy);
+            uint32_t mag = isqrt32(ux * ux + uy * uy);
+            if (mag > 0U) {
+                uint32_t mag_in  = (mag > 32767U) ? 32767U : mag;
+                uint32_t new_mag = eval_curve3_mag(mag_in, 32767U,
+                                                   cfg->motion.pt_x, cfg->motion.pt_y);
+                if (new_mag != mag) {
+                    dx = (cdx * (int32_t)new_mag) / (int32_t)mag;
+                    dy = (cdy * (int32_t)new_mag) / (int32_t)mag;
+                } else {
+                    dx = cdx;
+                    dy = cdy;
+                }
+            }
+        }
         if (cfg->motion.dz_comp > 0U && (dx != 0 || dy != 0)) {
             int32_t comp = (int32_t)cfg->motion.dz_comp * 160;
             if (dx > 0) dx += comp; else if (dx < 0) dx -= comp;
             if (dy > 0) dy += comp; else if (dy < 0) dy -= comp;
+        }
+        uint32_t odz = (cfg->motion.outer_dz >= 1U && cfg->motion.outer_dz <= 100U)
+                     ? (uint32_t)cfg->motion.outer_dz : 100U;
+        if (odz < 100U && (dx != 0 || dy != 0)) {
+            uint32_t max_mag = (32767U * odz) / 100U;
+            int32_t  cdx     = clamp_i16(dx);
+            int32_t  cdy     = clamp_i16(dy);
+            uint32_t ux      = (uint32_t)((cdx < 0) ? -cdx : cdx);
+            uint32_t uy      = (uint32_t)((cdy < 0) ? -cdy : cdy);
+            uint32_t mag     = isqrt32(ux * ux + uy * uy);
+            if (mag > max_mag) {
+                dx = (cdx * (int32_t)max_mag) / (int32_t)mag;
+                dy = (cdy * (int32_t)max_mag) / (int32_t)mag;
+            }
         }
         if (cfg->motion.map_model == 1U) {
             lx = clamp_i16((int32_t)lx + dx);
