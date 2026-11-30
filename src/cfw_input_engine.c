@@ -303,6 +303,47 @@ static uint32_t eval_curve2_1000(uint32_t in_1000, const uint8_t px[2], const ui
     return eval_curve3_1000(in_1000, x3, y3);
 }
 
+/* Compute radial magnitude of (x, y) without 32-bit squaring overflow */
+static uint32_t radial_mag_u32(int32_t x, int32_t y)
+{
+    uint32_t ux = (x < 0) ? (0U - (uint32_t)x) : (uint32_t)x;
+    uint32_t uy = (y < 0) ? (0U - (uint32_t)y) : (uint32_t)y;
+    uint32_t shift = 0U;
+    while ((ux > 32767U || uy > 32767U) && shift < 16U) {
+        ux >>= 1;
+        uy >>= 1;
+        shift++;
+    }
+    uint32_t mag = isqrt32(ux * ux + uy * uy);
+    if (shift > 0U && mag > (0xFFFFFFFFU >> shift)) {
+        return 0xFFFFFFFFU;
+    }
+    return mag << shift;
+}
+
+/* Rescale (x, y) radially to target_mag while preserving exact vector angle */
+static void radial_scale_i32(int32_t *io_x, int32_t *io_y, uint32_t target_mag)
+{
+    int32_t  x  = *io_x;
+    int32_t  y  = *io_y;
+    uint32_t ux = (x < 0) ? (0U - (uint32_t)x) : (uint32_t)x;
+    uint32_t uy = (y < 0) ? (0U - (uint32_t)y) : (uint32_t)y;
+    while (ux > 32767U || uy > 32767U) {
+        x /= 2;
+        y /= 2;
+        ux = (x < 0) ? (0U - (uint32_t)x) : (uint32_t)x;
+        uy = (y < 0) ? (0U - (uint32_t)y) : (uint32_t)y;
+    }
+    uint32_t mag = isqrt32(ux * ux + uy * uy);
+    if (mag == 0U) {
+        *io_x = 0;
+        *io_y = 0;
+        return;
+    }
+    *io_x = (x * (int32_t)target_mag) / (int32_t)mag;
+    *io_y = (y * (int32_t)target_mag) / (int32_t)mag;
+}
+
 /* Evaluate 3-point piecewise-linear curve directly on [0..max_mag] with exact identity preservation */
 static uint32_t eval_curve3_mag(uint32_t mag, uint32_t max_mag,
                                 const uint8_t px[3], const uint8_t py[3])
@@ -1321,21 +1362,13 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         if (cfg->motion.x_rev == 2U) dx = -dx;
         if (cfg->motion.y_rev == 2U) dy = -dy;
         if (dx != 0 || dy != 0) {
-            int32_t  cdx = clamp_i16(dx);
-            int32_t  cdy = clamp_i16(dy);
-            uint32_t ux  = (uint32_t)((cdx < 0) ? -cdx : cdx);
-            uint32_t uy  = (uint32_t)((cdy < 0) ? -cdy : cdy);
-            uint32_t mag = isqrt32(ux * ux + uy * uy);
+            uint32_t mag = radial_mag_u32(dx, dy);
             if (mag > 0U) {
                 uint32_t mag_in  = (mag > 32767U) ? 32767U : mag;
                 uint32_t new_mag = eval_curve3_mag(mag_in, 32767U,
                                                    cfg->motion.pt_x, cfg->motion.pt_y);
                 if (new_mag != mag) {
-                    dx = (cdx * (int32_t)new_mag) / (int32_t)mag;
-                    dy = (cdy * (int32_t)new_mag) / (int32_t)mag;
-                } else {
-                    dx = cdx;
-                    dy = cdy;
+                    radial_scale_i32(&dx, &dy, new_mag);
                 }
             }
         }
@@ -1348,14 +1381,9 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
                      ? (uint32_t)cfg->motion.outer_dz : 100U;
         if (odz < 100U && (dx != 0 || dy != 0)) {
             uint32_t max_mag = (32767U * odz) / 100U;
-            int32_t  cdx     = clamp_i16(dx);
-            int32_t  cdy     = clamp_i16(dy);
-            uint32_t ux      = (uint32_t)((cdx < 0) ? -cdx : cdx);
-            uint32_t uy      = (uint32_t)((cdy < 0) ? -cdy : cdy);
-            uint32_t mag     = isqrt32(ux * ux + uy * uy);
+            uint32_t mag     = radial_mag_u32(dx, dy);
             if (mag > max_mag) {
-                dx = (cdx * (int32_t)max_mag) / (int32_t)mag;
-                dy = (cdy * (int32_t)max_mag) / (int32_t)mag;
+                radial_scale_i32(&dx, &dy, max_mag);
             }
         }
         if (cfg->motion.map_model == 1U) {

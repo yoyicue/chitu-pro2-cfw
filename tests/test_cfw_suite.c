@@ -3635,7 +3635,47 @@ static void test_review_regression_gates(void)
         assert(out_st.rx == 16383);
     }
 
-    printf("[PASS] Review Regression Gates (41/41: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ)\n");
+    /* 42. High-speed diagonal gyro aiming preserves exact 1:2 vector direction under 50% & 100% outer_dz */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        cfg->motion.map_sw     = 1U;
+        cfg->motion.method     = 0U;
+        cfg->motion.map_model  = 2U;
+        cfg->motion.horiz_axis = 0U;
+        cfg->motion.sens       = 45U;
+        cfg->motion.deadzone   = 0U;
+        cfg->motion.x_prop     = 50U;
+        cfg->motion.y_prop     = 50U;
+        cfg->motion.outer_dz   = 50U;
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* 1:2 diagonal ratio across 1x, 2x, 4x high angular speeds -> MUST keep ~7326 / ~14653 (NEVER 45 deg!) */
+        static const int16_t diag_pairs[3][2] = {
+            { -800,  1600 },
+            { -1600, 3200 },
+            { -3200, 6400 },
+        };
+        for (uint32_t k = 0U; k < 3U; k++) {
+            raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, diag_pairs[k][1], 0, diag_pairs[k][0] };
+            cfw_input_engine_tick(&raw_st, &out_st, 100U + k * 5U);
+            assert(out_st.rx >= 7320 && out_st.rx <= 7332);
+            assert(out_st.ry >= 14646 && out_st.ry <= 14660);
+        }
+
+        /* Same exact 1:2 direction preserved at 100% outer_dz (~14653 / ~29307) */
+        cfg->motion.outer_dz = 100U;
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 6400, 0, -3200 };
+        cfw_input_engine_tick(&raw_st, &out_st, 120U);
+        assert(out_st.rx >= 14646 && out_st.rx <= 14660);
+        assert(out_st.ry >= 29298 && out_st.ry <= 29315);
+    }
+
+    printf("[PASS] Review Regression Gates (42/42: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle)\n");
 }
 
 int main(int argc, char **argv)
