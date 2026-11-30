@@ -1155,11 +1155,15 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
     } else if (cmd == 0x02U) {
         kr_send_ack4(dst, 0x02U, (dst == KR_DST_USB) ? g_usb_kb_mode : g_kr.kb_mode, sn);
     } else if (cmd == 0x05U && len >= 4U && buf[2] == 0x01U) {
-        uint8_t slot = (len >= 5U) ? buf[3] : 0x03U;
+        uint8_t  slot    = (len >= 5U) ? buf[3] : 0x03U;
+        uint16_t prev_hz = g_kr.poll_rate_hz;
         cfw_cfg_reset_defaults(1);
         bt_ble_kr_sync_from_cfg();
         local_irq_disable();
         g_cfg_reset_dirty = 1U;
+        if (g_kr.poll_rate_hz != prev_hz) {
+            g_poll_rate_dirty = 1U;
+        }
         local_irq_enable();
         kr_send_ack6(dst, 0x05U, 0x01U, slot, 0x00U, sn);
     } else if (cmd == 0x2EU && len >= 7U) {

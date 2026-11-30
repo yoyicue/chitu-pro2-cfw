@@ -43,6 +43,8 @@
 #include "switch1_proto.h"
 #include "usb_core.h"
 #include "usb_switch1.h"
+#include "usb_xbox360.h"
+#include "usb_xbox_gip.h"
 
 /* ---- Mock Hardware / SDK Primitives for Host Execution ---- */
 JL_PORT_FLASH_TypeDef g_mock_porta, g_mock_portb, g_mock_portc, g_mock_portd;
@@ -149,6 +151,7 @@ static uint8_t  g_mock_usb_tx_kr_cmds[256];
 
 const usb_profile_t *usb_core_active_profile(void) { return g_mock_usb_profile; }
 int  usb_core_is_configured(void) { return g_mock_usb_configured ? 1 : 0; }
+const char *usb_core_get_serial(void) { return "000000000000"; }
 void usb_core_ep_config_in(uint8_t ep, uint8_t intr_en) { (void)ep; (void)intr_en; }
 void usb_core_ep_config_out(uint8_t ep, uint8_t intr_en) { (void)ep; (void)intr_en; }
 void usb_core_ep0_ack(void) {}
@@ -3730,7 +3733,97 @@ static void test_review_regression_gates(void)
         assert(out_st.rx == 5625 && out_st.ry == 5625);
     }
 
-    printf("[PASS] Review Regression Gates (43/43: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio)\n");
+    /* 44. Factory reset (`0x05/01`) re-enumerates wired Xbox USB (X360 & GIP) when poll rate reverts */
+    {
+        cfw_cfg_reset_defaults(1);
+        bt_ble_kr_sync_from_cfg();
+        usb_xbox360_set_poll_rate_hz(1000U);
+        usb_xbox_gip_set_poll_rate_hz(1000U);
+
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        uint16_t drain_hz = 0U;
+        (void)bt_ble_kr_consume_poll_rate(&drain_hz);
+        (void)bt_ble_kr_consume_cfg_reset();
+
+        uint8_t set_125[7]   = { 7U, 0x84U, 0x08U, 0x03U, 0x00U, 0x7DU, 0xF1U };
+        uint8_t qry_poll[5]  = { 5U, 0x84U, 0x09U, 0x03U, 0xF2U };
+        uint8_t reset_cmd[5] = { 5U, 0x05U, 0x01U, 0x03U, 0xF3U };
+
+        /* 44a. Both X360 (is_gip=0) and GIP (is_gip=1) wired modes: 125Hz -> 0x05/01 reset -> exactly 1 reattach */
+        for (uint8_t is_gip = 0U; is_gip < 2U; is_gip++) {
+            uint8_t host_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                                     : usb_xbox360_get_poll_interval_ms();
+            assert(host_iv == 1U);
+
+            /* Lower poll rate to 125 Hz via BLE 0x84/08 */
+            bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_125, sizeof(set_125));
+            uint16_t hz = 0U;
+            assert(bt_ble_kr_consume_poll_rate(&hz) == 1 && hz == 125U);
+            uint8_t prev_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                                     : usb_xbox360_get_poll_interval_ms();
+            usb_xbox_gip_set_poll_rate_hz(hz);
+            usb_xbox360_set_poll_rate_hz(hz);
+            uint8_t new_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                                    : usb_xbox360_get_poll_interval_ms();
+            assert(cfw_arb_xbox_poll_needs_reenum(1U, 1U, prev_iv, new_iv) == 1U);
+            host_iv = new_iv;
+            assert(host_iv == 8U);
+            assert(usb_xbox360_profile()->cfg_desc[41] == 8U);
+            assert(usb_xbox_gip_profile()->cfg_desc[31] == 8U);
+            assert(usb_xbox_gip_profile()->cfg_desc[54] == 8U);
+
+            /* Factory reset via BLE 0x05/01 -> restores 1000 Hz, MUST trigger exactly 1 USB re-enum */
+            bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, reset_cmd, sizeof(reset_cmd));
+            g_cap_cnt = 0U;
+            bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_poll, sizeof(qry_poll));
+            assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x84U &&
+                   g_cap_pkts[0].data[2] == 0x09U &&
+                   (((uint16_t)g_cap_pkts[0].data[4] << 8) | g_cap_pkts[0].data[5]) == 1000U);
+
+            uint32_t reattaches = 0U;
+            /* Run exact main.c order: consume_poll_rate then consume_cfg_reset */
+            if (bt_ble_kr_consume_poll_rate(&hz)) {
+                assert(hz == 1000U);
+                prev_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                                 : usb_xbox360_get_poll_interval_ms();
+                usb_xbox_gip_set_poll_rate_hz(hz);
+                usb_xbox360_set_poll_rate_hz(hz);
+                new_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                                : usb_xbox360_get_poll_interval_ms();
+                if (cfw_arb_xbox_poll_needs_reenum(1U, 1U, prev_iv, new_iv)) {
+                    reattaches++;
+                    host_iv = new_iv;
+                }
+            }
+            assert(bt_ble_kr_consume_cfg_reset() == 1);
+            prev_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                             : usb_xbox360_get_poll_interval_ms();
+            usb_xbox_gip_set_poll_rate_hz(cfw_cfg_get()->poll_rate_hz);
+            usb_xbox360_set_poll_rate_hz(cfw_cfg_get()->poll_rate_hz);
+            new_iv = is_gip ? usb_xbox_gip_get_poll_interval_ms()
+                            : usb_xbox360_get_poll_interval_ms();
+            if (cfw_arb_xbox_poll_needs_reenum(1U, 1U, prev_iv, new_iv)) {
+                reattaches++;
+                host_iv = new_iv;
+            }
+            assert(reattaches == 1U && host_iv == 1U);
+            assert(usb_xbox360_profile()->cfg_desc[41] == 1U);
+            assert(usb_xbox_gip_profile()->cfg_desc[31] == 1U);
+            assert(usb_xbox_gip_profile()->cfg_desc[54] == 1U);
+        }
+
+        /* 44b. Reset when already at 1000 Hz triggers 0 reattachments; non-Xbox/unplugged triggers 0 */
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, reset_cmd, sizeof(reset_cmd));
+        assert(bt_ble_kr_consume_poll_rate(&drain_hz) == 0);
+        assert(bt_ble_kr_consume_cfg_reset() == 1);
+        assert(cfw_arb_xbox_poll_needs_reenum(1U, 1U, 1U, 1U) == 0U);
+        assert(cfw_arb_xbox_poll_needs_reenum(0U, 1U, 8U, 1U) == 0U);
+        assert(cfw_arb_xbox_poll_needs_reenum(1U, 0U, 8U, 1U) == 0U);
+    }
+
+    printf("[PASS] Review Regression Gates (44/44: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum)\n");
 }
 
 int main(int argc, char **argv)

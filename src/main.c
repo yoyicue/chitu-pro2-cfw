@@ -229,6 +229,22 @@ static void switch_usb_mode(cfw_usb_mode_t mode, int attach_usb)
     }
 }
 
+static uint8_t current_xbox_poll_iv(void)
+{
+    return (g_usb_mode == CFW_USB_XBOX_GIP)
+         ? usb_xbox_gip_get_poll_interval_ms()
+         : usb_xbox360_get_poll_interval_ms();
+}
+
+static void maybe_reenum_xbox_usb(uint8_t vbus_stable, uint8_t prev_iv)
+{
+    uint8_t is_xbox = (g_usb_mode == CFW_USB_XBOX_GIP || g_usb_mode == CFW_USB_XBOX360) ? 1U : 0U;
+    uint8_t new_iv  = current_xbox_poll_iv();
+    if (cfw_arb_xbox_poll_needs_reenum(vbus_stable, is_xbox, prev_iv, new_iv)) {
+        switch_usb_mode(g_usb_mode, 1);
+    }
+}
+
 static cfw_usb_mode_t mode_from_switch(uint8_t sw, uint8_t cdc_unlocked)
 {
 #if defined(BOARD_PRO2HD)
@@ -2087,11 +2103,10 @@ void cfw_main(void)
                 }
                 uint16_t kr_hz = 0U;
                 if (bt_ble_kr_consume_poll_rate(&kr_hz)) {
+                    uint8_t prev_iv = current_xbox_poll_iv();
                     usb_xbox_gip_set_poll_rate_hz(kr_hz);
                     usb_xbox360_set_poll_rate_hz(kr_hz);
-                    if (vbus_stable && (g_usb_mode == CFW_USB_XBOX_GIP || g_usb_mode == CFW_USB_XBOX360)) {
-                        switch_usb_mode(g_usb_mode, 1);
-                    }
+                    maybe_reenum_xbox_usb(vbus_stable, prev_iv);
                 }
                 uint8_t ko = 0U, kbr = 0U, ksp = 0U, kmd = 0U, kr_r = 0U, kr_g = 0U, kr_b = 0U;
                 if (bt_ble_kr_consume_logo_effect(&ko, &kbr, &ksp, &kmd, &kr_r, &kr_g, &kr_b)) {
@@ -2101,9 +2116,11 @@ void cfw_main(void)
                     cfw_input_sync_hw_params();
                 }
                 if (bt_ble_kr_consume_cfg_reset()) {
+                    uint8_t prev_iv = current_xbox_poll_iv();
                     cfw_input_engine_reset_state();
                     g_pc_use_x360 = cfw_cfg_get()->pc_use_x360;
                     apply_runtime_cfg();
+                    maybe_reenum_xbox_usb(vbus_stable, prev_iv);
                     hw_haptics_test_pulse(3U, 160U, 50U, 120U, now);
                 }
                 kr_cal_cmd_t cal_cmd = KR_CAL_CMD_NONE;

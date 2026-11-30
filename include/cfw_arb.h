@@ -145,4 +145,13 @@ static inline void cfw_arb_eval(cfw_arb_t *a, uint32_t now_ms,
     }
 }
 
+/* Re-enumerate wired Xbox USB (X360 or GIP) whenever its endpoint bInterval changes */
+static inline uint8_t cfw_arb_xbox_poll_needs_reenum(uint8_t vbus_stable,
+                                                     uint8_t is_xbox_usb,
+                                                     uint8_t prev_interval_ms,
+                                                     uint8_t new_interval_ms)
+{
+    return (vbus_stable && is_xbox_usb && prev_interval_ms != new_interval_ms) ? 1U : 0U;
+}
+
 #endif /* CFW_ARB_H */
