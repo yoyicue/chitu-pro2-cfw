@@ -3823,7 +3823,25 @@ static void test_review_regression_gates(void)
         assert(cfw_arb_xbox_poll_needs_reenum(1U, 0U, 8U, 1U) == 0U);
     }
 
-    printf("[PASS] Review Regression Gates (44/44: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum)\n");
+    /* 45. Short-travel stick calibration saturates cleanly without 32-bit overflow sign flip */
+    {
+        hw_axis_cal_t short_cal = { 1548U, 2048U, 2548U };
+        /* Positive over-travel across 2548..4095 (incl. 3030 -> 3100 repro) MUST stay +32767 */
+        assert(hw_input_normalize_axis(2548U, &short_cal, 0, 0U, 5U, 95U) == 32767);
+        assert(hw_input_normalize_axis(3030U, &short_cal, 0, 0U, 5U, 95U) == 32767);
+        assert(hw_input_normalize_axis(3100U, &short_cal, 0, 0U, 5U, 95U) == 32767);
+        assert(hw_input_normalize_axis(4095U, &short_cal, 0, 0U, 5U, 95U) == 32767);
+        /* Negative over-travel across 1548..0 MUST stay -32768 */
+        assert(hw_input_normalize_axis(1548U, &short_cal, 0, 0U, 5U, 95U) == -32768);
+        assert(hw_input_normalize_axis(1000U, &short_cal, 0, 0U, 5U, 95U) == -32768);
+        assert(hw_input_normalize_axis(0U,    &short_cal, 0, 0U, 5U, 95U) == -32768);
+        /* Inverted over-travel MUST saturate cleanly to opposite full-scale endpoint */
+        assert(hw_input_normalize_axis(3100U, &short_cal, 1, 0U, 5U, 95U) == -32768);
+        assert(hw_input_normalize_axis(1000U, &short_cal, 1, 0U, 5U, 95U) == 32767);
+        assert(hw_input_normalize_axis(2048U, &short_cal, 0, 0U, 5U, 95U) == 0);
+    }
+
+    printf("[PASS] Review Regression Gates (45/45: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation)\n");
 }
 
 int main(int argc, char **argv)

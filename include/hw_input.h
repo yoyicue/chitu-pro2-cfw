@@ -79,6 +79,11 @@ void    hw_input_scan_buttons(gp_state_t *st, hw_input_raw_t *raw);
 /* Read one 13-byte frame from external 12-bit stick ADC and update st->{lx,ly,rx,ry} */
 int     hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw);
 
+/* Normalize one 12-bit stick ADC sample with endpoint saturation & deadzone scaling */
+int16_t hw_input_normalize_axis(uint16_t raw, const hw_axis_cal_t *c,
+                                int hw_invert, uint8_t user_inv,
+                                uint8_t inner_pct, uint8_t outer_pct);
+
 /* Convert 4-bit UDLR bitmask (bit0=U, bit1=D, bit2=L, bit3=R) to 0..8 hat code */
 uint8_t hw_input_udlr_to_dpad(uint8_t udlr_mask);
 uint8_t hw_input_dpad_to_udlr(uint8_t dpad);

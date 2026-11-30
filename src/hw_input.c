@@ -52,9 +52,9 @@ static __attribute__((noinline)) void short_delay(volatile uint32_t loops)
     }
 }
 
-static int16_t normalize_axis(uint16_t raw, const hw_axis_cal_t *c,
-                              int hw_invert, uint8_t user_inv,
-                              uint8_t inner_pct, uint8_t outer_pct)
+int16_t hw_input_normalize_axis(uint16_t raw, const hw_axis_cal_t *c,
+                                int hw_invert, uint8_t user_inv,
+                                uint8_t inner_pct, uint8_t outer_pct)
 {
     int32_t v   = (int32_t)raw;
     int32_t cen = (int32_t)c->center;
@@ -65,17 +65,27 @@ static int16_t normalize_axis(uint16_t raw, const hw_axis_cal_t *c,
         if (span < 64) {
             span = 1024;
         }
-        out = ((v - cen) * 32767) / span;
+        int32_t delta = v - cen;
+        if (delta >= span) {
+            out = 32767;
+        } else {
+            out = (delta * 32767) / span;
+        }
     } else {
         int32_t span = cen - (int32_t)c->min;
         if (span < 64) {
             span = 1024;
         }
-        out = ((v - cen) * 32768) / span;
+        int32_t delta = cen - v;
+        if (delta >= span) {
+            out = -32768;
+        } else {
+            out = -((delta * 32768) / span);
+        }
     }
 
     if (hw_invert ^ (user_inv ? 1 : 0)) {
-        out = -out;
+        out = (out <= -32768) ? 32767 : -out;
     }
 
     int32_t dz  = ((int32_t)((inner_pct > 45U) ? 45U : inner_pct) * 32767) / 100;
@@ -693,10 +703,10 @@ int hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw)
     }
 
     if (st != 0) {
-        st->lx = normalize_axis(lx, &g_stick_cal.lx, 0, g_axis_inv[0], g_inner_dz_pct[0], g_outer_max_pct[0]);
-        st->ly = normalize_axis(ly, &g_stick_cal.ly, 1, g_axis_inv[1], g_inner_dz_pct[0], g_outer_max_pct[0]);
-        st->rx = normalize_axis(rx, &g_stick_cal.rx, 1, g_axis_inv[2], g_inner_dz_pct[1], g_outer_max_pct[1]);
-        st->ry = normalize_axis(ry, &g_stick_cal.ry, 1, g_axis_inv[3], g_inner_dz_pct[1], g_outer_max_pct[1]);
+        st->lx = hw_input_normalize_axis(lx, &g_stick_cal.lx, 0, g_axis_inv[0], g_inner_dz_pct[0], g_outer_max_pct[0]);
+        st->ly = hw_input_normalize_axis(ly, &g_stick_cal.ly, 1, g_axis_inv[1], g_inner_dz_pct[0], g_outer_max_pct[0]);
+        st->rx = hw_input_normalize_axis(rx, &g_stick_cal.rx, 1, g_axis_inv[2], g_inner_dz_pct[1], g_outer_max_pct[1]);
+        st->ry = hw_input_normalize_axis(ry, &g_stick_cal.ry, 1, g_axis_inv[3], g_inner_dz_pct[1], g_outer_max_pct[1]);
     }
     return 1;
 }
@@ -708,7 +718,6 @@ void hw_input_init(void)
     (void)g_led_mask4;
     (void)g_home_led;
     (void)short_delay;
-    (void)normalize_axis;
     (void)stick_cal_feed;
     (void)g_prev_raw;
     (void)g_prev_valid;
