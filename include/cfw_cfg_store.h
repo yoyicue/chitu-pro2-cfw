@@ -128,8 +128,8 @@ typedef struct __attribute__((packed)) {
     uint16_t sens;           /* 0..50 */
     uint8_t  map_model;      /* 1=Left stick, 2=Right stick */
     uint8_t  horiz_axis;     /* 0=Yaw, 1=Roll */
-    uint8_t  x_prop;         /* 1..100 (default 20) */
-    uint8_t  y_prop;         /* 1..100 (default 20) */
+    uint8_t  x_prop;         /* 0..100 (default 50; x_prop + y_prop == 100) */
+    uint8_t  y_prop;         /* 0..100 (default 50; 0/0 falls back to 50/50) */
     uint8_t  x_rev;          /* 1=normal, 2=inverted */
     uint8_t  y_rev;          /* 1=normal, 2=inverted */
     uint8_t  dz_comp;        /* 0..100 */

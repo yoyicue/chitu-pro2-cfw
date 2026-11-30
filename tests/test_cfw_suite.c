@@ -3675,7 +3675,62 @@ static void test_review_regression_gates(void)
         assert(out_st.ry >= 29298 && out_st.ry <= 29315);
     }
 
-    printf("[PASS] Review Regression Gates (42/42: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle)\n");
+    /* 43. Motion axis proportion (`0x6A/0x22` & `0x6A/0x23`) honors explicit 0% & 100% single-axis mute */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        cfg->motion.map_sw     = 1U;
+        cfg->motion.method     = 0U;
+        cfg->motion.map_model  = 2U;
+        cfg->motion.horiz_axis = 0U;
+        cfg->motion.sens       = 45U;
+        cfg->motion.deadzone   = 0U;
+
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 400, 0, -400 };
+
+        /* 43a. Set ratio = 0% (x_prop=0, y_prop=100) -> 0x6A/0x23 MUST read back 0, X output MUST be 0 */
+        uint8_t set_r0[6]  = { 6U, 0x6AU, 0x22U, 0x00U, 0U,   0xE1U };
+        uint8_t qry_r[5]   = { 5U, 0x6AU, 0x23U, 0x00U, 0xE2U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_r0, sizeof(set_r0));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[4] == 0x00U);
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_r, sizeof(qry_r));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x6AU &&
+               g_cap_pkts[0].data[2] == 0x23U && g_cap_pkts[0].data[4] == 0U);
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        assert(out_st.rx == 0 && out_st.ry == 11250);
+
+        /* 43b. Set ratio = 100% (x_prop=100, y_prop=0) -> 0x6A/0x23 MUST read back 100, Y output MUST be 0 */
+        uint8_t set_r100[6] = { 6U, 0x6AU, 0x22U, 0x00U, 100U, 0xE3U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_r100, sizeof(set_r100));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[4] == 0x00U);
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_r, sizeof(qry_r));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[4] == 100U);
+        cfw_input_engine_tick(&raw_st, &out_st, 105U);
+        assert(out_st.rx == 11250 && out_st.ry == 0);
+
+        /* 43c. Uninitialized legacy (0, 0) pair safely falls back to 50/50 in both query & mapping */
+        cfg->motion.x_prop = 0U;
+        cfg->motion.y_prop = 0U;
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_r, sizeof(qry_r));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[4] == 50U);
+        cfw_input_engine_tick(&raw_st, &out_st, 110U);
+        assert(out_st.rx == 5625 && out_st.ry == 5625);
+    }
+
+    printf("[PASS] Review Regression Gates (43/43: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio)\n");
 }
 
 int main(int argc, char **argv)

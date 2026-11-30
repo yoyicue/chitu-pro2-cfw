@@ -1355,8 +1355,12 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
             gv = tmp;
         }
 
-        int32_t xp = cfg->motion.x_prop ? (int32_t)cfg->motion.x_prop : 20;
-        int32_t yp = cfg->motion.y_prop ? (int32_t)cfg->motion.y_prop : 20;
+        int32_t xp = (int32_t)cfg->motion.x_prop;
+        int32_t yp = (int32_t)cfg->motion.y_prop;
+        if (xp == 0 && yp == 0) {
+            xp = 50;
+            yp = 50;
+        }
         int32_t dx = (gh * (int32_t)sens * xp) / 160;
         int32_t dy = (gv * (int32_t)sens * yp) / 160;
         if (cfg->motion.x_rev == 2U) dx = -dx;

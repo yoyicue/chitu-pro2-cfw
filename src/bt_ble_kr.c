@@ -1872,7 +1872,8 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
             cfw_cfg_mark_dirty(now);
             kr_send_ack6(dst, 0x6AU, 0x22U, slot, 0x00U, sn);
         } else if (sub == 0x23U) {
-            uint8_t ratio = cfg->motion.x_prop ? cfg->motion.x_prop : 50U;
+            uint8_t ratio = (cfg->motion.x_prop == 0U && cfg->motion.y_prop == 0U)
+                          ? 50U : cfg->motion.x_prop;
             kr_send_ack6(dst, 0x6AU, 0x23U, slot, ratio, sn);
         } else if (sub == 0x24U && len >= 6U) {
             cfg->motion.outer_dz = (buf[4] > 100U) ? 100U : buf[4];
