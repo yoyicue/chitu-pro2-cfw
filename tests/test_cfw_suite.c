@@ -2741,7 +2741,47 @@ static void test_review_regression_gates(void)
         assert(cfw_input_needs_imu_sample(0, 0) == 1); /* Non-Xbox still samples */
     }
 
-    printf("[PASS] Review Regression Gates (24/24: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU)\n");
+    /* 25. Stick curve toggle key (`method == 2`) latches cleanly when tapped while stick is centered */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        cfg->stick[0].zero_dz    = 1U;
+        cfg->stick[0].outer_max  = 100U;
+        cfg->stick[0].method     = 2U;        /* Toggle mode */
+        cfg->stick[0].method_key = KR_KEY_L3; /* Press L3 to toggle curve */
+        cfg->stick[0].pt_cnt     = 3U;
+        cfg->stick[0].pt_x[0]    = 25U; cfg->stick[0].pt_y[0] = 5U;
+        cfg->stick[0].pt_x[1]    = 50U; cfg->stick[0].pt_y[1] = 10U; /* Half-throw -> 10% */
+        cfg->stick[0].pt_x[2]    = 75U; cfg->stick[0].pt_y[2] = 50U;
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* 1. Tap & release L3 while stick is centered (lx=0, ly=0) */
+        raw_st.buttons = GP_BTN_LS;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 120U);
+
+        /* 2. Push stick halfway (~50%) -> curve MUST be latched ON (~10% = ~3276, NOT ~16384!) */
+        raw_st.lx = 16384;
+        cfw_input_engine_tick(&raw_st, &out_st, 140U);
+        assert(out_st.lx > 2500 && out_st.lx < 4200);
+
+        /* 3. Center stick, tap & release L3 again -> curve MUST toggle back OFF (~50%) */
+        raw_st.lx = 0;
+        raw_st.buttons = GP_BTN_LS;
+        cfw_input_engine_tick(&raw_st, &out_st, 160U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 180U);
+        raw_st.lx = 16384;
+        cfw_input_engine_tick(&raw_st, &out_st, 200U);
+        assert(out_st.lx > 15500 && out_st.lx < 17200);
+    }
+
+    printf("[PASS] Review Regression Gates (25/25: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle)\n");
 }
 
 int main(int argc, char **argv)

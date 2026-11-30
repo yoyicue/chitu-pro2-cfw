@@ -305,22 +305,29 @@ static uint32_t eval_curve2_1000(uint32_t in_1000, const uint8_t px[2], const ui
 static void shape_stick_pair(int16_t *io_x, int16_t *io_y, uint32_t s_idx,
                              const cfw_stick_cfg_t *sc, uint32_t raw_btns, uint8_t raw_udlr)
 {
-    int32_t x = *io_x;
-    int32_t y = *io_y;
-    if (x == 0 && y == 0) {
-        return;
-    }
-
+    /* Update curve activation / toggle key latch BEFORE zero-coordinate early return
+     * so tapping the toggle key while the stick is centered still latches cleanly. */
     int curve_on = 1;
     if (sc->method == 1U) {
-        curve_on = raw_kr_is_pressed(sc->method_key, raw_btns, raw_udlr);
+        curve_on                      = raw_kr_is_pressed(sc->method_key, raw_btns, raw_udlr);
+        g_prev_stick_mkey[s_idx]      = 0U;
+        g_stick_method_latched[s_idx] = 0U;
     } else if (sc->method == 2U) {
         int now_m = raw_kr_is_pressed(sc->method_key, raw_btns, raw_udlr);
         if (now_m && !g_prev_stick_mkey[s_idx]) {
             g_stick_method_latched[s_idx] ^= 1U;
         }
         g_prev_stick_mkey[s_idx] = (uint8_t)now_m;
-        curve_on = g_stick_method_latched[s_idx] ? 1 : 0;
+        curve_on                 = g_stick_method_latched[s_idx] ? 1 : 0;
+    } else {
+        g_prev_stick_mkey[s_idx]      = 0U;
+        g_stick_method_latched[s_idx] = 0U;
+    }
+
+    int32_t x = *io_x;
+    int32_t y = *io_y;
+    if (x == 0 && y == 0) {
+        return;
     }
 
     uint32_t ux  = (uint32_t)((x < 0) ? -x : x);
