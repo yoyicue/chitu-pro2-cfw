@@ -134,6 +134,9 @@ struct SwitchArgs {
     /// Include optional 0x31 NFC/MCU & CRC8-SMBUS verification (auto-restores 0x30 afterwards)
     #[arg(long)]
     test_nfc: bool,
+    /// Verify 0x6050 SPI color write-readback and restore original bytes (Pro2-HD CFW only)
+    #[arg(long)]
+    test_spi_write: bool,
     /// Skip HD Rumble 0x10 actuator pulse
     #[arg(long)]
     skip_rumble: bool,
@@ -306,6 +309,7 @@ async fn run() -> Result<bool> {
             let s = run_switch_suite(&SwitchOptions {
                 transport: pref,
                 test_nfc: args.test_nfc,
+                test_spi_write: args.test_spi_write,
                 skip_rumble: args.skip_rumble,
                 allow_pressed: args.allow_pressed,
             })?;
@@ -398,6 +402,7 @@ async fn run_all_detected(args: &AllArgs, report: &mut RegressionReport) -> Resu
         let s = run_switch_suite(&SwitchOptions {
             transport: SwitchTransportPref::Auto,
             test_nfc: false,
+            test_spi_write: false,
             skip_rumble: args.skip_rumble,
             allow_pressed: false,
         })?;

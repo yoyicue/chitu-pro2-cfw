@@ -36,6 +36,7 @@ pub enum SwitchTransportPref {
 pub struct SwitchOptions {
     pub transport: SwitchTransportPref,
     pub test_nfc: bool,
+    pub test_spi_write: bool,
     pub skip_rumble: bool,
     pub allow_pressed: bool,
 }
@@ -528,6 +529,102 @@ where
     }
 }
 
+pub fn evaluate_sw7_imu_frames(frames: &[SwitchReport30]) -> Result<String> {
+    ensure!(!frames.is_empty(), "no 0x30 frames for IMU verification");
+    let tail = &frames[frames.len().saturating_sub(10)..];
+    let mut norm_sum = 0.0f64;
+    let mut norm_cnt = 0usize;
+    let mut max_g = 0i32;
+    for f in tail {
+        for s in &f.imu {
+            norm_sum += s.accel_norm();
+            norm_cnt += 1;
+            max_g = max_g.max(s.max_abs_gyro());
+        }
+    }
+    let avg_norm = norm_sum / (norm_cnt.max(1) as f64);
+    ensure!(
+        (3300.0..=4900.0).contains(&avg_norm),
+        "average 3-sample |A|={avg_norm:.0} LSB outside 1g window [3300..4900]"
+    );
+    ensure!(
+        max_g <= 250,
+        "rest gyro peak={max_g} LSB (>250 LSB; keep controller still on desk)"
+    );
+    // Detect frozen IMU or neutral fault-recovery placeholder (0, 0, 4096, 0, 0, 0):
+    // a live MEMS sensor always exhibits >=1 LSB thermal jitter across a multi-frame capture.
+    let first = frames[0].imu[0];
+    let total_samples = frames.len() * 3;
+    let any_variation = frames.iter().flat_map(|f| f.imu.iter()).any(|s| *s != first);
+    if total_samples >= 6 {
+        ensure!(
+            any_variation,
+            "all {total_samples} IMU samples are bit-identical A=({},{},{}) G=({},{},{}) — sensor appears frozen or in fault fallback",
+            first.ax, first.ay, first.az, first.gx, first.gy, first.gz
+        );
+    }
+    let sample = tail.last().unwrap().imu[2];
+    Ok(format!(
+        "|A|={avg_norm:.0}LSB, last A=({},{},{}), peak|G|={max_g}LSB",
+        sample.ax, sample.ay, sample.az
+    ))
+}
+
+pub fn run_sw4_color_roundtrip<F>(mut send_subcmd: F) -> Result<()>
+where
+    F: FnMut(u8, &[u8]) -> Result<Vec<u8>>,
+{
+    let mut r_args = [0u8; 5];
+    r_args[0..4].copy_from_slice(&0x6050u32.to_le_bytes());
+    r_args[4] = 13;
+    let orig_ack = send_subcmd(0x10, &r_args)?;
+    let orig = parse_spi_read_ack(&orig_ack, 0x6050, 13)?.to_vec();
+
+    let probe: [u8; 3] = if orig[0..3] == [0x12, 0x34, 0x56] {
+        [0x56, 0x34, 0x12]
+    } else {
+        [0x12, 0x34, 0x56]
+    };
+
+    let mut w_args = [0u8; 8];
+    w_args[0..4].copy_from_slice(&0x6050u32.to_le_bytes());
+    w_args[4] = 3;
+    w_args[5..8].copy_from_slice(&probe);
+    let _ = send_subcmd(0x11, &w_args)?;
+
+    let verify_res = (|| -> Result<()> {
+        let rb_ack = send_subcmd(0x10, &r_args)?;
+        let rb = parse_spi_read_ack(&rb_ack, 0x6050, 13)?;
+        ensure!(
+            rb[0..3] == probe,
+            "SPI 0x6050 write-readback mismatch: wrote {:02X?}, read {:02X?}",
+            probe,
+            &rb[0..3]
+        );
+        Ok(())
+    })();
+
+    // Always restore original 0x6050 body color bytes before returning
+    let mut restore_args = [0u8; 8];
+    restore_args[0..4].copy_from_slice(&0x6050u32.to_le_bytes());
+    restore_args[4] = 3;
+    restore_args[5..8].copy_from_slice(&orig[0..3]);
+    let restore_res = send_subcmd(0x11, &restore_args).and_then(|_| {
+        let rb_ack = send_subcmd(0x10, &r_args)?;
+        let rb = parse_spi_read_ack(&rb_ack, 0x6050, 13)?;
+        ensure!(
+            rb[0..3] == orig[0..3],
+            "failed to restore original 0x6050 color {:02X?} (got {:02X?})",
+            &orig[0..3],
+            &rb[0..3]
+        );
+        Ok(())
+    });
+
+    verify_res?;
+    restore_res
+}
+
 pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
     let mut sess = SwitchSession::open(opts.transport)?;
     let transport_label = sess.transport_label.clone();
@@ -633,6 +730,10 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
                 &col[..col.len().min(6)]
             );
         }
+        if opts.test_spi_write {
+            run_sw4_color_roundtrip(|sub, args| sess.send_subcmd(sub, args))?;
+            summaries.push("0x6050-rw-restore=OK".into());
+        }
         Ok(summaries.join(", "))
     });
 
@@ -727,34 +828,9 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
         ))
     });
 
-    // SW7: 6-Axis IMU 3-sample gravity & noise check
+    // SW7: 6-Axis IMU 3-sample gravity, rest gyro & live sensor variation check
     rpt.run_check("SW7", "6-Axis IMU 3-Sample Gravity & Noise", || {
-        ensure!(!frames.is_empty(), "no 0x30 frames for IMU verification");
-        let tail = &frames[frames.len().saturating_sub(10)..];
-        let mut norm_sum = 0.0f64;
-        let mut norm_cnt = 0usize;
-        let mut max_g = 0i32;
-        for f in tail {
-            for s in &f.imu {
-                norm_sum += s.accel_norm();
-                norm_cnt += 1;
-                max_g = max_g.max(s.max_abs_gyro());
-            }
-        }
-        let avg_norm = norm_sum / (norm_cnt.max(1) as f64);
-        ensure!(
-            (3300.0..=4900.0).contains(&avg_norm),
-            "average 3-sample |A|={avg_norm:.0} LSB outside 1g window [3300..4900]"
-        );
-        ensure!(
-            max_g <= 250,
-            "rest gyro peak={max_g} LSB (>250 LSB; keep controller still on desk)"
-        );
-        let sample = tail.last().unwrap().imu[2];
-        Ok(format!(
-            "|A|={avg_norm:.0}LSB, last A=({},{},{}), peak|G|={max_g}LSB",
-            sample.ax, sample.ay, sample.az
-        ))
+        evaluate_sw7_imu_frames(&frames)
     });
 
     // SW8: HD Rumble brief pulse + neutral stop
@@ -949,5 +1025,64 @@ mod tests {
                 (0x03, vec![0x30]),
             ]
         );
+    }
+
+    #[test]
+    fn sw7_rejects_frozen_fault_placeholder_and_sw4_roundtrip_catches_shadowed_colors() {
+        let mk_frame = |s: ImuSample| SwitchReport30 {
+            timer_cnt: 0,
+            bat_conn: 0x80,
+            b3: 0,
+            b4: 0,
+            b5: 0,
+            lx: 2048,
+            ly: 2048,
+            rx: 2048,
+            ry: 2048,
+            vib_ack: 0,
+            imu: [s, s, s],
+        };
+        let fault = ImuSample { ax: 0, ay: 0, az: 4096, gx: 0, gy: 0, gz: 0 };
+        let frozen_frames = vec![mk_frame(fault); 10];
+        assert!(
+            evaluate_sw7_imu_frames(&frozen_frames).is_err(),
+            "SW7 must reject bit-identical fault placeholder frames!"
+        );
+
+        let mut live_frames = frozen_frames.clone();
+        live_frames[5].imu[1].az = 4094;
+        live_frames[5].imu[1].gz = 2;
+        assert!(evaluate_sw7_imu_frames(&live_frames).is_ok());
+
+        // SW4 write-readback-restore catches shadowed 0x6050 returning hardcoded 0x32
+        let shadowed = run_sw4_color_roundtrip(|sub, args| {
+            let mut ack = vec![0u8; 49];
+            ack[0] = 0x21;
+            ack[13] = if sub == 0x10 { 0x90 } else { 0x80 };
+            ack[14] = sub;
+            if sub == 0x10 {
+                ack[15..20].copy_from_slice(&args[0..5]);
+                ack[20..33].copy_from_slice(&[0x32; 13]);
+            }
+            Ok(ack)
+        });
+        assert!(shadowed.is_err(), "SW4 roundtrip must fail when 0x6050 ignores writes");
+
+        let mut mem = [0x32u8; 13];
+        let live = run_sw4_color_roundtrip(|sub, args| {
+            let mut ack = vec![0u8; 49];
+            ack[0] = 0x21;
+            ack[13] = if sub == 0x10 { 0x90 } else { 0x80 };
+            ack[14] = sub;
+            if sub == 0x10 {
+                ack[15..20].copy_from_slice(&args[0..5]);
+                ack[20..33].copy_from_slice(&mem);
+            } else if sub == 0x11 && args.len() >= 8 {
+                mem[0..3].copy_from_slice(&args[5..8]);
+            }
+            Ok(ack)
+        });
+        assert!(live.is_ok());
+        assert_eq!(mem, [0x32u8; 13], "SW4 roundtrip must restore original 0x6050 colors");
     }
 }
