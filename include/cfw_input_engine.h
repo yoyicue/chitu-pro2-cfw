@@ -65,6 +65,10 @@ int  cfw_input_consume_rumble_cue(uint16_t *hz_out, uint8_t *pct_out, uint16_t *
  * native 6-axis, gyro-to-stick aim assist, or IMU calibration is active). */
 int  cfw_input_needs_imu_sample(int wired_xbox, int imu_cal_active);
 
+/* Returns 1 while the current CFG press has already been used for tuning or combined
+ * with non-Home inputs, inhibiting solo-CFG pairing until CFG is released. */
+uint8_t cfw_input_cfg_pair_inhibited(void);
+
 void cfw_input_get_status(cfw_input_status_t *out);
 
 /* Canonical 30-bit macro mask <-> Mobapad `kr` key code array helpers */

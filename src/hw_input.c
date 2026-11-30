@@ -424,12 +424,7 @@ void hw_input_auto_center_boot(void)
     }
 }
 
-static uint8_t  g_btn_db_init;
-static uint32_t g_btn_db_cand;
-static uint32_t g_btn_db_stable;
-static uint8_t  g_udlr_db_cand;
-static uint8_t  g_udlr_db_stable;
-static uint8_t  g_cfg_db_cnt;
+static hw_input_debounce_t g_btn_db;
 
 void hw_input_scan_buttons(gp_state_t *st, hw_input_raw_t *raw)
 {
@@ -548,38 +543,10 @@ void hw_input_scan_buttons(gp_state_t *st, hw_input_raw_t *raw)
     uint16_t irq_us = (uint16_t)br23_timer0_span_us(t_irq_0, t_end);
 
     /* Per-bit 2-sample consecutive debounce for microswitches/triggers + 3-sample guard on CFG */
-    if (!g_btn_db_init) {
-        g_btn_db_init    = 1U;
-        g_btn_db_cand    = btn;
-        g_btn_db_stable  = btn & ~GP_BTN_CFG;
-        g_udlr_db_cand   = udlr;
-        g_udlr_db_stable = udlr;
-        g_cfg_db_cnt     = 0U;
-    } else {
-        uint32_t btn_matched  = ~(btn ^ g_btn_db_cand);
-        g_btn_db_stable       = (g_btn_db_stable & ~btn_matched) | (btn & btn_matched);
-        g_btn_db_cand         = btn;
+    hw_input_debounce_step(&g_btn_db, btn, udlr);
 
-        uint8_t udlr_matched  = (uint8_t)(~(udlr ^ g_udlr_db_cand));
-        g_udlr_db_stable      = (uint8_t)((g_udlr_db_stable & ~udlr_matched) | (udlr & udlr_matched));
-        g_udlr_db_cand        = udlr;
-
-        if ((btn & GP_BTN_CFG) != 0U && (udlr & 0x02U) == 0U) {
-            if (g_cfg_db_cnt < 3U) {
-                g_cfg_db_cnt++;
-            }
-        } else {
-            g_cfg_db_cnt = 0U;
-        }
-        if (g_cfg_db_cnt >= 3U) {
-            g_btn_db_stable |= GP_BTN_CFG;
-        } else {
-            g_btn_db_stable &= ~GP_BTN_CFG;
-        }
-    }
-
-    uint32_t db_btn  = g_btn_db_stable;
-    uint8_t  db_udlr = g_udlr_db_stable;
+    uint32_t db_btn  = g_btn_db.btn_stable;
+    uint8_t  db_udlr = g_btn_db.udlr_stable;
     uint8_t  db_zl   = ((db_btn & GP_BTN_ZL) != 0U) ? 1U : 0U;
     uint8_t  db_zr   = ((db_btn & GP_BTN_ZR) != 0U) ? 1U : 0U;
 

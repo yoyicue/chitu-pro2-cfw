@@ -2696,7 +2696,8 @@ void cfw_main(void)
                 /* Stock 0.22 Wireless Pairing:
                  *   Hold CFG alone 2.0s (Switch Sync button), CFG + Home 2.0s (10 ticks),
                  *   or Home alone 3.0s (15 ticks) while disconnected (suppressed during dock standby) */
-                int cfg_alone = (rb == GP_BTN_CFG) ? 1 : 0;
+                int cfg_alone = (rb == GP_BTN_CFG && g_raw_state.dpad == 8U
+                                 && !cfw_input_cfg_pair_inhibited()) ? 1 : 0;
                 if (sw_stable != MODE_SW_OFF && !g_dock.dock_standby
                     && ((home_alone && !wired_act && !wl_game_conn) || cfg_home || cfg_alone)) {
                     pair_hold_cnt++;

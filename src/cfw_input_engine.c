@@ -50,6 +50,7 @@ static uint8_t              g_prev_raw_udlr;
 /* CFG & M3 on-controller shortcut modifier tracking */
 static uint8_t              g_cfg_prev_down;
 static uint8_t              g_cfg_mod_blocked;
+static uint8_t              g_cfg_pair_inhibited;
 static uint8_t              g_cfg_rs_y_latch;
 static uint8_t              g_cfg_ls_y_latch;
 static uint8_t              g_m3_hold_active;
@@ -901,6 +902,7 @@ void cfw_input_engine_reset_state(void)
     g_prev_raw_udlr       = 0U;
     g_cfg_prev_down       = 0U;
     g_cfg_mod_blocked     = 0U;
+    g_cfg_pair_inhibited  = 0U;
     g_cfg_rs_y_latch      = 0U;
     g_cfg_ls_y_latch      = 0U;
     g_m3_hold_active      = 0U;
@@ -961,6 +963,9 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
 
     /* 1. Macro Recording (captures raw inputs; on-controller mode suppresses gameplay output) */
     if (g_macro_rec.mode != (uint8_t)CFW_MACRO_REC_IDLE) {
+        if ((raw_btns & GP_BTN_CFG) != 0U) {
+            g_cfg_pair_inhibited = 1U;
+        }
         uint8_t was_on_ctrl = (g_macro_rec.mode == (uint8_t)CFW_MACRO_REC_ON_CTRL) ? 1U : 0U;
         macro_rec_step_tick(raw_in, now_ms);
         g_prev_raw_btns = raw_btns;
@@ -979,12 +984,24 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
      * held inputs never drop to zero and subsequent button presses never toggle Turbo. */
     uint8_t cfg_phys = ((raw_btns & GP_BTN_CFG) != 0U) ? 1U : 0U;
     if (!cfg_phys) {
-        g_cfg_prev_down   = 0U;
-        g_cfg_mod_blocked = 0U;
-    } else if (!g_cfg_prev_down) {
-        g_cfg_prev_down   = 1U;
-        g_cfg_mod_blocked = (((raw_btns & g_prev_raw_btns & ~GP_BTN_CFG) != 0U)
-                             || ((raw_udlr & g_prev_raw_udlr) != 0U)) ? 1U : 0U;
+        g_cfg_prev_down      = 0U;
+        g_cfg_mod_blocked    = 0U;
+        g_cfg_pair_inhibited = 0U;
+    } else {
+        if (!g_cfg_prev_down) {
+            g_cfg_prev_down   = 1U;
+            g_cfg_mod_blocked = (((raw_btns & g_prev_raw_btns & ~GP_BTN_CFG) != 0U)
+                                 || ((raw_udlr & g_prev_raw_udlr) != 0U)) ? 1U : 0U;
+        }
+        if (g_cfg_mod_blocked
+            || (raw_btns & ~(GP_BTN_CFG | GP_BTN_HOME)) != 0U
+            || raw_udlr != 0U
+            || raw_in->lx < -STICK_COMBO_LO || raw_in->lx > STICK_COMBO_LO
+            || raw_in->ly < -STICK_COMBO_LO || raw_in->ly > STICK_COMBO_LO
+            || raw_in->rx < -STICK_COMBO_LO || raw_in->rx > STICK_COMBO_LO
+            || raw_in->ry < -STICK_COMBO_LO || raw_in->ry > STICK_COMBO_LO) {
+            g_cfg_pair_inhibited = 1U;
+        }
     }
 
     uint32_t eff_raw_btns  = g_cfg_mod_blocked ? (raw_btns & ~GP_BTN_CFG) : raw_btns;
@@ -1488,6 +1505,11 @@ int cfw_input_needs_imu_sample(int wired_xbox, int imu_cal_active)
     }
     /* Wired Xbox USB carries no native Switch 6-axis IMU; only sample for gyro aim-assist */
     return (cfg->motion.map_sw == 1U) ? 1 : 0;
+}
+
+uint8_t cfw_input_cfg_pair_inhibited(void)
+{
+    return g_cfg_pair_inhibited;
 }
 
 void cfw_input_get_status(cfw_input_status_t *out)

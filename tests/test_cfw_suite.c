@@ -4429,7 +4429,74 @@ static void test_review_regression_gates(void)
         hw_imu_cal_cancel();
     }
 
-    printf("[PASS] Review Regression Gates (60/60: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit)\n");
+    /* 61. CFG parameter tuning inhibits solo-CFG pairing until release; CFG + D-Pad Down sets Turbo without leaking Down */
+    {
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+
+        /* 61a. Solo CFG hold (sticks centered, no D-Pad) allows pairing; stick push inhibits until CFG release */
+        gp_state_t raw = { 0 }, out = { 0 };
+        raw.dpad = 8U;
+        cfw_input_engine_tick(&raw, &out, 100U);
+
+        raw.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw, &out, 104U);
+        assert(cfw_input_cfg_pair_inhibited() == 0U);
+
+        /* Push Right Stick Up while holding CFG -> steps Turbo 8->12 Hz & latches pairing inhibit */
+        raw.ry = 28000;
+        cfw_input_engine_tick(&raw, &out, 108U);
+        assert(cfw_cfg_get()->turbo_preset == 2U);
+        assert(cfw_input_cfg_pair_inhibited() == 1U);
+
+        /* Release stick while still holding CFG -> pairing MUST stay inhibited until CFG is released */
+        raw.ry = 0;
+        cfw_input_engine_tick(&raw, &out, 2108U);
+        assert(cfw_input_cfg_pair_inhibited() == 1U);
+
+        /* Release CFG -> inhibit clears for a clean future pairing press */
+        raw.buttons = 0U;
+        cfw_input_engine_tick(&raw, &out, 2112U);
+        assert(cfw_input_cfg_pair_inhibited() == 0U);
+
+        /* 61b. Debounce layer preserves DPAD_DOWN crosstalk guard from idle, yet allows held CFG + D-Pad Down */
+        hw_input_debounce_t db;
+        memset(&db, 0, sizeof(db));
+        hw_input_debounce_step(&db, 0U, 0U);
+        /* Simulated PA12 crosstalk while CFG was NOT held: DPAD_DOWN blocks initial CFG latch */
+        for (uint32_t k = 0U; k < 5U; k++) {
+            hw_input_debounce_step(&db, GP_BTN_CFG, 0x02U);
+            assert((db.btn_stable & GP_BTN_CFG) == 0U);
+        }
+        /* Clean release -> hold CFG for 3 scans -> latches CFG */
+        for (uint32_t k = 0U; k < 3U; k++) {
+            hw_input_debounce_step(&db, 0U, 0U);
+        }
+        for (uint32_t k = 0U; k < 3U; k++) {
+            hw_input_debounce_step(&db, GP_BTN_CFG, 0U);
+        }
+        assert((db.btn_stable & GP_BTN_CFG) != 0U);
+        raw.buttons = db.btn_stable;
+        raw.dpad    = hw_input_udlr_to_dpad(db.udlr_stable);
+        cfw_input_engine_tick(&raw, &out, 2200U);
+
+        /* Now press D-Pad Down while holding CFG -> CFG stays latched, KR_KEY_DOWN Turbo enables, Down does NOT leak */
+        for (uint32_t k = 0U; k < 3U; k++) {
+            hw_input_debounce_step(&db, GP_BTN_CFG, 0x02U);
+            assert((db.btn_stable & GP_BTN_CFG) != 0U);
+            raw.buttons = db.btn_stable;
+            raw.dpad    = hw_input_udlr_to_dpad(db.udlr_stable);
+            cfw_input_engine_tick(&raw, &out, 2204U + k * 4U);
+            assert(out.dpad == 8U); /* Down must NEVER leak into gameplay output */
+        }
+        assert(cfw_cfg_find_turbo_idx(KR_KEY_DOWN) >= 0);
+        assert(cfw_input_cfg_pair_inhibited() == 1U);
+
+        cfw_cfg_reset_defaults(0);
+        cfw_input_engine_reset_state();
+    }
+
+    printf("[PASS] Review Regression Gates (61/61: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo)\n");
 }
 
 int main(int argc, char **argv)

@@ -88,6 +88,51 @@ int16_t hw_input_normalize_axis(uint16_t raw, const hw_axis_cal_t *c,
 uint8_t hw_input_udlr_to_dpad(uint8_t udlr_mask);
 uint8_t hw_input_dpad_to_udlr(uint8_t dpad);
 
+typedef struct {
+    uint8_t  init;
+    uint32_t btn_cand;
+    uint32_t btn_stable;
+    uint8_t  udlr_cand;
+    uint8_t  udlr_stable;
+    uint8_t  cfg_cnt;
+} hw_input_debounce_t;
+
+static inline void hw_input_debounce_step(hw_input_debounce_t *db, uint32_t btn, uint8_t udlr)
+{
+    if (!db->init) {
+        db->init        = 1U;
+        db->btn_cand    = btn;
+        db->btn_stable  = btn & ~GP_BTN_CFG;
+        db->udlr_cand   = udlr;
+        db->udlr_stable = udlr;
+        db->cfg_cnt     = 0U;
+        return;
+    }
+    uint32_t btn_matched = ~(btn ^ db->btn_cand);
+    db->btn_stable       = (db->btn_stable & ~btn_matched) | (btn & btn_matched);
+    db->btn_cand         = btn;
+
+    uint8_t udlr_matched = (uint8_t)(~(udlr ^ db->udlr_cand));
+    db->udlr_stable      = (uint8_t)((db->udlr_stable & ~udlr_matched) | (udlr & udlr_matched));
+    db->udlr_cand        = udlr;
+
+    /* Guard initial CFG assertion against PA12 DPAD_DOWN crosstalk, while preserving an
+     * already-held CFG press so CFG + D-Pad Down shortcuts work without dropping CFG. */
+    uint8_t cfg_held = (db->cfg_cnt >= 3U) ? 1U : 0U;
+    if ((btn & GP_BTN_CFG) != 0U && (cfg_held || (udlr & 0x02U) == 0U)) {
+        if (db->cfg_cnt < 3U) {
+            db->cfg_cnt++;
+        }
+    } else {
+        db->cfg_cnt = 0U;
+    }
+    if (db->cfg_cnt >= 3U) {
+        db->btn_stable |= GP_BTN_CFG;
+    } else {
+        db->btn_stable &= ~GP_BTN_CFG;
+    }
+}
+
 /* Fast-scan (1..4 ms) button rising-edge latch consumed by the 200 ms combo/arbitration loop so
  * brief taps of A (save stick calibration) or Home (wireless reconnect) are never dropped. */
 typedef struct {
