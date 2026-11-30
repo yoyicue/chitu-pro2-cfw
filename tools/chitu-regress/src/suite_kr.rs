@@ -270,8 +270,9 @@ pub fn build_3a_macro_step(
 }
 
 /// Verifies before any destructive KR5 write that the controller's firmware advertises lossless
-/// macro export + atomic restore (`0x53/13`) and that the existing M3 remap and M3 macro can be
-/// restored without truncation over single-frame `0x6C/10` + `0x2E`/`0x3A`.
+/// macro export + atomic restore (`0x53/13`) — unconditionally, even when `m3_macro` appears None
+/// because older firmware with a fixed 1024B buffer can silently omit M3 when M1/M2 are full —
+/// and that the existing M3 remap and M3 macro can be restored without truncation.
 pub fn check_kr5_m3_restorable(
     full_6c11_entries: &[RemapSlotEntry],
     single_6c12_m3: &RemapSlotEntry,
@@ -279,6 +280,10 @@ pub fn check_kr5_m3_restorable(
     macro_total_pages: u8,
     fw_caps: u16,
 ) -> Result<()> {
+    ensure!(
+        (fw_caps & KR_CAPS_REQUIRED_FOR_MACRO_WRITE) == KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
+        "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x{fw_caps:04X}); cannot verify whether M3 has a hidden macro"
+    );
     let full_m3 = full_6c11_entries
         .iter()
         .find(|e| e.src_kr == KR_KEY_M3)
@@ -300,10 +305,6 @@ pub fn check_kr5_m3_restorable(
     );
     if let Some(m) = m3_macro {
         ensure!(
-            (fw_caps & KR_CAPS_REQUIRED_FOR_MACRO_WRITE) == KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
-            "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x{fw_caps:04X})"
-        );
-        ensure!(
             m.steps.len() <= 80,
             "M3 macro has {} steps > 80-step limit",
             m.steps.len()
@@ -318,6 +319,27 @@ pub fn check_kr5_m3_restorable(
         }
     }
     Ok(())
+}
+
+/// Validates post-`0x2E` M3 macro readback without EVER falling back to destructive `0x3A` step-0 wipes.
+pub fn verify_kr5_macro_after_atomic_2e(
+    expected: &KrMacroSlotSummary,
+    actual: Option<&KrMacroSlotSummary>,
+) -> Result<()> {
+    match actual {
+        Some(cur) if cur == expected => Ok(()),
+        None => bail!(
+            "atomic 0x2E re-enable did not reactivate original M3 macro ({} steps); refusing destructive 0x3A overwrite",
+            expected.steps.len()
+        ),
+        Some(cur) => bail!(
+            "M3 macro was modified concurrently during KR5 (expected {} steps / {}ms cycle, got {} steps / {}ms cycle); refusing destructive 0x3A overwrite",
+            expected.steps.len(),
+            expected.cycle_ms,
+            cur.steps.len(),
+            cur.cycle_ms
+        ),
+    }
 }
 
 pub fn build_80_01_macro_cycle(slot: u8, macro_key: u8, cycle_ms: u32, sn: u8) -> [u8; 10] {
@@ -1252,7 +1274,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
 
             let macro_restore_res: Result<()> = if let Some(ref m) = orig_m3_macro {
                 async {
-                    // Prefer atomic single-packet `0x2E` re-enable (touches enabled flag only;
+                    // Use ONLY atomic single-packet `0x2E` re-enable (touches enabled flag only;
                     // NEVER clears steps[0..79] like `0x3A` step 0 does!) with 3x idempotent retry.
                     let ack2e = transact_retry(
                         &mut client,
@@ -1267,52 +1289,22 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
                         "M3 0x2E atomic restore rejected with status 0x{:02X}",
                         ack2e.get(2).copied().unwrap_or(0xFF)
                     );
-                    let (after_atomic, _) = query_79_01_macros(&mut client).await?;
-                    if after_atomic.iter().find(|x| x.macro_key == KR_KEY_M3) != Some(m) {
-                        // Defensive fallback with 3x per-step idempotent retry if steps differed
-                        for (idx, hold_ms, gap_ms, keys) in &m.steps {
-                            let step_idx = *idx;
-                            let hold = *hold_ms;
-                            let gap = *gap_ms;
-                            let ks = keys.clone();
-                            let method = m.trigger_method;
-                            let ack3a = transact_retry_fallible(
-                                &mut client,
-                                3,
-                                move |sn| build_3a_macro_step(KR_KEY_M3, method, step_idx, hold, gap, &ks, sn),
-                                0x3A,
-                                None,
-                            )
-                            .await?;
-                            ensure!(
-                                ack3a.len() >= 3 && ack3a[2] == 0x00,
-                                "M3 0x3A step {step_idx} restore rejected with status 0x{:02X}",
-                                ack3a.get(2).copied().unwrap_or(0xFF)
-                            );
+                    let mut last_read_err = anyhow!("0x79/01 readback did not run");
+                    let mut after_atomic_opt = None;
+                    for _ in 0..2 {
+                        match query_79_01_macros(&mut client).await {
+                            Ok((v, _)) => {
+                                after_atomic_opt = Some(v);
+                                break;
+                            }
+                            Err(e) => last_read_err = e,
                         }
-                        let cyc_ms = m.cycle_ms;
-                        let ack80 = transact_retry(
-                            &mut client,
-                            3,
-                            |sn| build_80_01_macro_cycle(0x03, KR_KEY_M3, cyc_ms, sn).to_vec(),
-                            0x80,
-                            Some(0x01),
-                        )
-                        .await?;
-                        ensure!(
-                            ack80.len() >= 4 && ack80[3] == 0x00,
-                            "M3 0x80/01 cycle restore rejected with status 0x{:02X}",
-                            ack80.get(3).copied().unwrap_or(0xFF)
-                        );
-                        let (after_macros, _) = query_79_01_macros(&mut client).await?;
-                        let restored_m3 = after_macros.into_iter().find(|x| x.macro_key == KR_KEY_M3);
-                        ensure!(
-                            restored_m3.as_ref() == Some(m),
-                            "failed to restore original M3 macro ({} steps)",
-                            m.steps.len()
-                        );
                     }
-                    Ok(())
+                    let after_atomic = after_atomic_opt.ok_or(last_read_err)?;
+                    verify_kr5_macro_after_atomic_2e(
+                        m,
+                        after_atomic.iter().find(|x| x.macro_key == KR_KEY_M3),
+                    )
                 }
                 .await
             } else {
@@ -1401,16 +1393,24 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             }
             .await;
 
-            // ALWAYS restore original deadzone
+            // ALWAYS restore original deadzone with retry & never hide restore failure
             let restore_res: Result<()> = async {
-                let sn_r = client.next_sn();
-                let _ = client
-                    .transact(&[0x07, 0x3F, 0x1D, 0x00, orig_in, orig_out, sn_r], 0x3F, Some(0x1D), Duration::from_millis(1200))
-                    .await?;
-                let sn_v = client.next_sn();
-                let vr = client
-                    .transact(&[0x05, 0x3F, 0x1E, 0x00, sn_v], 0x3F, Some(0x1E), Duration::from_millis(1200))
-                    .await?;
+                let _ = transact_retry(
+                    &mut client,
+                    3,
+                    |sn| vec![0x07, 0x3F, 0x1D, 0x00, orig_in, orig_out, sn],
+                    0x3F,
+                    Some(0x1D),
+                )
+                .await?;
+                let vr = transact_retry(
+                    &mut client,
+                    3,
+                    |sn| vec![0x05, 0x3F, 0x1E, 0x00, sn],
+                    0x3F,
+                    Some(0x1E),
+                )
+                .await?;
                 ensure!(
                     vr.len() >= 9 && vr[4] == orig_in && vr[5] == orig_out,
                     "failed to restore original stick deadzone ({orig_in},{orig_out})"
@@ -1419,8 +1419,14 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             }
             .await;
 
-            write_res?;
-            restore_res?;
+            match (write_res, restore_res) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(re)) => return Err(re),
+                (Err(we), Ok(())) => return Err(we),
+                (Err(we), Err(re)) => {
+                    return Err(anyhow!("deadzone write failed ({we:#}) AND restore failed ({re:#})"));
+                }
+            }
             Ok(format!(
                 "L-stick DZ ({orig_in},{orig_out}) -> ({test_in},{test_out}) -> restored ({orig_in},{orig_out})"
             ))
@@ -1457,16 +1463,24 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             }
             .await;
 
-            // ALWAYS restore original sleep_min
+            // ALWAYS restore original sleep_min with retry & never hide restore failure
             let restore_res: Result<()> = async {
-                let sn_r = client.next_sn();
-                let _ = client
-                    .transact(&[0x06, 0x33, 0x01, 0x00, orig_mins, sn_r], 0x33, Some(0x01), Duration::from_millis(1200))
-                    .await?;
-                let sn_v = client.next_sn();
-                let vr = client
-                    .transact(&[0x05, 0x32, 0x01, 0x00, sn_v], 0x32, Some(0x01), Duration::from_millis(1200))
-                    .await?;
+                let _ = transact_retry(
+                    &mut client,
+                    3,
+                    |sn| vec![0x06, 0x33, 0x01, 0x00, orig_mins, sn],
+                    0x33,
+                    Some(0x01),
+                )
+                .await?;
+                let vr = transact_retry(
+                    &mut client,
+                    3,
+                    |sn| vec![0x05, 0x32, 0x01, 0x00, sn],
+                    0x32,
+                    Some(0x01),
+                )
+                .await?;
                 ensure!(
                     vr.len() >= 6 && vr[4] == orig_mins,
                     "failed to restore original sleep timer {orig_mins}m"
@@ -1475,8 +1489,14 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
             }
             .await;
 
-            write_res?;
-            restore_res?;
+            match (write_res, restore_res) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(re)) => return Err(re),
+                (Err(we), Ok(())) => return Err(we),
+                (Err(we), Err(re)) => {
+                    return Err(anyhow!("sleep timer write failed ({we:#}) AND restore failed ({re:#})"));
+                }
+            }
             Ok(format!(
                 "Sleep timer {orig_mins}m -> {test_mins}m -> restored {orig_mins}m"
             ))
@@ -1601,31 +1621,6 @@ where
     for _ in 0..attempts.max(1) {
         let sn = client.next_sn();
         let pkt = build(sn);
-        match client
-            .transact(&pkt, expect_cmd, expect_sub, Duration::from_millis(1200))
-            .await
-        {
-            Ok(reply) => return Ok(reply),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
-}
-
-async fn transact_retry_fallible<F>(
-    client: &mut KrClient,
-    attempts: usize,
-    build: F,
-    expect_cmd: u8,
-    expect_sub: Option<u8>,
-) -> Result<Vec<u8>>
-where
-    F: Fn(u8) -> Result<Vec<u8>>,
-{
-    let mut last_err = anyhow!("no attempts executed");
-    for _ in 0..attempts.max(1) {
-        let sn = client.next_sn();
-        let pkt = build(sn)?;
         match client
             .transact(&pkt, expect_cmd, expect_sub, Duration::from_millis(1200))
             .await
@@ -2084,16 +2079,24 @@ mod tests {
         };
         assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 255, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
         assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 254, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
-        // Old firmware (`0x53/13` unsupported -> caps=0) with active M3 macro -> MUST reject before write!
+        // Old firmware (`0x53/13` unsupported -> caps=0) MUST reject BEFORE write even when
+        // m3_macro appears None (older 1024B 0x79/01 can omit the entire M3 slot when M1/M2 are full)!
         assert_eq!(parse_53_13_caps(&[0x06, 0x53, 0x13, 0x00, 0x04, 0x11]), 0);
         assert_eq!(parse_53_13_caps(&[0x08, 0x53, 0x13, 0x00, 0x00, 0x03, 0x00, 0x11]), 0x0003);
         assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 110, 0).is_err());
-        // Old firmware with NO active M3 macro still passes cleanly
-        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], None, 1, 0).is_ok());
-        // New firmware (`caps=0x0003`) + 122-page (3x80 single-key) macro -> PASSES preflight cleanly!
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], None, 74, 0).is_err());
+        // New firmware (`caps=0x0003`) + 122-page (3x80 single-key) macro or empty M3 -> PASSES preflight cleanly!
         assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], Some(&macro_ok), 122, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
-        // Atomic `0x2E` restore packet format
+        assert!(check_kr5_m3_restorable(&empty_m3, &empty_m3[0], None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_ok());
+        // Atomic `0x2E` restore packet format & concurrent-modification detection (no destructive 0x3A fallback)
         assert_eq!(build_2e_macro_trigger(KR_KEY_M3, 1, 0x55), [0x07, 0x2E, 0x00, 0x00, 0x03, 0x01, 0x55]);
+        assert!(verify_kr5_macro_after_atomic_2e(&macro_ok, Some(&macro_ok)).is_ok());
+        assert!(verify_kr5_macro_after_atomic_2e(&macro_ok, None).is_err());
+        let mut concurrent_edit = macro_ok.clone();
+        concurrent_edit.cycle_ms = 1800;
+        let ce_err = verify_kr5_macro_after_atomic_2e(&macro_ok, Some(&concurrent_edit)).unwrap_err();
+        assert!(format!("{ce_err:#}").contains("concurrently"));
+        assert!(format!("{ce_err:#}").contains("refusing destructive 0x3A"));
     }
 
     #[test]

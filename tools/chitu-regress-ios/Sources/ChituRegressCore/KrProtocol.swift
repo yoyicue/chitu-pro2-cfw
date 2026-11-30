@@ -413,9 +413,10 @@ public enum KrCodec {
         return pkt
     }
 
-    /// Preflight gate before any destructive KR5 M3 write: requires lossless export + atomic restore
-    /// capability (`0x53/13`) when an M3 macro is active and rejects configs that cannot be restored
-    /// without truncation over single-frame `0x6C/10` + `0x2E`/`0x3A`.
+    /// Preflight gate before any destructive KR5 M3 write: unconditionally requires lossless export
+    /// + atomic restore capability (`0x53/13`) even when `m3Macro == nil` (older firmware with a
+    /// fixed 1024B export buffer can silently omit M3 when M1/M2 are populated), and rejects configs
+    /// that cannot be restored without truncation.
     public static func validateKR5M3Restorable(
         full6C11Entries: [KrRemapSlotEntry],
         single6C12M3: KrRemapSlotEntry,
@@ -423,6 +424,14 @@ public enum KrCodec {
         macroTotalPages: UInt8,
         fwCaps: UInt16
     ) throws {
+        guard (fwCaps & capsRequiredForMacroWrite) == capsRequiredForMacroWrite else {
+            throw KrProtocolError.unexpectedReply(
+                String(
+                    format: "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x%04X); cannot verify whether M3 has a hidden macro",
+                    fwCaps
+                )
+            )
+        }
         guard let fullM3 = full6C11Entries.first(where: { $0.srcKr == KrConstants.keyM3 }) else {
             throw KrProtocolError.unexpectedReply("M3 slot absent from 0x6C/11 full remap dump (possible truncation)")
         }
@@ -443,14 +452,6 @@ public enum KrCodec {
             )
         }
         if let m = m3Macro {
-            guard (fwCaps & capsRequiredForMacroWrite) == capsRequiredForMacroWrite else {
-                throw KrProtocolError.unexpectedReply(
-                    String(
-                        format: "firmware does not advertise full 0x79/01 macro export & atomic 0x2E restore (0x53/13 caps=0x%04X)",
-                        fwCaps
-                    )
-                )
-            }
             guard m.steps.count <= 80 else {
                 throw KrProtocolError.unexpectedReply("M3 macro exceeds 80 steps (\(m.steps.count))")
             }
@@ -464,6 +465,23 @@ public enum KrCodec {
                     )
                 }
             }
+        }
+    }
+
+    /// Validates post-`0x2E` M3 macro readback without EVER falling back to destructive `0x3A` step-0 wipes.
+    public static func verifyKR5MacroAfterAtomic2E(
+        expected: KrMacroSlotSummary,
+        actual: KrMacroSlotSummary?
+    ) throws {
+        guard let cur = actual else {
+            throw KrProtocolError.unexpectedReply(
+                "atomic 0x2E re-enable did not reactivate original M3 macro (\(expected.steps.count) steps); refusing destructive 0x3A overwrite"
+            )
+        }
+        guard cur == expected else {
+            throw KrProtocolError.unexpectedReply(
+                "M3 macro was modified concurrently during KR5 (expected \(expected.steps.count) steps / \(expected.cycleMs)ms cycle, got \(cur.steps.count) steps / \(cur.cycleMs)ms cycle); refusing destructive 0x3A overwrite"
+            )
         }
     }
 

@@ -331,7 +331,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 var macroRestoreError: Error?
                 if let m = origM3Macro {
                     do {
-                        // Prefer atomic single-packet `0x2E` re-enable (touches enabled flag only;
+                        // Use ONLY atomic single-packet `0x2E` re-enable (touches enabled flag only;
                         // NEVER wipes steps[0..79] like `0x3A` step 0 does!) with 3x idempotent retry.
                         let ack2e = try await self.transactRetry(
                             attempts: 3,
@@ -344,55 +344,24 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                                 String(format: "M3 0x2E atomic restore rejected with status 0x%02X", ack2e.count >= 3 ? ack2e[2] : 0xFF)
                             )
                         }
-                        let (afterAtomic, _) = try await self.query7901Macros()
-                        if afterAtomic.first(where: { $0.macroKey == KrConstants.keyM3 }) != m {
-                            // Defensive fallback with 3x per-step idempotent retry if steps differed
-                            for s in m.steps {
-                                let ack3a = try await self.transactRetry(
-                                    attempts: 3,
-                                    build: { sn in
-                                        try KrCodec.build3ASetMacroStep(
-                                            macroKey: KrConstants.keyM3,
-                                            triggerMethod: m.triggerMethod,
-                                            stepIndex: s.index,
-                                            holdMs: s.holdMs,
-                                            gapMs: s.gapMs,
-                                            keys: s.keys,
-                                            sn: sn
-                                        )
-                                    },
-                                    expectCmd: 0x3A,
-                                    expectSub: nil
-                                )
-                                guard ack3a.count >= 3, ack3a[2] == 0x00 else {
-                                    throw KrProtocolError.unexpectedReply(
-                                        String(format: "M3 0x3A step %u restore rejected with status 0x%02X", s.index, ack3a.count >= 3 ? ack3a[2] : 0xFF)
-                                    )
-                                }
-                            }
-                            let ack80 = try await self.transactRetry(
-                                attempts: 3,
-                                build: { sn in
-                                    KrCodec.build8001SetMacroCycle(
-                                        slot: 0x03,
-                                        macroKey: KrConstants.keyM3,
-                                        cycleMs: m.cycleMs,
-                                        sn: sn
-                                    )
-                                },
-                                expectCmd: 0x80,
-                                expectSub: 0x01
-                            )
-                            guard ack80.count >= 4, ack80[3] == 0x00 else {
-                                throw KrProtocolError.unexpectedReply(
-                                    String(format: "M3 0x80/01 cycle restore rejected with status 0x%02X", ack80.count >= 4 ? ack80[3] : 0xFF)
-                                )
-                            }
-                            let (afterMacros, _) = try await self.query7901Macros()
-                            guard afterMacros.first(where: { $0.macroKey == KrConstants.keyM3 }) == m else {
-                                throw KrProtocolError.unexpectedReply("failed to restore original M3 macro")
+                        var afterAtomic: [KrMacroSlotSummary]?
+                        var lastReadErr: Error = KrProtocolError.incompleteStream("0x79/01 readback failed")
+                        for _ in 0..<2 {
+                            do {
+                                let (res, _) = try await self.query7901Macros()
+                                afterAtomic = res
+                                break
+                            } catch {
+                                lastReadErr = error
                             }
                         }
+                        guard let macrosAfter = afterAtomic else {
+                            throw lastReadErr
+                        }
+                        try KrCodec.verifyKR5MacroAfterAtomic2E(
+                            expected: m,
+                            actual: macrosAfter.first(where: { $0.macroKey == KrConstants.keyM3 })
+                        )
                     } catch {
                         macroRestoreError = error
                     }
@@ -462,11 +431,32 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 } catch {
                     writeError = error
                 }
-                _ = try await self.transact([0x07, 0x3F, 0x1D, 0x00, origIn, origOut, self.nextSN()], expectCmd: 0x3F, expectSub: 0x1D)
-                let vr = try await self.transact([0x05, 0x3F, 0x1E, 0x00, self.nextSN()], expectCmd: 0x3F, expectSub: 0x1E)
-                if let err = writeError { throw err }
-                guard vr.count >= 9, vr[4] == origIn, vr[5] == origOut else {
-                    throw KrProtocolError.unexpectedReply("failed to restore stick deadzone")
+                var restoreError: Error?
+                do {
+                    _ = try await self.transactRetry(
+                        attempts: 3,
+                        build: { sn in [0x07, 0x3F, 0x1D, 0x00, origIn, origOut, sn] },
+                        expectCmd: 0x3F,
+                        expectSub: 0x1D
+                    )
+                    let vr = try await self.transactRetry(
+                        attempts: 3,
+                        build: { sn in [0x05, 0x3F, 0x1E, 0x00, sn] },
+                        expectCmd: 0x3F,
+                        expectSub: 0x1E
+                    )
+                    guard vr.count >= 9, vr[4] == origIn, vr[5] == origOut else {
+                        throw KrProtocolError.unexpectedReply("failed to restore stick deadzone")
+                    }
+                } catch {
+                    restoreError = error
+                }
+                switch (writeError, restoreError) {
+                case (nil, nil): break
+                case (nil, let re?): throw re
+                case (let we?, nil): throw we
+                case (let we?, let re?):
+                    throw KrProtocolError.unexpectedReply("deadzone write failed (\(we.localizedDescription)) AND restore failed (\(re.localizedDescription))")
                 }
                 return "L-stick DZ (\(origIn),\(origOut)) -> (\(testIn),\(testOut)) -> restored (\(origIn),\(origOut))"
             }
@@ -489,11 +479,32 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 } catch {
                     writeError = error
                 }
-                _ = try await self.transact([0x06, 0x33, 0x01, 0x00, origMins, self.nextSN()], expectCmd: 0x33, expectSub: 0x01)
-                let vr = try await self.transact([0x05, 0x32, 0x01, 0x00, self.nextSN()], expectCmd: 0x32, expectSub: 0x01)
-                if let err = writeError { throw err }
-                guard vr.count >= 6, vr[4] == origMins else {
-                    throw KrProtocolError.unexpectedReply("failed to restore sleep timer")
+                var restoreError: Error?
+                do {
+                    _ = try await self.transactRetry(
+                        attempts: 3,
+                        build: { sn in [0x06, 0x33, 0x01, 0x00, origMins, sn] },
+                        expectCmd: 0x33,
+                        expectSub: 0x01
+                    )
+                    let vr = try await self.transactRetry(
+                        attempts: 3,
+                        build: { sn in [0x05, 0x32, 0x01, 0x00, sn] },
+                        expectCmd: 0x32,
+                        expectSub: 0x01
+                    )
+                    guard vr.count >= 6, vr[4] == origMins else {
+                        throw KrProtocolError.unexpectedReply("failed to restore sleep timer")
+                    }
+                } catch {
+                    restoreError = error
+                }
+                switch (writeError, restoreError) {
+                case (nil, nil): break
+                case (nil, let re?): throw re
+                case (let we?, nil): throw we
+                case (let we?, let re?):
+                    throw KrProtocolError.unexpectedReply("sleep timer write failed (\(we.localizedDescription)) AND restore failed (\(re.localizedDescription))")
                 }
                 return "Sleep timer \(origMins)m -> \(testMins)m -> restored \(origMins)m"
             }

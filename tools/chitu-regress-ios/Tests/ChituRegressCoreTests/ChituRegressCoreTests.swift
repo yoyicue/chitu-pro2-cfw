@@ -246,18 +246,38 @@ struct ChituRegressCoreTests {
         #expect(throws: KrProtocolError.self) {
             try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 254, fwCaps: KrCodec.capsRequiredForMacroWrite)
         }
-        // Old firmware (`0x53/13` unsupported -> caps=0) with active M3 macro -> MUST reject before write!
+        // Old firmware (`0x53/13` unsupported -> caps=0) MUST reject BEFORE write even when
+        // m3Macro appears nil (older 1024B 0x79/01 can omit M3 when M1/M2 are populated)!
         #expect(KrCodec.parse5313Caps([0x06, 0x53, 0x13, 0x00, 0x04, 0x11]) == 0)
         #expect(KrCodec.parse5313Caps([0x08, 0x53, 0x13, 0x00, 0x00, 0x03, 0x00, 0x11]) == KrCodec.capsRequiredForMacroWrite)
         #expect(throws: KrProtocolError.self) {
             try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 110, fwCaps: 0)
         }
-        // Old firmware with NO active M3 macro still passes cleanly
-        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 1, fwCaps: 0)
-        // New firmware (`caps=0x0003`) + 122-page macro passes preflight cleanly
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 74, fwCaps: 0)
+        }
+        // New firmware (`caps=0x0003`) + 122-page macro or empty M3 passes preflight cleanly
         try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: parsed[0], macroTotalPages: 122, fwCaps: KrCodec.capsRequiredForMacroWrite)
-        // Atomic `0x2E` restore packet format
+        try KrCodec.validateKR5M3Restorable(full6C11Entries: [emptyM3], single6C12M3: emptyM3, m3Macro: nil, macroTotalPages: 1, fwCaps: KrCodec.capsRequiredForMacroWrite)
+        // Atomic `0x2E` restore packet format & concurrent-edit detection (never falls back to destructive 0x3A!)
         #expect(KrCodec.build2EMacroTrigger(macroKey: KrConstants.keyM3, method: 1, sn: 0x55) == [0x07, 0x2E, 0x00, 0x00, 0x03, 0x01, 0x55])
+        try KrCodec.verifyKR5MacroAfterAtomic2E(expected: parsed[0], actual: parsed[0])
+        #expect(throws: KrProtocolError.self) {
+            try KrCodec.verifyKR5MacroAfterAtomic2E(expected: parsed[0], actual: nil)
+        }
+        let concurrentEdit = KrMacroSlotSummary(
+            macroKey: parsed[0].macroKey,
+            triggerMethod: parsed[0].triggerMethod,
+            cycleMs: 1800,
+            steps: parsed[0].steps
+        )
+        do {
+            try KrCodec.verifyKR5MacroAfterAtomic2E(expected: parsed[0], actual: concurrentEdit)
+            Issue.record("expected concurrent edit error")
+        } catch {
+            #expect(error.localizedDescription.contains("concurrently"))
+            #expect(error.localizedDescription.contains("refusing destructive 0x3A"))
+        }
     }
 
     @Test func keyTestLifecycleNeverSwallowsExitFailureOrEnterTimeout() throws {
