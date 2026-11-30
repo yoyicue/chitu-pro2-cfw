@@ -226,6 +226,10 @@ static uint8_t                g_tx_imu_seq_valid;
 static uint8_t                g_tx_btn_valid;
 static uint32_t               g_last_tx_buttons;
 static uint8_t                g_last_tx_dpad;
+static int16_t                g_last_tx_lx;
+static int16_t                g_last_tx_ly;
+static int16_t                g_last_tx_rx;
+static int16_t                g_last_tx_ry;
 static uint32_t               g_last_obs_buttons;
 static uint8_t                g_last_obs_dpad;
 static uint32_t               g_pending_press_btns;
@@ -534,6 +538,10 @@ static void edr_hid_msg_cb(uint32_t msg, uint8_t *packet, uint32_t packet_size)
         g_tx_btn_valid          = 0U;
         g_last_tx_buttons       = 0U;
         g_last_tx_dpad          = 8U;
+        g_last_tx_lx            = 0;
+        g_last_tx_ly            = 0;
+        g_last_tx_rx            = 0;
+        g_last_tx_ry            = 0;
         g_last_obs_buttons      = 0U;
         g_last_obs_dpad         = 8U;
         g_pending_press_btns    = 0U;
@@ -584,6 +592,10 @@ static void edr_hid_msg_cb(uint32_t msg, uint8_t *packet, uint32_t packet_size)
         g_first_rpt_logged      = 0U;
         g_tx_imu_seq_valid      = 0U;
         g_tx_btn_valid          = 0U;
+        g_last_tx_lx            = 0;
+        g_last_tx_ly            = 0;
+        g_last_tx_rx            = 0;
+        g_last_tx_ry            = 0;
         g_pending_press_btns    = 0U;
         g_pending_press_udlr    = 0U;
         g_hci_state_pending     = 0xFFU;
@@ -843,10 +855,10 @@ void bt_edr_switch1_tick(const gp_state_t *st, uint32_t now_ms)
 
     uint32_t dt_tx = now_ms - g_last_tx_ms;
     if (g_sw_edr.report_mode == 0x3FU) {
-        if (!btn_edge && dt_tx < 250U) {
-            return;
-        }
-        if (dt_tx < 10U) {
+        int input_changed = bt_edr_switch1_3f_input_changed(
+            g_tx_btn_valid, eff_btns, g_last_tx_buttons, eff_dpad, g_last_tx_dpad,
+            st->lx, g_last_tx_lx, st->ly, g_last_tx_ly, st->rx, g_last_tx_rx, st->ry, g_last_tx_ry);
+        if (!bt_edr_switch1_should_send_3f(input_changed, dt_tx)) {
             return;
         }
     } else if (g_sw_edr.report_mode == 0x31U) {
@@ -924,6 +936,10 @@ void bt_edr_switch1_tick(const gp_state_t *st, uint32_t now_ms)
         g_tx_imu_seq_valid   = 1U;
         g_last_tx_buttons    = eff_btns;
         g_last_tx_dpad       = eff_dpad;
+        g_last_tx_lx         = tx_gp.lx;
+        g_last_tx_ly         = tx_gp.ly;
+        g_last_tx_rx         = tx_gp.rx;
+        g_last_tx_ry         = tx_gp.ry;
         g_tx_btn_valid       = 1U;
         g_pending_press_btns = 0U;
         g_pending_press_udlr = 0U;

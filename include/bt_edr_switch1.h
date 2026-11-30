@@ -83,6 +83,30 @@ static inline int bt_edr_switch1_should_sleep_on_disc(uint8_t active_profile,
     return 0;
 }
 
+/* Pure host-testable helpers for Switch 1 Simple HID (0x3F) input-change & pacing gate. */
+static inline int bt_edr_switch1_3f_input_changed(uint8_t tx_valid,
+                                                  uint32_t eff_btns, uint32_t last_btns,
+                                                  uint8_t eff_dpad, uint8_t last_dpad,
+                                                  int16_t lx, int16_t last_lx,
+                                                  int16_t ly, int16_t last_ly,
+                                                  int16_t rx, int16_t last_rx,
+                                                  int16_t ry, int16_t last_ry)
+{
+    return (!tx_valid || eff_btns != last_btns || eff_dpad != last_dpad
+            || lx != last_lx || ly != last_ly || rx != last_rx || ry != last_ry) ? 1 : 0;
+}
+
+static inline int bt_edr_switch1_should_send_3f(int input_changed, uint32_t dt_tx_ms)
+{
+    if (!input_changed && dt_tx_ms < 250U) {
+        return 0;
+    }
+    if (dt_tx_ms < 10U) {
+        return 0;
+    }
+    return 1;
+}
+
 uint8_t bt_edr_switch1_is_connected(void);
 uint8_t bt_edr_switch1_get_led_mask(void);
 uint8_t bt_edr_switch1_get_home_led(void);

@@ -2901,7 +2901,49 @@ static void test_review_regression_gates(void)
         assert((out_st.buttons & GP_BTN_X) == 0U);
     }
 
-    printf("[PASS] Review Regression Gates (27/27: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules)\n");
+    /* 28. Switch Classic BT 0x3F simple mode reports stick-only 80 ms flick & return within 10 ms */
+    {
+        uint32_t last_tx_ms = 0U;
+        uint8_t  tx_valid   = 1U;
+        int16_t  last_lx = 0, last_ly = 0, last_rx = 0, last_ry = 0;
+        int      saw_deflected = 0, saw_recentered = 0;
+        uint32_t first_deflect_ms = 0U;
+
+        /* Idle for 20 ms -> no extra report before 250 ms keepalive */
+        for (uint32_t t = 1U; t <= 20U; t++) {
+            int chg = bt_edr_switch1_3f_input_changed(tx_valid, 0U, 0U, 8U, 8U,
+                                                      0, last_lx, 0, last_ly, 0, last_rx, 0, last_ry);
+            assert(!bt_edr_switch1_should_send_3f(chg, t - last_tx_ms));
+        }
+        /* Push LX to +32767 for 80 ms (t=21..100), then recenter (t=101..140) */
+        for (uint32_t t = 21U; t <= 140U; t++) {
+            int16_t lx = (t <= 100U) ? 32767 : 0;
+            int chg = bt_edr_switch1_3f_input_changed(tx_valid, 0U, 0U, 8U, 8U,
+                                                      lx, last_lx, 0, last_ly, 0, last_rx, 0, last_ry);
+            if (bt_edr_switch1_should_send_3f(chg, t - last_tx_ms)) {
+                last_tx_ms = t;
+                last_lx    = lx;
+                if (lx == 32767 && !saw_deflected) {
+                    saw_deflected = 1;
+                    first_deflect_ms = t;
+                } else if (lx == 0 && saw_deflected) {
+                    saw_recentered = 1;
+                }
+            }
+        }
+        assert(saw_deflected && first_deflect_ms == 21U && saw_recentered);
+
+        /* Verify all four stick axes (LY, RX, RY) also trigger immediate 0x3F transmission */
+        assert(bt_edr_switch1_3f_input_changed(1U, 0U, 0U, 8U, 8U, 0, 0, -16000, 0, 0, 0, 0, 0) == 1);
+        assert(bt_edr_switch1_3f_input_changed(1U, 0U, 0U, 8U, 8U, 0, 0, 0, 0, 12000, 0, 0, 0) == 1);
+        assert(bt_edr_switch1_3f_input_changed(1U, 0U, 0U, 8U, 8U, 0, 0, 0, 0, 0, 0, -12000, 0) == 1);
+        assert(bt_edr_switch1_should_send_3f(1, 9U) == 0);
+        assert(bt_edr_switch1_should_send_3f(1, 10U) == 1);
+        assert(bt_edr_switch1_should_send_3f(0, 249U) == 0);
+        assert(bt_edr_switch1_should_send_3f(0, 250U) == 1);
+    }
+
+    printf("[PASS] Review Regression Gates (28/28: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change)\n");
 }
 
 int main(int argc, char **argv)
