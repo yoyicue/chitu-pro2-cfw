@@ -3325,7 +3325,58 @@ static void test_review_regression_gates(void)
         assert(hw_haptics_is_active() == 0U);
     }
 
-    printf("[PASS] Review Regression Gates (35/35: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate)\n");
+    /* 36. Back-paddle combo turbo OFF-phase never drops physically held buttons */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* Remap GL (M1) to A + B + D-Pad UP, enable 10 Hz Full-Auto Turbo on GL */
+        uint8_t map_m1[12] = { 12U, 0x6CU, 0x10U, 0x00U, KR_KEY_M1, 1U, 0x00U, 3U, KR_KEY_A, KR_KEY_B, KR_KEY_UP, 0x96U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, map_m1, sizeof(map_m1));
+        int tidx = cfw_cfg_find_turbo_idx(KR_KEY_M1);
+        assert(tidx >= 0);
+        cfw_cfg_mut()->turbo[tidx].mode    = 1U;  /* Full-Auto */
+        cfw_cfg_mut()->turbo[tidx].rate_hz = 10U; /* 100 ms period */
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* Hold physical B, tap & release GL to start Full-Auto turbo while keeping physical B held */
+        raw_st.buttons = GP_BTN_B;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        assert(out_st.buttons == GP_BTN_B);
+
+        raw_st.buttons = GP_BTN_B | GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 200U); /* phase=0 -> ON */
+        assert(out_st.buttons == (GP_BTN_A | GP_BTN_B) && out_st.dpad == 0U);
+
+        raw_st.buttons = GP_BTN_B; /* GL released, physical B STILL held */
+        cfw_input_engine_tick(&raw_st, &out_st, 260U); /* phase=60 -> OFF */
+        /* Physical B MUST remain held; GL's A and D-Pad UP cleanly drop! */
+        assert(out_st.buttons == GP_BTN_B && out_st.dpad == 8U);
+
+        cfw_input_engine_tick(&raw_st, &out_st, 310U); /* phase=10 -> ON */
+        assert(out_st.buttons == (GP_BTN_A | GP_BTN_B) && out_st.dpad == 0U);
+
+        /* Release physical B: now OFF phase clears all outputs cleanly */
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 360U); /* phase=60 -> OFF */
+        assert(out_st.buttons == 0U && out_st.dpad == 8U);
+
+        /* Same guarantee in Semi-Auto (`mode == 0`) while holding GL + physical B */
+        cfw_cfg_mut()->turbo[tidx].mode = 0U;
+        raw_st.buttons = GP_BTN_B | GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 500U); /* ON */
+        assert(out_st.buttons == (GP_BTN_A | GP_BTN_B) && out_st.dpad == 0U);
+        cfw_input_engine_tick(&raw_st, &out_st, 560U); /* OFF */
+        assert(out_st.buttons == GP_BTN_B && out_st.dpad == 8U);
+    }
+
+    printf("[PASS] Review Regression Gates (36/36: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo)\n");
 }
 
 int main(int argc, char **argv)
