@@ -573,4 +573,30 @@ struct ChituRegressCoreTests {
         let txt = try #require(blocks.first?["text"] as? String)
         #expect(txt.contains("product_category"))
     }
+
+    @Test @MainActor func gc6RejectsRestGyroDriftAndSelectorAvoidsDualSenseMismatch() {
+        // GC6 must fail when stationary gyro drifts even if gravity magnitude is 1.000g
+        #expect(GamepadManager.evaluateGC6(gravityMagnitude: 1.000, peakGyroRad: 10.0).passed == false)
+        #expect(GamepadManager.evaluateGC6(gravityMagnitude: 1.000, peakGyroRad: 0.03).passed == true)
+        #expect(GamepadManager.evaluateGC6(gravityMagnitude: 0.400, peakGyroRad: 0.01).passed == false)
+
+        // Multi-controller selection ignores DualSense and picks the Pro2-HD-compatible pad
+        let ds = ControllerCandidate(vendorName: "DualSense Wireless Controller", productCategory: "DualSense")
+        let pro = ControllerCandidate(vendorName: "Pro Controller", productCategory: "Nintendo Switch Pro Controller")
+        let xb = ControllerCandidate(vendorName: "Xbox Wireless Controller", productCategory: "Xbox One")
+
+        #expect(GamepadManager.selectControllerIndex(candidates: [ds, pro]) == .selected(1))
+        #expect(GamepadManager.selectControllerIndex(candidates: [ds, xb]) == .selected(1))
+        if case .ambiguous = GamepadManager.selectControllerIndex(candidates: [ds]) {
+            // expected: do not silently evaluate DualSense into a Mobapad report
+        } else {
+            Issue.record("Expected ambiguous/mismatch when only DualSense is connected")
+        }
+        if case .ambiguous = GamepadManager.selectControllerIndex(candidates: [pro, xb]) {
+            // expected: refuse ambiguous multiple compatible controllers without explicit preference
+        } else {
+            Issue.record("Expected ambiguous when two compatible controllers are connected")
+        }
+        #expect(GamepadManager.selectControllerIndex(candidates: [pro, xb], preferredName: "Xbox") == .selected(1))
+    }
 }

@@ -115,10 +115,87 @@ public struct LiveGamepadSnapshot: Equatable, Sendable {
     }
 }
 
+public struct ControllerCandidate: Equatable, Sendable {
+    public let vendorName: String
+    public let productCategory: String
+
+    public init(vendorName: String, productCategory: String) {
+        self.vendorName = vendorName
+        self.productCategory = productCategory
+    }
+}
+
+public enum ControllerSelectionResult: Equatable, Sendable {
+    case selected(Int)
+    case none
+    case ambiguous(String)
+}
+
 @MainActor
 public final class GamepadManager: ObservableObject {
     @Published public private(set) var snapshot = LiveGamepadSnapshot()
     @Published public private(set) var availableControllers: [String] = []
+    @Published public private(set) var selectionWarning: String? = nil
+    @Published public var preferredControllerName: String? = nil
+
+    public static let gc6MaxRestGyroRad: Double = 0.50
+
+    public static func evaluateGC6(gravityMagnitude: Double, peakGyroRad: Double) -> (passed: Bool, detail: String) {
+        guard gravityMagnitude >= 0.75 && gravityMagnitude <= 1.25 else {
+            return (
+                false,
+                String(format: "Gravity magnitude %.3fg outside 0.75..1.25g (keep controller still or check IMU)", gravityMagnitude)
+            )
+        }
+        guard peakGyroRad <= gc6MaxRestGyroRad else {
+            return (
+                false,
+                String(format: "Rest gyro drift %.3f rad/s exceeds %.2f rad/s limit (keep controller still or check IMU)", peakGyroRad, gc6MaxRestGyroRad)
+            )
+        }
+        return (
+            true,
+            String(format: "|G|=%.3fg peakGyro=%.3f rad/s", gravityMagnitude, peakGyroRad)
+        )
+    }
+
+    public static func selectControllerIndex(
+        candidates: [ControllerCandidate],
+        preferredName: String? = nil
+    ) -> ControllerSelectionResult {
+        guard !candidates.isEmpty else { return .none }
+        let names = candidates.map { $0.vendorName.isEmpty ? $0.productCategory : $0.vendorName }
+
+        if let pref = preferredName?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+            let needle = pref.lowercased()
+            let hits = candidates.enumerated().compactMap { idx, cand -> Int? in
+                let hay = "\(cand.vendorName) \(cand.productCategory)".lowercased()
+                return hay.contains(needle) ? idx : nil
+            }
+            if hits.count == 1 { return .selected(hits[0]) }
+            if hits.count > 1 {
+                let list = hits.map { names[$0] }.joined(separator: ", ")
+                return .ambiguous("Multiple controllers match '\(pref)' (\(list)); disconnect extra controllers.")
+            }
+            return .ambiguous("Preferred controller '\(pref)' not found (connected: \(names.joined(separator: ", "))).")
+        }
+
+        let excluded = ["dualsense", "dualshock", "joy-con", "stadia", "luna"]
+        let expected = ["pro controller", "mobapad", "chitu", "xbox"]
+        let compat = candidates.enumerated().compactMap { idx, cand -> Int? in
+            let hay = "\(cand.vendorName) \(cand.productCategory)".lowercased()
+            if excluded.contains(where: { hay.contains($0) }) { return nil }
+            return expected.contains(where: { hay.contains($0) }) ? idx : nil
+        }
+        if compat.count == 1 {
+            return .selected(compat[0])
+        }
+        if compat.count > 1 {
+            let list = compat.map { names[$0] }.joined(separator: ", ")
+            return .ambiguous("Multiple Switch Pro / Xbox controllers connected (\(list)); disconnect extra controllers to avoid mixed reports.")
+        }
+        return .ambiguous("No Switch Pro / Xbox controller found (connected: \(names.joined(separator: ", "))). Disconnect unrelated controllers to avoid mixed reports.")
+    }
 
     public static let standardButtonOrder: [String] = [
         "A", "B", "X", "Y",
@@ -166,9 +243,18 @@ public final class GamepadManager: ObservableObject {
     public func refreshControllers() {
         let ctrls = GCController.controllers()
         availableControllers = ctrls.map { $0.vendorName ?? $0.productCategory }
-        if let first = ctrls.first {
-            attach(controller: first)
-        } else {
+        let cands = ctrls.map {
+            ControllerCandidate(vendorName: $0.vendorName ?? "", productCategory: $0.productCategory)
+        }
+        switch Self.selectControllerIndex(candidates: cands, preferredName: preferredControllerName) {
+        case .selected(let idx):
+            selectionWarning = nil
+            attach(controller: ctrls[idx])
+        case .none:
+            selectionWarning = nil
+            detachController()
+        case .ambiguous(let msg):
+            selectionWarning = msg
             detachController()
         }
     }
@@ -354,7 +440,7 @@ public final class GamepadManager: ObservableObject {
             rpt.recordFail(
                 id: "GC1",
                 title: "GCController Discovery",
-                detail: "No controller connected. Pair Switch Pro, Xbox BT, or Xbox BLE in iOS Settings -> Bluetooth first.",
+                detail: selectionWarning ?? "No controller connected. Pair Switch Pro, Xbox BT, or Xbox BLE in iOS Settings -> Bluetooth first.",
                 durationMs: 0
             )
             return rpt
@@ -476,7 +562,8 @@ public final class GamepadManager: ObservableObject {
             let gMag = snapshot.gravityMagnitude
             let gyro = snapshot.peakGyroRad
             let ms = UInt64(max(1, Date().timeIntervalSince(tImu) * 1000.0))
-            if gMag >= 0.75 && gMag <= 1.25 {
+            let verdict = Self.evaluateGC6(gravityMagnitude: gMag, peakGyroRad: gyro)
+            if verdict.passed {
                 rpt.recordPass(
                     id: "GC6",
                     title: "6-Axis IMU (GCMotion) Gravity & Gyro",
@@ -487,7 +574,7 @@ public final class GamepadManager: ObservableObject {
                 rpt.recordFail(
                     id: "GC6",
                     title: "6-Axis IMU (GCMotion) Gravity & Gyro",
-                    detail: String(format: "Gravity magnitude %.3fg outside 0.75..1.25g (keep controller still or check IMU)", gMag),
+                    detail: verdict.detail,
                     durationMs: ms
                 )
             }
