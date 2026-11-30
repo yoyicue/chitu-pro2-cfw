@@ -234,6 +234,11 @@ static volatile uint8_t  g_last_rpt1_valid;
 static volatile uint32_t g_last_rpt1_tx_ms;
 static uint8_t  g_tx_rpt1_buf[16];
 static volatile uint8_t  g_tx_rpt1_pending;
+static uint8_t  g_last_rpt2;
+static uint8_t  g_last_sent_rpt2;
+static volatile uint8_t  g_last_rpt2_valid;
+static volatile uint8_t  g_tx_rpt2_val;
+static volatile uint8_t  g_tx_rpt2_pending;
 static uint8_t  g_last_bat_sent;
 static volatile uint8_t  g_bat_dirty;
 static volatile uint16_t g_conn_interval;
@@ -389,8 +394,8 @@ uint16_t bt_ble_hogp_att_read_cb(uint16_t con_handle, uint16_t att_handle,
     case HOGP_H_RPT1_VAL:
         return att_read_blob(g_last_rpt1, sizeof(g_last_rpt1), offset, buffer, buffer_size);
     case HOGP_H_RPT2_VAL: {
-        uint8_t zero = 0U;
-        return att_read_blob(&zero, 1U, offset, buffer, buffer_size);
+        uint8_t rpt2 = g_last_rpt2;
+        return att_read_blob(&rpt2, 1U, offset, buffer, buffer_size);
     }
     case HOGP_H_RPT3_VAL:
         return att_read_blob(g_hogp.last_rumble_raw, 8U, offset, buffer, buffer_size);
@@ -440,7 +445,8 @@ int bt_ble_hogp_att_write_cb(uint16_t con_handle, uint16_t att_handle,
         break;
     case HOGP_H_RPT2_CCC:
         att_set_ccc_config(att_handle, buffer[0]);
-        g_hogp.ccc_rpt2 = buffer[0];
+        g_hogp.ccc_rpt2   = buffer[0];
+        g_last_rpt2_valid = 0U;
         break;
     case HOGP_H_RPT4_CCC:
         att_set_ccc_config(att_handle, buffer[0]);
@@ -519,6 +525,11 @@ void bt_ble_hogp_on_connect(uint16_t con_handle)
     g_last_rpt1_valid    = 0U;
     g_last_rpt1_tx_ms    = 0U;
     g_tx_rpt1_pending    = 0U;
+    g_last_rpt2          = 0U;
+    g_last_sent_rpt2     = 0U;
+    g_last_rpt2_valid    = 0U;
+    g_tx_rpt2_val        = 0U;
+    g_tx_rpt2_pending    = 0U;
     g_conn_interval      = 0U;
     g_encrypted          = 0U;
     g_cp_idx             = 0U;
@@ -543,6 +554,11 @@ void bt_ble_hogp_on_disconnect(void)
     g_last_rpt1_valid    = 0U;
     g_last_rpt1_tx_ms    = 0U;
     g_tx_rpt1_pending    = 0U;
+    g_last_rpt2          = 0U;
+    g_last_sent_rpt2     = 0U;
+    g_last_rpt2_valid    = 0U;
+    g_tx_rpt2_val        = 0U;
+    g_tx_rpt2_pending    = 0U;
     g_conn_interval      = 0U;
     g_encrypted          = 0U;
     g_cp_idx             = 0U;
@@ -588,6 +604,7 @@ void bt_ble_hogp_on_encrypt(uint8_t encrypted, uint8_t is_reconnect)
             g_hogp.ccc_rpt4   = 0x01U;
             g_hogp.ccc_bat    = 0x01U;
             g_last_rpt1_valid = 0U;
+            g_last_rpt2_valid = 0U;
             g_bat_dirty       = 1U;
             stack_run_loop_resume();
         }
@@ -680,6 +697,7 @@ void bt_ble_hogp_tick(const gp_state_t *st, uint32_t now_ms)
 
     uint8_t rpt1[16];
     pack_xbox_ble_report1(st, rpt1);
+    uint8_t rpt2 = (st->buttons & GP_BTN_HOME) ? 0x01U : 0x00U;
 
     int wake = 0;
     local_irq_disable();
@@ -692,6 +710,14 @@ void bt_ble_hogp_tick(const gp_state_t *st, uint32_t now_ms)
         if (changed || keepalive || g_tx_rpt1_pending) {
             memcpy(g_tx_rpt1_buf, rpt1, sizeof(rpt1));
             g_tx_rpt1_pending = 1U;
+            wake = 1;
+        }
+    }
+    g_last_rpt2 = rpt2;
+    if (g_hogp.ccc_rpt2 & 0x01U) {
+        if (!g_last_rpt2_valid || rpt2 != g_last_sent_rpt2 || g_tx_rpt2_pending) {
+            g_tx_rpt2_val     = rpt2;
+            g_tx_rpt2_pending = 1U;
             wake = 1;
         }
     }
@@ -712,6 +738,7 @@ void bt_ble_hogp_run_in_btstack(void)
     uint16_t handle = g_hogp.con_handle;
     if (handle == 0U || g_hogp.suspended) {
         g_tx_rpt1_pending = 0U;
+        g_tx_rpt2_pending = 0U;
         g_cp_req_pending  = 0U;
         return;
     }
@@ -754,6 +781,39 @@ void bt_ble_hogp_run_in_btstack(void)
                 local_irq_disable();
                 memcpy(g_tx_rpt1_buf, g_last_rpt1, sizeof(rpt1));
                 g_tx_rpt1_pending = 1U;
+                local_irq_enable();
+            }
+        } else {
+            g_hogp.tx_drop_cnt++;
+        }
+    }
+
+    if (g_tx_rpt2_pending && (g_hogp.ccc_rpt2 & 0x01U)) {
+        int remain = 0;
+        (void)ble_op_att_get_remain(&remain);
+        if (remain >= 8) {
+            uint8_t rpt2;
+            local_irq_disable();
+            rpt2 = g_tx_rpt2_val;
+            g_tx_rpt2_pending = 0U;
+            local_irq_enable();
+            ble_cmd_ret_e ret = ble_op_att_send_data(HOGP_H_RPT2_VAL, &rpt2, 1U,
+                                                     ATT_OP_AUTO_READ_CCC);
+            if (ret == BLE_CMD_RET_SUCESS) {
+                g_hogp.tx_ok_cnt++;
+                local_irq_disable();
+                g_last_sent_rpt2  = rpt2;
+                g_last_rpt2_valid = 1U;
+                if (g_last_rpt2 != g_last_sent_rpt2) {
+                    g_tx_rpt2_val     = g_last_rpt2;
+                    g_tx_rpt2_pending = 1U;
+                }
+                local_irq_enable();
+            } else {
+                g_hogp.tx_drop_cnt++;
+                local_irq_disable();
+                g_tx_rpt2_val     = g_last_rpt2;
+                g_tx_rpt2_pending = 1U;
                 local_irq_enable();
             }
         } else {

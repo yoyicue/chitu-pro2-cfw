@@ -653,7 +653,7 @@ int switch1_proto_handle_output(switch1_proto_t *ctx, const gp_state_t *st,
     }
 
     if (data[0] == 0x10U) {
-        if (len >= 10U) {
+        if (ctx->rumble_enabled && len >= 10U) {
             local_irq_disable();
             for (uint32_t i = 0U; i < 8U; i++) {
                 ctx->rumble_raw[i] = data[2U + i];
@@ -922,7 +922,19 @@ int switch1_proto_handle_output(switch1_proto_t *ctx, const gp_state_t *st,
 
     case 0x48U:
         if (len >= 12U) {
-            ctx->rumble_enabled = (data[11] != 0U) ? 1U : 0U;
+            uint8_t en = (data[11] != 0U) ? 1U : 0U;
+            if (!en && ctx->rumble_enabled) {
+                static const uint8_t neutral[8] = {
+                    0x00U, 0x01U, 0x40U, 0x40U, 0x00U, 0x01U, 0x40U, 0x40U
+                };
+                local_irq_disable();
+                for (uint32_t i = 0U; i < 8U; i++) {
+                    ctx->rumble_raw[i] = neutral[i];
+                }
+                ctx->rumble_dirty = 1U;
+                local_irq_enable();
+            }
+            ctx->rumble_enabled = en;
         }
         reply_out[13] = 0x80U;
         reply_out[14] = 0x48U;

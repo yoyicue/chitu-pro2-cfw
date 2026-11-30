@@ -351,7 +351,14 @@ void usb_switch1_tick(const gp_state_t *st)
     }
 
     uint8_t rpt[64];
-    switch1_proto_build_report30(&g_sw_usb, st, rpt, 64U);
+    if (g_sw_usb.report_mode == 0x3FU) {
+        for (uint32_t i = 0U; i < sizeof(rpt); i++) {
+            rpt[i] = 0U;
+        }
+        switch1_proto_build_report3f(st, rpt);
+    } else {
+        switch1_proto_build_report30(&g_sw_usb, st, rpt, 64U);
+    }
     if (usb_core_ep_tx(NS_EP_IN, rpt, sizeof(rpt))) {
         g_prev_sent_kr_04 = 0U;
     }

@@ -4007,7 +4007,123 @@ static void test_review_regression_gates(void)
         assert(hw_power_sleep_fsm_eval(&fsm, 150000U, 0U, 0U, 1U, 0U, 1U, &st_out, &idle_out, &to_out) == HW_SLEEP_IDLE_TIMEOUT);
     }
 
-    printf("[PASS] Review Regression Gates (50/50: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake)\n");
+    /* 51. Switch USB honors `0x03 [0x3F]` simple HID report mode (not hardcoded `0x30`) */
+    {
+        const usb_profile_t *swp = usb_switch1_profile();
+        g_mock_usb_profile    = swp;
+        g_mock_usb_configured = 1U;
+        g_mock_usb_tx_busy    = 0U;
+        g_mock_usb_tx_cnt     = 0U;
+        swp->on_reset();
+        swp->on_configured(1U);
+
+        /* Start USB HID stream via 0x80 0x04 */
+        uint8_t cmd_start[2] = { 0x80U, 0x04U };
+        swp->on_ep_rx(1U, cmd_start, sizeof(cmd_start));
+
+        /* Request simple mode 0x3F via subcmd 0x03 */
+        uint8_t set_3f[12] = { 0x01U, 0x01U, 0,0,0,0,0,0,0,0, 0x03U, 0x3FU };
+        swp->on_ep_rx(1U, set_3f, sizeof(set_3f));
+
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad    = 8U;
+        st.buttons = GP_BTN_A;
+        /* Drain 0x21 ACK first, then verify next 5 game frames are all 0x3F */
+        for (uint32_t k = 0U; k < 6U; k++) {
+            g_mock_usb_tx_busy = 0U;
+            usb_switch1_tick(&st);
+        }
+        assert(g_mock_usb_tx_cnt >= 6U);
+        assert(g_mock_usb_tx_ids[0] == 0x21U);
+        for (uint32_t k = 1U; k < 6U; k++) {
+            assert(g_mock_usb_tx_ids[k] == 0x3FU);
+        }
+
+        /* Restore 0x30 mode -> game frames return to 0x30 */
+        uint8_t set_30[12] = { 0x01U, 0x02U, 0,0,0,0,0,0,0,0, 0x03U, 0x30U };
+        g_mock_usb_tx_cnt  = 0U;
+        swp->on_ep_rx(1U, set_30, sizeof(set_30));
+        g_mock_usb_tx_busy = 0U;
+        usb_switch1_tick(&st); /* 0x21 ACK */
+        g_mock_usb_tx_busy = 0U;
+        usb_switch1_tick(&st); /* 0x30 report */
+        assert(g_mock_usb_tx_cnt == 2U && g_mock_usb_tx_ids[0] == 0x21U && g_mock_usb_tx_ids[1] == 0x30U);
+    }
+
+    /* 52. Switch `0x10` rumble packet obeys `0x48` enable/disable gate */
+    {
+        switch1_proto_t sw;
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad = 8U;
+        switch1_proto_init(&sw, 1U);
+
+        uint8_t rmb_pkt[10] = { 0x10U, 0x01U, 0x80U, 0x88U, 0x60U, 0x64U, 0x80U, 0x88U, 0x60U, 0x64U };
+        uint8_t reply[64];
+        uint8_t rraw[8];
+
+        /* Rumble starts disabled -> 0x10 MUST NOT latch rumble */
+        assert(switch1_proto_handle_output(&sw, &st, rmb_pkt, sizeof(rmb_pkt), reply, sizeof(reply)) == 0);
+        assert(switch1_proto_consume_rumble(&sw, rraw) == 0);
+
+        /* Enable rumble via 0x48 [0x01] -> 0x10 latches rumble */
+        uint8_t en_rmb[12] = { 0x01U, 0x01U, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, 0x48U, 0x01U };
+        assert(switch1_proto_handle_output(&sw, &st, en_rmb, sizeof(en_rmb), reply, sizeof(reply)) > 0);
+        (void)switch1_proto_consume_rumble(&sw, rraw);
+        assert(switch1_proto_handle_output(&sw, &st, rmb_pkt, sizeof(rmb_pkt), reply, sizeof(reply)) == 0);
+        assert(switch1_proto_consume_rumble(&sw, rraw) == 1 && rraw[0] == 0x80U);
+
+        /* Disable rumble via 0x48 [0x00] -> emits neutral stop once, then ignores subsequent 0x10 */
+        uint8_t dis_rmb[12] = { 0x01U, 0x02U, 0x80, 0x88, 0x60, 0x64, 0x80, 0x88, 0x60, 0x64, 0x48U, 0x00U };
+        assert(switch1_proto_handle_output(&sw, &st, dis_rmb, sizeof(dis_rmb), reply, sizeof(reply)) > 0);
+        assert(switch1_proto_consume_rumble(&sw, rraw) == 1 && rraw[0] == 0x00U && rraw[2] == 0x40U);
+        assert(switch1_proto_handle_output(&sw, &st, rmb_pkt, sizeof(rmb_pkt), reply, sizeof(reply)) == 0);
+        assert(switch1_proto_consume_rumble(&sw, rraw) == 0);
+    }
+
+    /* 53. Xbox BLE HOGP Report 2 (AC Home) updates GATT read & sends Notify on press/release */
+    {
+        bt_ble_hogp_on_connect(0x0060U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_hogp_att_write_cb(0x0060U, 0x003BU, 0U, 0U, ccc_on, 2U); /* RPT1 CCC */
+        bt_ble_hogp_att_write_cb(0x0060U, 0x003FU, 0U, 0U, ccc_on, 2U); /* RPT2 CCC */
+        g_cap_cnt = 0U;
+
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad    = 8U;
+        st.buttons = GP_BTN_HOME;
+        bt_ble_hogp_tick(&st, 100U);
+        bt_ble_hogp_run_in_btstack();
+
+        uint8_t r2_read = 0xFFU;
+        assert(bt_ble_hogp_att_read_cb(0x0060U, 0x003EU, 0U, &r2_read, 1U) == 1U && r2_read == 0x01U);
+        int saw_r2_press = 0;
+        for (uint32_t i = 0U; i < g_cap_cnt; i++) {
+            if (g_cap_pkts[i].handle == 0x003EU && g_cap_pkts[i].len == 1U && g_cap_pkts[i].data[0] == 0x01U) {
+                saw_r2_press = 1;
+            }
+        }
+        assert(saw_r2_press == 1);
+
+        /* Release HOME -> read becomes 0x00 AND Notify sends 0x00 */
+        g_cap_cnt  = 0U;
+        st.buttons = 0U;
+        bt_ble_hogp_tick(&st, 110U);
+        bt_ble_hogp_run_in_btstack();
+        assert(bt_ble_hogp_att_read_cb(0x0060U, 0x003EU, 0U, &r2_read, 1U) == 1U && r2_read == 0x00U);
+        int saw_r2_rel = 0;
+        for (uint32_t i = 0U; i < g_cap_cnt; i++) {
+            if (g_cap_pkts[i].handle == 0x003EU && g_cap_pkts[i].len == 1U && g_cap_pkts[i].data[0] == 0x00U) {
+                saw_r2_rel = 1;
+            }
+        }
+        assert(saw_r2_rel == 1);
+        bt_ble_hogp_on_disconnect();
+    }
+
+    printf("[PASS] Review Regression Gates (53/53: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home)\n");
 }
 
 int main(int argc, char **argv)
