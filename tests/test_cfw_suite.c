@@ -38,6 +38,7 @@
 #include "hw_input.h"
 #include "hw_led.h"
 #include "hw_nfc.h"
+#include "hw_power.h"
 #include "switch1_proto.h"
 #include "usb_core.h"
 #include "usb_switch1.h"
@@ -3136,7 +3137,46 @@ static void test_review_regression_gates(void)
         assert(out_st.rx == 5625 && out_st.ry == 0);
     }
 
-    printf("[PASS] Review Regression Gates (31/31: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange)\n");
+    /* 32. Wireless disconnect after >30 s connected idle gets full 30 s reconnect grace window */
+    {
+        hw_power_sleep_fsm_t fsm;
+        hw_power_sleep_fsm_init(&fsm, 1000U, 0U);
+        uint8_t  st_out = 0U;
+        uint32_t idle_out = 0U, lim_out = 0U;
+
+        /* Connected & idle for 45 s (sleep_min = 10 min -> still awake) */
+        assert(hw_power_sleep_fsm_eval(&fsm, 1200U, 0U, 0U, 1U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+        assert(hw_power_sleep_fsm_eval(&fsm, 46000U, 0U, 0U, 1U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+        assert(idle_out == 45000U && lim_out == 600000U);
+
+        /* Wireless link drops at t=46,200 ms -> MUST NOT sleep immediately! */
+        assert(hw_power_sleep_fsm_eval(&fsm, 46200U, 0U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+        assert(idle_out == 0U && lim_out == HW_POWER_DISCONN_SLEEP_MS);
+
+        /* Still awake throughout the 30 s disconnect grace window (up to t=76,000 ms) */
+        assert(hw_power_sleep_fsm_eval(&fsm, 76000U, 0U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+
+        /* Sleeps cleanly with HW_SLEEP_DISCONN_TIMEOUT once full 30 s elapsed (t=76,200 ms) */
+        assert(hw_power_sleep_fsm_eval(&fsm, 76200U, 0U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_DISCONN_TIMEOUT);
+
+        /* Unplugging from USB charge-only cable after 60 s idle also gets full 30 s grace */
+        hw_power_sleep_fsm_init(&fsm, 1000U, 1U);
+        assert(hw_power_sleep_fsm_eval(&fsm, 61000U, 1U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+        assert(hw_power_sleep_fsm_eval(&fsm, 61200U, 0U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+        assert(hw_power_sleep_fsm_eval(&fsm, 91000U, 0U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_NONE);
+        assert(hw_power_sleep_fsm_eval(&fsm, 91200U, 0U, 0U, 0U, 0U, 10U,
+                                       &st_out, &idle_out, &lim_out) == HW_SLEEP_DISCONN_TIMEOUT);
+    }
+
+    printf("[PASS] Review Regression Gates (32/32: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace)\n");
 }
 
 int main(int argc, char **argv)

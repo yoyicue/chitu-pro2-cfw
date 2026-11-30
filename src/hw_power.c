@@ -33,10 +33,9 @@ extern void    usb_iomode(uint32_t enable);
 #define R3_PR_PU_ADDR    0x809CU
 #define R3_PR_PD_ADDR    0x809DU
 
-/* Disconnected wireless idle timeout (30 s) */
-#define DISCONN_SLEEP_MS       30000U
-/* Sustained OFF switch hold before P33 deep sleep so NS <-> PC slides never kill power mid-slide */
-#define OFF_SW_SLEEP_DELAY_MS  700U
+/* Disconnected wireless idle timeout (30 s) & OFF-switch debounce (700 ms) */
+#define DISCONN_SLEEP_MS       HW_POWER_DISCONN_SLEEP_MS
+#define OFF_SW_SLEEP_DELAY_MS  HW_POWER_OFF_SW_SLEEP_DELAY_MS
 
 /* Stock 0.22 voltage thresholds on PB4 (1:2 battery divider + charger STAT pull-down) */
 #define PB4_FULL_MV      1800U  /* >= 1.80 V on PB4 while VBUS=1 -> charger terminated (Full) */
@@ -103,13 +102,10 @@ static uint16_t        g_pb4_ring[4];
 static uint8_t         g_pb4_ring_idx;
 static uint8_t         g_pb4_ring_cnt;
 #endif
-static uint32_t        g_last_act_ms;
-static uint32_t        g_crit_start_ms;
-static uint32_t        g_off_start_ms;
-static uint8_t         g_off_timer_active;
-static uint8_t         g_prev_vbus;
-static uint8_t         g_plug_flash_pending;
-static uint8_t         g_wkup_inited;
+static hw_power_sleep_fsm_t g_sleep_fsm;
+static uint8_t              g_prev_vbus;
+static uint8_t              g_plug_flash_pending;
+static uint8_t              g_wkup_inited;
 
 static uint8_t mv_to_pct(uint16_t mv)
 {
@@ -212,15 +208,13 @@ void hw_power_init(uint8_t init_vbus)
     g_pb4_ring_idx     = 0U;
     g_pb4_ring_cnt     = 0U;
 #endif
-    g_last_act_ms        = br23_millis();
-    g_crit_start_ms      = 0U;
-    g_off_start_ms       = 0U;
-    g_off_timer_active   = 0U;
+    uint32_t now_ms      = br23_millis();
+    hw_power_sleep_fsm_init(&g_sleep_fsm, now_ms, g_pwr.vbus_online);
     g_prev_vbus          = g_pwr.vbus_online;
     g_plug_flash_pending = 0U;
 
     /* Take initial battery sample right at boot */
-    hw_power_poll_battery(g_last_act_ms, init_vbus, 0U);
+    hw_power_poll_battery(now_ms, init_vbus, 0U);
 }
 
 void hw_power_poll_battery(uint32_t now_ms, uint8_t vbus, uint8_t motor_busy)
@@ -262,8 +256,8 @@ void hw_power_poll_battery(uint32_t now_ms, uint8_t vbus, uint8_t motor_busy)
             g_pwr.low_batt      = 0U;
             g_pwr.crit_low_batt = 0U;
             g_pwr.low_cnt       = 0U;
-            g_pwr.crit_cnt      = 0U;
-            g_crit_start_ms     = 0U;
+            g_pwr.crit_cnt                = 0U;
+            g_sleep_fsm.crit_timer_active = 0U;
 
             if (avg >= PB4_FULL_MV) {
                 g_pwr.chg_cnt = 0U;
@@ -355,7 +349,7 @@ void hw_power_poll_battery(uint32_t now_ms, uint8_t vbus, uint8_t motor_busy)
 
 void hw_power_note_activity(uint32_t now_ms)
 {
-    g_last_act_ms = now_ms;
+    hw_power_sleep_fsm_note_activity(&g_sleep_fsm, now_ms);
     g_pwr.idle_ms = 0U;
 }
 
@@ -385,61 +379,9 @@ hw_sleep_reason_t hw_power_eval_sleep(uint32_t now_ms, uint8_t vbus,
                                       uint8_t is_off_switch, uint8_t is_connected)
 {
     g_pwr.vbus_online = vbus ? 1U : 0U;
-    g_pwr.idle_ms = (uint32_t)(now_ms - g_last_act_ms);
-
-    /* 1. Plugged into USB (VBUS=1): NEVER enter P33 soft poweroff; use Off-Charge if switch=OFF */
-    if (vbus) {
-        g_pwr.sleep_timeout_ms = 0U;
-        g_crit_start_ms        = 0U;
-        g_off_timer_active     = 0U;
-        g_pwr.state = is_off_switch ? (uint8_t)HW_PWR_OFF_CHARGE : (uint8_t)HW_PWR_ACTIVE;
-        return HW_SLEEP_NONE;
-    }
-
-    /* 2. Unplugged + rear switch sustained in OFF (>= 700 ms) -> P33 soft poweroff.
-     *    Prevents accidental shutdown when sliding across the middle OFF detent between
-     *    NS and PC, while intentional OFF blanks LEDs immediately and sleeps in <1 s. */
-    if (is_off_switch) {
-        g_pwr.state = (uint8_t)HW_PWR_ACTIVE;
-        if (!g_off_timer_active) {
-            g_off_timer_active = 1U;
-            g_off_start_ms     = now_ms;
-        }
-        if ((uint32_t)(now_ms - g_off_start_ms) >= OFF_SW_SLEEP_DELAY_MS) {
-            return HW_SLEEP_SWITCH_OFF;
-        }
-        return HW_SLEEP_NONE;
-    }
-    g_off_timer_active = 0U;
-
-    /* 3. Unplugged + sustained critical low battery (<= 3.39 V) -> 2s fast red flash -> poweroff */
-    if (g_pwr.crit_low_batt) {
-        g_pwr.state = (uint8_t)HW_PWR_CRIT_SHUTDOWN;
-        if (g_crit_start_ms == 0U) {
-            g_crit_start_ms = now_ms;
-        }
-        if ((uint32_t)(now_ms - g_crit_start_ms) >= 2000U) {
-            return HW_SLEEP_CRIT_LOW_BATT;
-        }
-        return HW_SLEEP_NONE;
-    }
-    g_crit_start_ms = 0U;
-    g_pwr.state = (uint8_t)HW_PWR_ACTIVE;
-
-    /* 4. Unplugged idle auto-sleep timer */
-    uint32_t limit_ms = (uint32_t)g_pwr.sleep_min * 60000U;
-    if (!is_connected) {
-        /* Disconnected wireless timeout: 30 s (or shorter user setting if non-zero) */
-        if (limit_ms == 0U || limit_ms > DISCONN_SLEEP_MS) {
-            limit_ms = DISCONN_SLEEP_MS;
-        }
-    }
-    g_pwr.sleep_timeout_ms = limit_ms;
-
-    if (limit_ms > 0U && g_pwr.idle_ms >= limit_ms) {
-        return is_connected ? HW_SLEEP_IDLE_TIMEOUT : HW_SLEEP_DISCONN_TIMEOUT;
-    }
-    return HW_SLEEP_NONE;
+    return hw_power_sleep_fsm_eval(&g_sleep_fsm, now_ms, vbus, is_off_switch, is_connected,
+                                   g_pwr.crit_low_batt, g_pwr.sleep_min,
+                                   &g_pwr.state, &g_pwr.idle_ms, &g_pwr.sleep_timeout_ms);
 }
 
 int hw_power_enter_soft_poweroff(hw_sleep_reason_t reason, int force_with_vbus)
