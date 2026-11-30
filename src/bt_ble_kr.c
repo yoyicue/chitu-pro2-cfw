@@ -1438,7 +1438,9 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
         if (src_k == KR_KEY_DPAD || src_k == KR_KEY_LSTICK || src_k == KR_KEY_RSTICK) {
             uint8_t gidx    = (src_k == KR_KEY_DPAD) ? 0U : ((src_k == KR_KEY_LSTICK) ? 1U : 2U);
             uint8_t grp_dst = (len >= 10U && grp_cnt >= 1U && buf[8] != 0U) ? buf[8] : src_k;
-            if (!kr_6c_11_budget_ok(cfg, -1, NULL, (int)gidx, grp_dst)) {
+            if (grp_cnt >= 1U && len >= 9U && buf[6] != 0x00U) {
+                status = 0x02U;
+            } else if (!kr_6c_11_budget_ok(cfg, -1, NULL, (int)gidx, grp_dst)) {
                 status = 0x04U;
             } else {
                 (void)cfw_cfg_set_single_remap(src_k, grp_dst);
@@ -1452,26 +1454,36 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
                 cand.src_kr    = cfg->remap[idx].src_kr;
                 uint16_t off   = 6U;
                 uint8_t  out_g = 0U;
-                for (uint8_t g = 0U; g < grp_cnt && out_g < CFW_REMAP_GROUPS && (off + 1U) < (len - 1U); g++) {
+                int      bad_type = 0;
+                for (uint8_t g = 0U; g < grp_cnt && (off + 1U) < (len - 1U); g++) {
                     uint8_t gtype = buf[off];
                     uint8_t kcnt  = buf[off + 1U];
                     off += 2U;
+                    if (gtype != 0x00U && kcnt > 0U) {
+                        bad_type = 1;
+                    }
                     uint8_t stored = 0U;
                     for (uint8_t k = 0U; k < kcnt && off < (len - 1U); k++, off++) {
-                        if (buf[off] != KR_KEY_NONE && stored < CFW_REMAP_MAX_TARGETS) {
-                            cand.grp[out_g].codes[stored++] = buf[off];
+                        if (buf[off] != KR_KEY_NONE) {
+                            if (gtype != 0x00U) {
+                                bad_type = 1;
+                            } else if (out_g < CFW_REMAP_GROUPS && stored < CFW_REMAP_MAX_TARGETS) {
+                                cand.grp[out_g].codes[stored++] = buf[off];
+                            }
                         }
                     }
-                    if (stored > 0U) {
+                    if (stored > 0U && out_g < CFW_REMAP_GROUPS) {
                         cand.grp[out_g].type = gtype;
                         cand.grp[out_g].cnt  = stored;
                         out_g++;
                     }
                 }
                 cand.grp_cnt = out_g;
-                /* Enforce the 1-byte `0x6C/11` wire length ceiling (<= 254B) at write time
-                 * while still permitting legacy oversized configs to shrink/clear step-by-step. */
-                if (!kr_6c_11_budget_ok(cfg, idx, &cand, -1, 0U)) {
+                /* Reject unsupported mouse/keyboard mapping groups (only gamepad type 0x00 has HID output)
+                 * and enforce the 1-byte `0x6C/11` wire length ceiling (<= 254B) at write time. */
+                if (bad_type) {
+                    status = 0x02U;
+                } else if (!kr_6c_11_budget_ok(cfg, idx, &cand, -1, 0U)) {
                     status = 0x04U;
                 } else {
                     cfg->remap[idx] = cand;
@@ -2115,9 +2127,9 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
             };
             kr_send_paged_sub_ex(dst, 0x86U, 0x01U, burst23, 23U, sn);
         } else if (sub == 0x02U) {
-            /* QueryMapperSupportReq: [handle|mouse|kbd=0x07, 20 keys] */
+            /* QueryMapperSupportReq: [handle=0x01 (gamepad only), 20 keys] */
             static const uint8_t map21[21] = {
-                0x07U,
+                0x01U,
                 0xA1U, 0xA0U, 0xA3U, 0xA2U, 0xA4U, 0xA5U, 0xA6U, 0xA7U,
                 0xD1U, 0xD2U, 0xD3U, 0xD4U, 0xA8U, 0xA9U, 0xAAU, 0xABU,
                 0xACU, 0x01U, 0x02U, 0x03U

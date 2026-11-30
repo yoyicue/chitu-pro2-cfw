@@ -1890,8 +1890,8 @@ static void test_review_regression_gates(void)
         uint8_t set3[16] = {
             16U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 3U,
             0x00U, 1U, KR_KEY_A,
-            0x01U, 1U, 0x01U,
-            0x02U, 1U, 0x04U,
+            0x00U, 1U, KR_KEY_B,
+            0x00U, 1U, KR_KEY_X,
             0x51U
         };
         uint8_t qry3[6] = { 6U, 0x6CU, 0x12U, 0x00U, KR_KEY_M3, 0x52U };
@@ -1900,7 +1900,7 @@ static void test_review_regression_gates(void)
         bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry3, sizeof(qry3));
         assert(g_cap_cnt == 2U && g_cap_pkts[1].len == 16U
                && g_cap_pkts[1].data[5] == 3U
-               && g_cap_pkts[1].data[12] == 0x02U && g_cap_pkts[1].data[14] == 0x04U);
+               && g_cap_pkts[1].data[12] == 0x00U && g_cap_pkts[1].data[14] == KR_KEY_X);
 
         /* Left stick 0-DZ ON (inner_dz=5, zero_dz=1) -> 0x3F/1E reports 0 -> 0x3F/1D(0,92) keeps zero_dz=1 & inner_dz=5 */
         cfw_cfg_mut()->stick[0].inner_dz = 5U;
@@ -2325,8 +2325,8 @@ static void test_review_regression_gates(void)
         uint8_t map22[22] = {
             22U, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 3U,
             0x00U, 3U, KR_KEY_A, KR_KEY_B, KR_KEY_X,
-            0x01U, 3U, 0x01U, 0x02U, 0x03U,
-            0x02U, 3U, 0x04U, 0x05U, 0x06U,
+            0x00U, 3U, KR_KEY_Y, KR_KEY_L, KR_KEY_R,
+            0x00U, 3U, KR_KEY_ZL, KR_KEY_ZR, KR_KEY_UP,
             0x52U
         };
         bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, map22, sizeof(map22));
@@ -2337,7 +2337,7 @@ static void test_review_regression_gates(void)
         const cfw_remap_slot_t *m3s = &cfw_cfg_get()->remap[m3_idx];
         assert(m3s->grp_cnt == 3U && m3s->grp[0].cnt == 3U
                && m3s->grp[1].cnt == 3U && m3s->grp[2].cnt == 3U
-               && m3s->grp[2].codes[2] == 0x06U);
+               && m3s->grp[2].codes[2] == KR_KEY_UP);
         /* Last BLE reply MUST be 0x6C/10 ACK with exact SN 0x52 (2*567B = 1134B = 81 pages + 1 ACK) */
         assert(g_cap_cnt == 81U + 1U);
         assert(g_cap_pkts[81].data[1] == 0x6CU && g_cap_pkts[81].data[2] == 0x10U
@@ -2452,8 +2452,8 @@ static void test_review_regression_gates(void)
             uint8_t set19[19] = {
                 19U, 0x6CU, 0x10U, 0x00U, g_cfw_remap_key_order[i], 3U,
                 0x00U, 2U, KR_KEY_A, KR_KEY_B,
-                0x01U, 2U, 0x01U, 0x02U,
-                0x02U, 2U, 0x04U, 0x05U,
+                0x00U, 2U, KR_KEY_X, KR_KEY_Y,
+                0x00U, 2U, KR_KEY_L, KR_KEY_R,
                 (uint8_t)(0x10U + i)
             };
             g_cap_cnt = 0U;
@@ -3544,7 +3544,44 @@ static void test_review_regression_gates(void)
         }
     }
 
-    printf("[PASS] Review Regression Gates (39/39: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap)\n");
+    /* 40. `0x86/02` advertises gamepad-only mapper capability (0x01) & `0x6C/10` rejects mouse/kbd groups */
+    {
+        cfw_cfg_reset_defaults(1); /* Default M1 (GL) -> B */
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* 40a. QueryMapperSupportReq (0x86/02) -> byte 0 of payload (pkt[5]) MUST be 0x01 (gamepad only) */
+        g_cap_cnt = 0U;
+        uint8_t q86_02[4] = { 0x04U, 0x86U, 0x02U, 0xC1U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q86_02, sizeof(q86_02));
+        assert(g_cap_cnt >= 1U && g_cap_pkts[0].data[1] == 0x86U
+               && g_cap_pkts[0].data[2] == 0x02U && g_cap_pkts[0].data[5] == 0x01U);
+
+        /* 40b. Mouse group (type=1) and Keyboard group (type=2) MUST be rejected with status 0x02
+         * and MUST leave existing M1 -> B mapping untouched! */
+        uint8_t set_mouse[10] = { 10U, 0x6CU, 0x10U, 0x00U, KR_KEY_M1, 1U, 0x01U, 1U, 0x01U, 0xC2U };
+        uint8_t set_kbd[10]   = { 10U, 0x6CU, 0x10U, 0x00U, KR_KEY_M1, 1U, 0x02U, 1U, 0x04U, 0xC3U };
+        uint8_t set_mix[13]   = { 13U, 0x6CU, 0x10U, 0x00U, KR_KEY_M1, 2U, 0x00U, 1U, KR_KEY_A, 0x02U, 1U, 0x04U, 0xC4U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_mouse, sizeof(set_mouse));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_kbd, sizeof(set_kbd));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_mix, sizeof(set_mix));
+        assert(g_cap_cnt == 3U
+               && g_cap_pkts[0].data[4] == 0x02U
+               && g_cap_pkts[1].data[4] == 0x02U
+               && g_cap_pkts[2].data[4] == 0x02U);
+        assert(cfw_cfg_get_single_remap(KR_KEY_M1) == KR_KEY_B);
+
+        /* 40c. Gamepad group (type=0) succeeds (0x00) and outputs cleanly */
+        g_cap_cnt = 0U;
+        uint8_t set_gp[10] = { 10U, 0x6CU, 0x10U, 0x00U, KR_KEY_M1, 1U, 0x00U, 1U, KR_KEY_A, 0xC5U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_gp, sizeof(set_gp));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[4] == 0x00U);
+        assert(cfw_cfg_get_single_remap(KR_KEY_M1) == KR_KEY_A);
+    }
+
+    printf("[PASS] Review Regression Gates (40/40: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps)\n");
 }
 
 int main(int argc, char **argv)
