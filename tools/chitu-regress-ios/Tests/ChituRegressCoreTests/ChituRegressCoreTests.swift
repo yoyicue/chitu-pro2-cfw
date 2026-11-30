@@ -108,6 +108,31 @@ struct ChituRegressCoreTests {
         reply[2] = 0x12
         let parsed = try KrCodec.parse6C12Single(reply, expectedSrc: KrConstants.keyM3)
         #expect(parsed == entry)
+
+        // KR5 preflight MUST reject legacy mixed gamepad + mouse/keyboard M3 remaps before writing!
+        let mixedLegacy = KrRemapSlotEntry(
+            srcKr: KrConstants.keyM3,
+            groups: [
+                KrRemapGroup(groupType: 0x00, codes: [0xA1]),
+                KrRemapGroup(groupType: 0x02, codes: [0x04]),
+            ]
+        )
+        #expect(throws: Error.self) {
+            try KrCodec.validateKR5M3Restorable(
+                full6C11Entries: [mixedLegacy],
+                single6C12M3: mixedLegacy,
+                m3Macro: nil,
+                macroTotalPages: 1,
+                fwCaps: KrCodec.capsRequiredForMacroWrite
+            )
+        }
+        try KrCodec.validateKR5M3Restorable(
+            full6C11Entries: [entry],
+            single6C12M3: entry,
+            m3Macro: nil,
+            macroTotalPages: 1,
+            fwCaps: KrCodec.capsRequiredForMacroWrite
+        )
     }
 
     @Test func parseVersionStatusAndDockWake() throws {

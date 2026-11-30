@@ -440,6 +440,14 @@ public enum KrCodec {
                 "M3 0x6C/12 reply (\(single6C12M3.groups.count) groups) truncated vs 0x6C/11 (\(fullM3.groups.count) groups)"
             )
         }
+        for grp in fullM3.groups where grp.groupType != 0x00 && !grp.codes.isEmpty {
+            throw KrProtocolError.unexpectedReply(
+                String(
+                    format: "M3 remap contains non-gamepad group type 0x%02X rejected by 0x6C/10 restore; refusing destructive KR5 write",
+                    grp.groupType
+                )
+            )
+        }
         let restoreLen = build6C10Set(slot: 0x00, entry: fullM3, sn: 0x00).count
         guard restoreLen <= 20 else {
             throw KrProtocolError.unexpectedReply(

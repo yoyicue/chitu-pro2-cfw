@@ -294,6 +294,12 @@ pub fn check_kr5_m3_restorable(
         single_6c12_m3.groups.len(),
         full_m3.groups.len()
     );
+    for (gtype, codes) in &full_m3.groups {
+        ensure!(
+            *gtype == 0x00 || codes.is_empty(),
+            "M3 remap contains non-gamepad group type 0x{gtype:02X} rejected by 0x6C/10 restore; refusing destructive KR5 write"
+        );
+    }
     let restore_remap_len = build_6c_10_set(0x00, full_m3, 0x00).len();
     ensure!(
         restore_remap_len <= 20,
@@ -2057,6 +2063,37 @@ mod tests {
         assert!(check_kr5_m3_restorable(&full_3x3, &trunc_2x3, None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
         // Even if equal, 3x3 = 22B > 20B 0x6C/10 frame -> MUST reject before write!
         assert!(check_kr5_m3_restorable(&full_3x3, &full_3x3[0], None, 1, KR_CAPS_REQUIRED_FOR_MACRO_WRITE).is_err());
+
+        // Legacy mixed M3 remap (gamepad A + keyboard key, <=20B wire length) -> MUST reject before write
+        // because gamepad-only firmware rejects restoring type=0x01/0x02 with 0x02!
+        let mixed_legacy_m3 = vec![RemapSlotEntry {
+            src_kr: KR_KEY_M3,
+            groups: vec![
+                (0x00, vec![0xA1]),
+                (0x02, vec![0x04]),
+            ],
+        }];
+        let mixed_err = check_kr5_m3_restorable(
+            &mixed_legacy_m3,
+            &mixed_legacy_m3[0],
+            None,
+            1,
+            KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
+        )
+        .unwrap_err();
+        assert!(format!("{mixed_err:#}").contains("non-gamepad group type 0x02"));
+        let gamepad_only_m3 = vec![RemapSlotEntry {
+            src_kr: KR_KEY_M3,
+            groups: vec![(0x00, vec![0xA1, 0xA0])],
+        }];
+        assert!(check_kr5_m3_restorable(
+            &gamepad_only_m3,
+            &gamepad_only_m3[0],
+            None,
+            1,
+            KR_CAPS_REQUIRED_FOR_MACRO_WRITE,
+        )
+        .is_ok());
 
         // 12-key macro step -> MUST reject before write!
         let empty_m3 = vec![RemapSlotEntry {
