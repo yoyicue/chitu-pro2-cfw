@@ -147,9 +147,7 @@ static void apply_runtime_cfg(void)
 
     cfw_input_sync_hw_params();
 
-    uint8_t vib_master = (cfg->vib_left_pct >= cfg->vib_right_pct)
-                       ? cfg->vib_left_pct : cfg->vib_right_pct;
-    hw_haptics_set_master_level(vib_master);
+    hw_haptics_set_lr_level(cfg->vib_left_pct, cfg->vib_right_pct);
     hw_power_set_sleep_min(cfg->sleep_min);
     usb_xbox_gip_set_poll_rate_hz(cfg->poll_rate_hz);
     usb_xbox360_set_poll_rate_hz(cfg->poll_rate_hz);
@@ -1458,7 +1456,8 @@ static void cdc_cmd_dac(void)
     usb_cdc_puts("Audio DAC : init="); cdc_put_u32(h.initialized);
     usb_cdc_puts(" active="); cdc_put_u32(h.active);
     usb_cdc_puts(" src="); cdc_put_u32(h.source);
-    usb_cdc_puts(" lvl="); cdc_put_u32(h.master_level); usb_cdc_puts("%\r\n");
+    usb_cdc_puts(" lvlL="); cdc_put_u32(h.level_l);
+    usb_cdc_puts("% lvlR="); cdc_put_u32(h.level_r); usb_cdc_puts("%\r\n");
 
     usb_cdc_puts("Gain/Trim : gainL="); cdc_put_u32(h.gain_l);
     usb_cdc_puts(" gainR="); cdc_put_u32(h.gain_r);
@@ -1508,14 +1507,21 @@ static void cdc_cmd_rumble(const char *arg, uint32_t now_ms)
         return;
     }
     if (str_starts(arg, "lvl ")) {
-        uint32_t pct = parse_dec_u32(arg + 4);
-        if (pct > 100U) pct = 100U;
+        const char *lp = arg + 4;
+        uint32_t pct_l = parse_dec_u32_next(lp, &lp);
+        while (*lp == ' ' || *lp == '\t') {
+            lp++;
+        }
+        uint32_t pct_r = (*lp >= '0' && *lp <= '9') ? parse_dec_u32_next(lp, &lp) : pct_l;
+        if (pct_l > 100U) pct_l = 100U;
+        if (pct_r > 100U) pct_r = 100U;
         cfw_cfg_t *cfg = cfw_cfg_mut();
-        cfg->vib_left_pct  = (uint8_t)pct;
-        cfg->vib_right_pct = (uint8_t)pct;
+        cfg->vib_left_pct  = (uint8_t)pct_l;
+        cfg->vib_right_pct = (uint8_t)pct_r;
         cfw_cfg_mark_dirty(now_ms);
-        hw_haptics_set_master_level((uint8_t)pct);
-        usb_cdc_puts("Rumble master level = "); cdc_put_u32(pct); usb_cdc_puts("% (saved)\r\n");
+        hw_haptics_set_lr_level((uint8_t)pct_l, (uint8_t)pct_r);
+        usb_cdc_puts("Rumble level L="); cdc_put_u32(pct_l);
+        usb_cdc_puts("% R="); cdc_put_u32(pct_r); usb_cdc_puts("% (saved)\r\n");
         return;
     }
 
@@ -2064,9 +2070,9 @@ void cfw_main(void)
                     usb_switch1_set_colors(edr_col13);
                     cfw_cfg_mark_dirty(now);
                 }
-                uint8_t kr_lvl = 0U;
-                if (bt_ble_kr_consume_vib_level(&kr_lvl)) {
-                    hw_haptics_set_master_level(kr_lvl);
+                uint8_t kr_lvl_l = 0U, kr_lvl_r = 0U;
+                if (bt_ble_kr_consume_vib_levels(&kr_lvl_l, &kr_lvl_r)) {
+                    hw_haptics_set_lr_level(kr_lvl_l, kr_lvl_r);
                 }
                 uint8_t kl = 0U, kr = 0U;
                 uint32_t kdur = 0U;

@@ -33,6 +33,7 @@
 #include "cfw_ota.h"
 #include "bt_ble_kr.h"
 #include "hw_dock.h"
+#include "hw_haptics.h"
 #include "hw_imu.h"
 #include "hw_input.h"
 #include "hw_led.h"
@@ -44,6 +45,8 @@
 /* ---- Mock Hardware / SDK Primitives for Host Execution ---- */
 JL_PORT_FLASH_TypeDef g_mock_porta, g_mock_portb, g_mock_portc, g_mock_portd;
 JL_CLOCK_TypeDef      g_mock_clock;
+JL_AUDIO_TypeDef      g_mock_audio;
+JL_ANA_TypeDef        g_mock_ana;
 JL_USB_TypeDef        g_mock_usb, g_mock_usb_io;
 
 uint8_t p33_rx_1byte(uint16_t addr) { (void)addr; return 0x03U; }
@@ -52,7 +55,6 @@ void    p33_tx_1byte(uint16_t addr, uint8_t data) { (void)addr; (void)data; }
 #define MOCK_FLASH_SIZE 0x00100000U
 static uint8_t  g_mock_flash[MOCK_FLASH_SIZE];
 static uint32_t g_mock_ms = 1000U;
-static uint8_t  g_mock_master_vib = 66U;
 
 static void (*g_mock_millis_hook)(void);
 
@@ -71,7 +73,6 @@ void     br23_delay_us(uint32_t us) { (void)us; }
 void     br23_delay_ms(uint32_t ms) { g_mock_ms += ms; }
 void     local_irq_disable(void) {}
 void     local_irq_enable(void) {}
-void     hw_haptics_set_master_level(uint8_t pct) { g_mock_master_vib = pct; }
 
 uint16_t chip_crc16(const void *ptr, uint32_t len)
 {
@@ -2781,7 +2782,56 @@ static void test_review_regression_gates(void)
         assert(out_st.lx > 15500 && out_st.lx < 17200);
     }
 
-    printf("[PASS] Review Regression Gates (25/25: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle)\n");
+    /* 26. Independent L/R haptics gain from `0x35` reaches DAC_VL0 left/right channels separately */
+    {
+        cfw_cfg_reset_defaults(1);
+        hw_haptics_init(0, 0);
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* Left=0%, Right=100% -> DAC_VL0 MUST mute Left (0) while keeping Right at 13107 */
+        uint8_t set_0_100[5] = { 0x05U, 0x35U, 0U, 100U, 0xF1U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_0_100, sizeof(set_0_100));
+        uint8_t vl = 99U, vr = 99U;
+        assert(bt_ble_kr_consume_vib_levels(&vl, &vr) == 1 && vl == 0U && vr == 100U);
+        assert(cfw_cfg_get()->vib_left_pct == 0U && cfw_cfg_get()->vib_right_pct == 100U);
+        hw_haptics_set_lr_level(vl, vr);
+        hw_haptics_info_t hi;
+        hw_haptics_get_info(&hi);
+        assert(hi.level_l == 0U && hi.level_r == 100U);
+        assert(hi.gain_l == 0U && hi.gain_r == 13107U);
+        assert(JL_AUDIO->DAC_VL0 == (((uint32_t)13107U << 16) | 0U));
+
+        /* Left=100%, Right=0% -> DAC_VL0 MUST set Left=13107 and Right=0 */
+        uint8_t set_100_0[5] = { 0x05U, 0x35U, 100U, 0U, 0xF2U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_100_0, sizeof(set_100_0));
+        assert(bt_ble_kr_consume_vib_levels(&vl, &vr) == 1 && vl == 100U && vr == 0U);
+        hw_haptics_set_lr_level(vl, vr);
+        hw_haptics_get_info(&hi);
+        assert(hi.level_l == 100U && hi.level_r == 0U);
+        assert(hi.gain_l == 13107U && hi.gain_r == 0U);
+        assert(JL_AUDIO->DAC_VL0 == 13107U);
+
+        /* Asymmetric intermediate values (50%, 25%) apply distinct non-zero DAC gains <= 13107 */
+        uint8_t set_50_25[5] = { 0x05U, 0x35U, 50U, 25U, 0xF3U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_50_25, sizeof(set_50_25));
+        assert(bt_ble_kr_consume_vib_levels(&vl, &vr) == 1 && vl == 50U && vr == 25U);
+        hw_haptics_set_lr_level(vl, vr);
+        hw_haptics_get_info(&hi);
+        assert(hi.gain_l > hi.gain_r && hi.gain_r > 0U && hi.gain_l <= 13107U);
+        assert(JL_AUDIO->DAC_VL0 == (((uint32_t)hi.gain_r << 16) | (uint32_t)hi.gain_l));
+
+        /* Legacy 4-byte `0x35` tier (2 -> 50%) sets both channels equally */
+        uint8_t set_legacy[4] = { 0x04U, 0x35U, 2U, 0xF4U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_legacy, sizeof(set_legacy));
+        assert(bt_ble_kr_consume_vib_levels(&vl, &vr) == 1 && vl == 50U && vr == 50U);
+        hw_haptics_set_lr_level(vl, vr);
+        hw_haptics_get_info(&hi);
+        assert(hi.gain_l == hi.gain_r && hi.gain_l > 0U && hi.gain_l < 13107U);
+    }
+
+    printf("[PASS] Review Regression Gates (26/26: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain)\n");
 }
 
 int main(int argc, char **argv)

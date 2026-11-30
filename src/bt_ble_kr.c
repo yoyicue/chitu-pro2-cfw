@@ -199,7 +199,8 @@ static uint32_t          g_usb_last_test_ms;
 static volatile uint8_t  g_sleep_min_dirty;
 static volatile uint8_t  g_poll_rate_dirty;
 static volatile uint8_t  g_vib_lvl_dirty;
-static volatile uint8_t  g_vib_lvl_pct;
+static volatile uint8_t  g_vib_lvl_l;
+static volatile uint8_t  g_vib_lvl_r;
 static volatile uint8_t  g_vib_test_dirty;
 static volatile uint8_t  g_vib_test_l;
 static volatile uint8_t  g_vib_test_r;
@@ -1345,12 +1346,12 @@ static void kr_process_packet_dst_inner(const uint8_t *buf, uint16_t len, kr_tx_
         }
         if (vl > 100U) vl = 100U;
         if (vr > 100U) vr = 100U;
-        uint8_t master = (vl >= vr) ? vl : vr;
         cfg->vib_left_pct  = vl;
         cfg->vib_right_pct = vr;
         cfw_cfg_mark_dirty(now);
         local_irq_disable();
-        g_vib_lvl_pct   = master;
+        g_vib_lvl_l     = vl;
+        g_vib_lvl_r     = vr;
         g_vib_lvl_dirty = 1U;
         local_irq_enable();
         kr_send_ack4(dst, 0x35U, 0x00U, sn);
@@ -2712,15 +2713,28 @@ int bt_ble_kr_consume_poll_rate(uint16_t *hz_out)
     return 1;
 }
 
-int bt_ble_kr_consume_vib_level(uint8_t *level_pct)
+int bt_ble_kr_consume_vib_levels(uint8_t *left_pct, uint8_t *right_pct)
 {
     if (!g_vib_lvl_dirty) {
         return 0;
     }
     local_irq_disable();
-    if (level_pct != NULL) *level_pct = g_vib_lvl_pct;
+    if (left_pct  != NULL) *left_pct  = g_vib_lvl_l;
+    if (right_pct != NULL) *right_pct = g_vib_lvl_r;
     g_vib_lvl_dirty = 0U;
     local_irq_enable();
+    return 1;
+}
+
+int bt_ble_kr_consume_vib_level(uint8_t *level_pct)
+{
+    uint8_t vl = 0U, vr = 0U;
+    if (!bt_ble_kr_consume_vib_levels(&vl, &vr)) {
+        return 0;
+    }
+    if (level_pct != NULL) {
+        *level_pct = (vl >= vr) ? vl : vr;
+    }
     return 1;
 }
 

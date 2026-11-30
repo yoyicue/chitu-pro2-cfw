@@ -17,7 +17,9 @@ typedef struct {
     uint8_t  initialized;
     uint8_t  active;
     uint8_t  source;          /* 0=idle, 1=switch_hd, 2=xbox_erm, 3=test_tone */
-    uint8_t  master_level;    /* 0..100 user scaling (default 100 in HD, 75 in ERM) */
+    uint8_t  master_level;    /* 0..100 max(level_l, level_r) summary */
+    uint8_t  level_l;         /* 0..100 left motor user scaling */
+    uint8_t  level_r;         /* 0..100 right motor user scaling */
     uint16_t gain_l;          /* Current DAC_VL0 left  (<= HD_MOTOR_MAX_GAIN = 13107) */
     uint16_t gain_r;          /* Current DAC_VL0 right (<= HD_MOTOR_MAX_GAIN = 13107) */
     int16_t  trim_l;
@@ -61,7 +63,10 @@ void hw_haptics_shutdown(void);
 /* Returns 1 if either LRA motor is currently oscillating (suppresses VBAT sag misreads) */
 uint8_t hw_haptics_is_active(void);
 
-/* Set user master intensity percentage (0..100; 100 maps to hard ceiling 13107 = 80%) */
+/* Set independent left/right intensity percentages (0..100; 100 maps to hard ceiling 13107 = 80%) */
+void hw_haptics_set_lr_level(uint8_t left_pct, uint8_t right_pct);
+
+/* Set user master intensity percentage on both motors (0..100; 100 maps to hard ceiling 13107 = 80%) */
 void hw_haptics_set_master_level(uint8_t level_pct);
 
 /* Feed native Nintendo Switch 8-byte HD Rumble packet (4B Left + 4B Right) */

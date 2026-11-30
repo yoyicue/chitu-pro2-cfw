@@ -84,6 +84,7 @@ void bt_ble_kr_tick(const gp_state_t *out_st, const gp_state_t *raw_st, uint32_t
 int  bt_ble_kr_consume_sleep_min(uint8_t *mins_out);
 int  bt_ble_kr_consume_poll_rate(uint16_t *hz_out);
 int  bt_ble_kr_consume_vib_level(uint8_t *level_pct);
+int  bt_ble_kr_consume_vib_levels(uint8_t *left_pct, uint8_t *right_pct);
 int  bt_ble_kr_consume_vib_test(uint8_t *left, uint8_t *right, uint32_t *dur_ms);
 int  bt_ble_kr_consume_logo_effect(uint8_t *open, uint8_t *bright, uint8_t *speed,
                                    uint8_t *mode, uint8_t *r, uint8_t *g, uint8_t *b);

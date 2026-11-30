@@ -77,7 +77,8 @@ static motor_ch_t g_ch[2]; /* [0] = Left (DACL), [1] = Right (DACR) */
 
 static uint8_t  g_inited;
 static uint8_t  g_source;         /* 0=idle, 1=switch_hd, 2=xbox_erm, 3=test_tone */
-static uint8_t  g_master_level = 100U;
+static uint8_t  g_level_l = 100U;
+static uint8_t  g_level_r = 100U;
 static uint16_t g_gain_l;
 static uint16_t g_gain_r;
 static int16_t  g_trim_l;
@@ -126,6 +127,18 @@ static uint16_t clamp_hw_gain(uint32_t gain)
         return (uint16_t)HD_MOTOR_MAX_GAIN;
     }
     return (uint16_t)gain;
+}
+
+static uint16_t pct_to_hw_gain(uint8_t pct)
+{
+    if (pct == 0U) {
+        return 0U;
+    }
+    if (pct > 100U) {
+        pct = 100U;
+    }
+    /* Linear floor-lifted scaling: 0 -> 0; 1..100 -> 1638..13107 (80% hard cap) */
+    return clamp_hw_gain(((uint32_t)pct * 11469U) / 100U + 1638U);
 }
 
 static void apply_hw_gain(uint16_t gl, uint16_t gr)
@@ -295,7 +308,8 @@ void hw_haptics_init(int16_t trim_l, int16_t trim_r)
 {
     g_inited         = 0U;
     g_source         = 0U;
-    g_master_level   = 100U;
+    g_level_l        = 100U;
+    g_level_r        = 100U;
     g_trim_l         = trim_l;
     g_trim_r         = trim_r;
     g_has_expire     = 0U;
@@ -427,21 +441,25 @@ void hw_haptics_stop(void)
     g_ch[1].tgt_amp_hi = 0U;
 }
 
-void hw_haptics_set_master_level(uint8_t level_pct)
+void hw_haptics_set_lr_level(uint8_t left_pct, uint8_t right_pct)
 {
-    if (level_pct > 100U) {
-        level_pct = 100U;
+    if (left_pct > 100U) {
+        left_pct = 100U;
     }
-    g_master_level = level_pct;
+    if (right_pct > 100U) {
+        right_pct = 100U;
+    }
+    g_level_l = left_pct;
+    g_level_r = right_pct;
     if (!g_inited) {
         return;
     }
-    uint32_t g = 0U;
-    if (level_pct > 0U) {
-        /* Linear floor-lifted scaling: 0 -> 0; 1..100 -> 1638..13107 (80% hard cap) */
-        g = ((uint32_t)level_pct * 11469U) / 100U + 1638U;
-    }
-    apply_hw_gain((uint16_t)g, (uint16_t)g);
+    apply_hw_gain(pct_to_hw_gain(left_pct), pct_to_hw_gain(right_pct));
+}
+
+void hw_haptics_set_master_level(uint8_t level_pct)
+{
+    hw_haptics_set_lr_level(level_pct, level_pct);
 }
 
 void hw_haptics_set_switch_raw(const uint8_t rumble8[8], uint32_t now_ms)
@@ -616,7 +634,11 @@ void hw_haptics_tick(uint32_t now_ms)
         }
     }
 
+#if !defined(__MOCK_ASM_BR23_H__)
     __asm__ volatile("csync" ::: "memory");
+#else
+    __asm__ volatile("" ::: "memory");
+#endif
     JL_AUDIO->DAC_SWN = to_write;
     g_frames_written += to_write;
 }
@@ -656,7 +678,9 @@ void hw_haptics_get_info(hw_haptics_info_t *out)
     out->initialized    = g_inited;
     out->active         = hw_haptics_is_active();
     out->source         = g_source;
-    out->master_level   = g_master_level;
+    out->master_level   = (g_level_l >= g_level_r) ? g_level_l : g_level_r;
+    out->level_l        = g_level_l;
+    out->level_r        = g_level_r;
     out->gain_l         = g_gain_l;
     out->gain_r         = g_gain_r;
     out->trim_l         = g_trim_l;
