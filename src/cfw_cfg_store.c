@@ -109,7 +109,11 @@ static void populate_defaults(cfw_cfg_t *c, int keep_cal)
     uint8_t        saved_stick_valid = c->stick_cal_valid;
     int16_t        saved_imu_off[6];
     hw_stick_cal_t saved_stick_cal   = c->stick_cal;
+    uint8_t        saved_spi_stick[22];
+    uint8_t        saved_spi_imu[26];
     memcpy(saved_imu_off, c->imu_off, sizeof(saved_imu_off));
+    memcpy(saved_spi_stick, c->spi_stick_user, sizeof(saved_spi_stick));
+    memcpy(saved_spi_imu, c->spi_imu_user, sizeof(saved_spi_imu));
 
     memset(c, 0, sizeof(*c));
 
@@ -118,11 +122,15 @@ static void populate_defaults(cfw_cfg_t *c, int keep_cal)
         c->stick_cal_valid = saved_stick_valid;
         memcpy(c->imu_off, saved_imu_off, sizeof(saved_imu_off));
         c->stick_cal       = saved_stick_cal;
+        memcpy(c->spi_stick_user, saved_spi_stick, sizeof(saved_spi_stick));
+        memcpy(c->spi_imu_user, saved_spi_imu, sizeof(saved_spi_imu));
     } else {
         c->stick_cal.lx = (hw_axis_cal_t){ 750U, 2048U, 3250U };
         c->stick_cal.ly = (hw_axis_cal_t){ 750U, 2048U, 3250U };
         c->stick_cal.rx = (hw_axis_cal_t){ 750U, 2048U, 3250U };
         c->stick_cal.ry = (hw_axis_cal_t){ 750U, 2048U, 3250U };
+        memset(c->spi_stick_user, 0xFF, sizeof(c->spi_stick_user));
+        memset(c->spi_imu_user, 0xFF, sizeof(c->spi_imu_user));
     }
 
     /* System, Power & Rumble defaults (aligned with stock 0.22 / CHITU2HDDefConfig) */

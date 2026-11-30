@@ -155,6 +155,8 @@ static void apply_runtime_cfg(void)
 
     usb_switch1_set_colors(cfg->spi_colors);
     bt_edr_switch1_set_colors(cfg->spi_colors);
+    usb_switch1_set_user_cal(cfg->spi_stick_user, cfg->spi_imu_user);
+    bt_edr_switch1_set_user_cal(cfg->spi_stick_user, cfg->spi_imu_user);
 
     if (cfg->logo.custom_active) {
         uint8_t cidx = (cfg->logo.color_idx < CFW_LOGO_COLOR_SLOTS) ? cfg->logo.color_idx : 0U;
@@ -2068,6 +2070,14 @@ void cfw_main(void)
                     bt_edr_switch1_set_colors(col13);
                     cfw_cfg_mark_dirty(now);
                 }
+                uint8_t u_stk22[22], u_imu26[26];
+                if (usb_switch1_consume_user_cal(u_stk22, u_imu26)) {
+                    cfw_cfg_t *c = cfw_cfg_mut();
+                    memcpy(c->spi_stick_user, u_stk22, 22U);
+                    memcpy(c->spi_imu_user,   u_imu26, 26U);
+                    bt_edr_switch1_set_user_cal(u_stk22, u_imu26);
+                    cfw_cfg_mark_dirty(now);
+                }
             }
 
             /* Consume wireless rumble, Switch SPI color writes, & Mobapad kr config updates */
@@ -2092,6 +2102,14 @@ void cfw_main(void)
                 if (bt_edr_switch1_consume_colors(edr_col13)) {
                     memcpy(cfw_cfg_mut()->spi_colors, edr_col13, 13U);
                     usb_switch1_set_colors(edr_col13);
+                    cfw_cfg_mark_dirty(now);
+                }
+                uint8_t e_stk22[22], e_imu26[26];
+                if (bt_edr_switch1_consume_user_cal(e_stk22, e_imu26)) {
+                    cfw_cfg_t *c = cfw_cfg_mut();
+                    memcpy(c->spi_stick_user, e_stk22, 22U);
+                    memcpy(c->spi_imu_user,   e_imu26, 26U);
+                    usb_switch1_set_user_cal(e_stk22, e_imu26);
                     cfw_cfg_mark_dirty(now);
                 }
                 uint8_t kr_lvl_l = 0U, kr_lvl_r = 0U;

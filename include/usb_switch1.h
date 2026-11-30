@@ -35,5 +35,7 @@ int     usb_switch1_consume_dock_mac(uint8_t mac_out[6]);
 
 void    usb_switch1_set_colors(const uint8_t colors13[13]);
 int     usb_switch1_consume_colors(uint8_t out13[13]);
+void    usb_switch1_set_user_cal(const uint8_t stick22[22], const uint8_t imu26[26]);
+int     usb_switch1_consume_user_cal(uint8_t stick22_out[22], uint8_t imu26_out[26]);
 
 #endif /* __USB_SWITCH1_H__ */

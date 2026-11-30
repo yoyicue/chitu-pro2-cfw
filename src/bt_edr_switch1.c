@@ -194,6 +194,9 @@ static bt_edr_switch1_stats_t g_edr_st;
 static gp_state_t             g_last_gp;
 static uint8_t                g_saved_spi_colors[13];
 static uint8_t                g_saved_spi_colors_valid;
+static uint8_t                g_saved_spi_stick_user[22];
+static uint8_t                g_saved_spi_imu_user[26];
+static uint8_t                g_saved_spi_user_cal_valid;
 
 #if !CF_XBOX_BT_BLE
 /* Xbox Classic BT (045E:02E0) runtime state */
@@ -720,6 +723,9 @@ void bt_edr_switch1_init(const uint8_t *factory_mac_le)
     if (g_saved_spi_colors_valid) {
         switch1_proto_set_colors(&g_sw_edr, g_saved_spi_colors);
     }
+    if (g_saved_spi_user_cal_valid) {
+        switch1_proto_set_user_cal(&g_sw_edr, g_saved_spi_stick_user, g_saved_spi_imu_user);
+    }
     if (factory_mac_le != NULL) {
         switch1_proto_set_mac(&g_sw_edr, factory_mac_le);
     }
@@ -1155,6 +1161,27 @@ void bt_edr_switch1_set_colors(const uint8_t colors13[13])
 int bt_edr_switch1_consume_colors(uint8_t out13[13])
 {
     return switch1_proto_consume_colors(&g_sw_edr, out13);
+}
+
+void bt_edr_switch1_set_user_cal(const uint8_t stick22[22], const uint8_t imu26[26])
+{
+    if (stick22 != NULL) {
+        memcpy(g_saved_spi_stick_user, stick22, sizeof(g_saved_spi_stick_user));
+    } else {
+        memset(g_saved_spi_stick_user, 0xFF, sizeof(g_saved_spi_stick_user));
+    }
+    if (imu26 != NULL) {
+        memcpy(g_saved_spi_imu_user, imu26, sizeof(g_saved_spi_imu_user));
+    } else {
+        memset(g_saved_spi_imu_user, 0xFF, sizeof(g_saved_spi_imu_user));
+    }
+    g_saved_spi_user_cal_valid = 1U;
+    switch1_proto_set_user_cal(&g_sw_edr, g_saved_spi_stick_user, g_saved_spi_imu_user);
+}
+
+int bt_edr_switch1_consume_user_cal(uint8_t stick22_out[22], uint8_t imu26_out[26])
+{
+    return switch1_proto_consume_user_cal(&g_sw_edr, stick22_out, imu26_out);
 }
 
 void bt_edr_switch1_get_stats(bt_edr_switch1_stats_t *out)

@@ -34,9 +34,11 @@ typedef enum {
 typedef struct {
     uint8_t          mac_le[6];       /* Switch identity MAC (LE, byte[3]=0x58) */
     uint8_t          spi_colors[13];  /* Virtual SPI 0x6050..0x605C (writable via Subcmd 0x11) */
-    uint8_t          spi_imu_user[26];/* Virtual SPI 0x8026..0x803F Switch System Settings IMU cal */
-    uint8_t          spi_imu_inited;
+    uint8_t          spi_stick_user[22]; /* Virtual SPI 0x8010..0x8025 User Stick cal */
+    uint8_t          spi_imu_user[26];/* Virtual SPI 0x8026..0x803F User IMU cal */
+    uint8_t          spi_user_cal_inited;
     volatile uint8_t colors_dirty;
+    volatile uint8_t user_cal_dirty;
     uint8_t          dock_host_mac[6];/* Switch host MAC captured via Subcmd 0x01 */
     volatile uint8_t dock_host_valid;
     volatile uint8_t hci_state_req;   /* Pending Subcmd 0x06 request (0xFF = none) */
@@ -104,5 +106,8 @@ int  switch1_proto_consume_dock_mac(switch1_proto_t *ctx, uint8_t mac_out[6]);
 
 void switch1_proto_set_colors(switch1_proto_t *ctx, const uint8_t colors13[13]);
 int  switch1_proto_consume_colors(switch1_proto_t *ctx, uint8_t out13[13]);
+
+void switch1_proto_set_user_cal(switch1_proto_t *ctx, const uint8_t stick22[22], const uint8_t imu26[26]);
+int  switch1_proto_consume_user_cal(switch1_proto_t *ctx, uint8_t stick22_out[22], uint8_t imu26_out[26]);
 
 #endif /* __SWITCH1_PROTO_H__ */

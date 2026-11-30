@@ -404,3 +404,13 @@ int usb_switch1_consume_colors(uint8_t out13[13])
 {
     return switch1_proto_consume_colors(&g_sw_usb, out13);
 }
+
+void usb_switch1_set_user_cal(const uint8_t stick22[22], const uint8_t imu26[26])
+{
+    switch1_proto_set_user_cal(&g_sw_usb, stick22, imu26);
+}
+
+int usb_switch1_consume_user_cal(uint8_t stick22_out[22], uint8_t imu26_out[26])
+{
+    return switch1_proto_consume_user_cal(&g_sw_usb, stick22_out, imu26_out);
+}

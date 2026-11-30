@@ -69,10 +69,11 @@ static const uint8_t g_spi_6020[24] = {
     0x3B, 0x34, 0x3B, 0x34, 0x3B, 0x34
 };
 
-static const uint8_t g_spi_603d[25] = {
+/* Factory stick calibration 0x603D..0x604E (18B) + pad 0x604F (1B); 0x6050..0x605C comes live from ctx->spi_colors */
+static const uint8_t g_spi_603d[19] = {
     0xFF, 0xF7, 0x7F,  0x00, 0x08, 0x80,  0xFF, 0xF7, 0x7F,
     0x00, 0x08, 0x80,  0xFF, 0xF7, 0x7F,  0xFF, 0xF7, 0x7F,
-    0xFF, 0x32, 0x32, 0x32, 0xFF, 0xFF, 0xFF
+    0xFF
 };
 
 static const uint8_t g_spi_6050[13] = {
@@ -83,19 +84,6 @@ static const uint8_t g_spi_6080[24] = {
     0x50, 0xFD, 0x00, 0x00, 0xC6, 0x0F, 0x0F, 0x30,
     0x61, 0x96, 0x30, 0xF3, 0xD4, 0x14, 0x54, 0x41,
     0x15, 0x54, 0xC7, 0x79, 0x9C, 0x33, 0x36, 0x63
-};
-
-static const uint8_t g_spi_8010[22] = {
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-
-static const uint8_t g_spi_8026_default[26] = {
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF
 };
 
 static const uint8_t g_spi_6098[18] = {
@@ -237,6 +225,32 @@ static void fill_imu_block(const switch1_proto_t *ctx, const gp_state_t *st, uin
     }
 }
 
+static uint8_t spi_read_byte(const switch1_proto_t *ctx, uint32_t a)
+{
+    if (a >= 0x6020U && a < 0x6020U + sizeof(g_spi_6020)) {
+        return g_spi_6020[a - 0x6020U];
+    }
+    if (a >= 0x603DU && a < 0x603DU + sizeof(g_spi_603d)) {
+        return g_spi_603d[a - 0x603DU];
+    }
+    if (a >= 0x6050U && a < 0x6050U + sizeof(g_spi_6050)) {
+        return (ctx != NULL) ? ctx->spi_colors[a - 0x6050U] : g_spi_6050[a - 0x6050U];
+    }
+    if (a >= 0x6080U && a < 0x6080U + sizeof(g_spi_6080)) {
+        return g_spi_6080[a - 0x6080U];
+    }
+    if (a >= 0x6098U && a < 0x6098U + sizeof(g_spi_6098)) {
+        return g_spi_6098[a - 0x6098U];
+    }
+    if (a >= 0x8010U && a < 0x8010U + 22U) {
+        return (ctx != NULL && ctx->spi_user_cal_inited) ? ctx->spi_stick_user[a - 0x8010U] : 0xFFU;
+    }
+    if (a >= 0x8026U && a < 0x8026U + 26U) {
+        return (ctx != NULL && ctx->spi_user_cal_inited) ? ctx->spi_imu_user[a - 0x8026U] : 0xFFU;
+    }
+    return 0xFFU;
+}
+
 static void handle_spi_read(const switch1_proto_t *ctx, uint8_t *rep, uint32_t addr, uint8_t req_len)
 {
     uint8_t len = (req_len > 29U) ? 29U : req_len;
@@ -249,36 +263,7 @@ static void handle_spi_read(const switch1_proto_t *ctx, uint8_t *rep, uint32_t a
     rep[19] = len;
 
     for (uint8_t i = 0U; i < len; i++) {
-        rep[20U + i] = 0xFFU;
-    }
-
-    const uint8_t *src = NULL;
-    uint32_t src_base = 0U;
-    uint32_t src_len  = 0U;
-
-    if (addr >= 0x6020U && addr < 0x6020U + sizeof(g_spi_6020)) {
-        src = g_spi_6020; src_base = 0x6020U; src_len = sizeof(g_spi_6020);
-    } else if (addr >= 0x603DU && addr < 0x603DU + sizeof(g_spi_603d)) {
-        src = g_spi_603d; src_base = 0x603DU; src_len = sizeof(g_spi_603d);
-    } else if (addr >= 0x6050U && addr < 0x6050U + sizeof(g_spi_6050)) {
-        src = (ctx != NULL) ? ctx->spi_colors : g_spi_6050;
-        src_base = 0x6050U; src_len = sizeof(g_spi_6050);
-    } else if (addr >= 0x6080U && addr < 0x6080U + sizeof(g_spi_6080)) {
-        src = g_spi_6080; src_base = 0x6080U; src_len = sizeof(g_spi_6080);
-    } else if (addr >= 0x6098U && addr < 0x6098U + sizeof(g_spi_6098)) {
-        src = g_spi_6098; src_base = 0x6098U; src_len = sizeof(g_spi_6098);
-    } else if (addr >= 0x8010U && addr < 0x8010U + sizeof(g_spi_8010)) {
-        src = g_spi_8010; src_base = 0x8010U; src_len = sizeof(g_spi_8010);
-    } else if (addr >= 0x8026U && addr < 0x8026U + sizeof(g_spi_8026_default)) {
-        src = (ctx != NULL && ctx->spi_imu_inited) ? ctx->spi_imu_user : g_spi_8026_default;
-        src_base = 0x8026U; src_len = sizeof(g_spi_8026_default);
-    }
-
-    if (src != NULL) {
-        uint32_t off = addr - src_base;
-        for (uint8_t i = 0U; i < len && (off + i) < src_len; i++) {
-            rep[20U + i] = src[off + i];
-        }
+        rep[20U + i] = spi_read_byte(ctx, addr + i);
     }
 }
 
@@ -312,9 +297,10 @@ void switch1_proto_init(switch1_proto_t *ctx, uint8_t is_usb)
     ctx->last_nfc_poll_ms    = 0U;
     memset(ctx->nfc_uid, 0, sizeof(ctx->nfc_uid));
 
-    if (!ctx->spi_imu_inited) {
-        memcpy(ctx->spi_imu_user, g_spi_8026_default, sizeof(g_spi_8026_default));
-        ctx->spi_imu_inited = 1U;
+    if (!ctx->spi_user_cal_inited) {
+        memset(ctx->spi_stick_user, 0xFF, sizeof(ctx->spi_stick_user));
+        memset(ctx->spi_imu_user,   0xFF, sizeof(ctx->spi_imu_user));
+        ctx->spi_user_cal_inited = 1U;
     }
 
     if (ctx->spi_colors[0] == 0U && ctx->spi_colors[3] == 0U && ctx->spi_colors[12] == 0U) {
@@ -839,31 +825,50 @@ int switch1_proto_handle_output(switch1_proto_t *ctx, const gp_state_t *st,
                           | ((uint32_t)data[13] << 16)
                           | ((uint32_t)data[14] << 24);
             uint8_t wlen = data[15];
-            if (addr >= 0x6050U && addr < 0x6050U + sizeof(ctx->spi_colors)) {
-                uint32_t off = addr - 0x6050U;
+            local_irq_disable();
+            if (!ctx->spi_user_cal_inited) {
+                memset(ctx->spi_stick_user, 0xFF, sizeof(ctx->spi_stick_user));
+                memset(ctx->spi_imu_user,   0xFF, sizeof(ctx->spi_imu_user));
+                ctx->spi_user_cal_inited = 1U;
+            }
+            for (uint8_t i = 0U; i < wlen && (uint16_t)(16U + i) < len; i++) {
+                uint32_t a = addr + i;
+                uint8_t  v = data[16U + i];
+                if (a >= 0x6050U && a < 0x6050U + sizeof(ctx->spi_colors)) {
+                    ctx->spi_colors[a - 0x6050U] = v;
+                    ctx->colors_dirty = 1U;
+                } else if (a >= 0x8010U && a < 0x8010U + sizeof(ctx->spi_stick_user)) {
+                    ctx->spi_stick_user[a - 0x8010U] = v;
+                    ctx->user_cal_dirty = 1U;
+                } else if (a >= 0x8026U && a < 0x8026U + sizeof(ctx->spi_imu_user)) {
+                    ctx->spi_imu_user[a - 0x8026U] = v;
+                    ctx->user_cal_dirty = 1U;
+                }
+            }
+            local_irq_enable();
+        }
+        reply_out[13] = 0x80U;
+        reply_out[14] = 0x11U;
+        reply_out[15] = 0x00U;
+        break;
+
+    case 0x12U: /* SPI Sector Erase (4 KB user calibration sector @ 0x8000) */
+        if (len >= 15U) {
+            uint32_t addr = (uint32_t)data[11]
+                          | ((uint32_t)data[12] << 8)
+                          | ((uint32_t)data[13] << 16)
+                          | ((uint32_t)data[14] << 24);
+            if ((addr & 0xFFFFF000U) == 0x8000U) {
                 local_irq_disable();
-                for (uint8_t i = 0U; i < wlen && (off + i) < sizeof(ctx->spi_colors)
-                     && (uint16_t)(16U + i) < len; i++) {
-                    ctx->spi_colors[off + i] = data[16U + i];
-                }
-                ctx->colors_dirty = 1U;
-                local_irq_enable();
-            } else if (addr >= 0x8026U && addr < 0x8026U + sizeof(ctx->spi_imu_user)) {
-                uint32_t off = addr - 0x8026U;
-                local_irq_disable();
-                if (!ctx->spi_imu_inited) {
-                    memcpy(ctx->spi_imu_user, g_spi_8026_default, sizeof(g_spi_8026_default));
-                    ctx->spi_imu_inited = 1U;
-                }
-                for (uint8_t i = 0U; i < wlen && (off + i) < sizeof(ctx->spi_imu_user)
-                     && (uint16_t)(16U + i) < len; i++) {
-                    ctx->spi_imu_user[off + i] = data[16U + i];
-                }
+                memset(ctx->spi_stick_user, 0xFF, sizeof(ctx->spi_stick_user));
+                memset(ctx->spi_imu_user,   0xFF, sizeof(ctx->spi_imu_user));
+                ctx->spi_user_cal_inited = 1U;
+                ctx->user_cal_dirty      = 1U;
                 local_irq_enable();
             }
         }
         reply_out[13] = 0x80U;
-        reply_out[14] = 0x11U;
+        reply_out[14] = 0x12U;
         reply_out[15] = 0x00U;
         break;
 
@@ -1047,6 +1052,44 @@ int switch1_proto_consume_colors(switch1_proto_t *ctx, uint8_t out13[13])
         }
     }
     ctx->colors_dirty = 0U;
+    local_irq_enable();
+    return 1;
+}
+
+void switch1_proto_set_user_cal(switch1_proto_t *ctx, const uint8_t stick22[22], const uint8_t imu26[26])
+{
+    if (ctx == NULL) {
+        return;
+    }
+    local_irq_disable();
+    if (stick22 != NULL) {
+        memcpy(ctx->spi_stick_user, stick22, sizeof(ctx->spi_stick_user));
+    } else {
+        memset(ctx->spi_stick_user, 0xFF, sizeof(ctx->spi_stick_user));
+    }
+    if (imu26 != NULL) {
+        memcpy(ctx->spi_imu_user, imu26, sizeof(ctx->spi_imu_user));
+    } else {
+        memset(ctx->spi_imu_user, 0xFF, sizeof(ctx->spi_imu_user));
+    }
+    ctx->spi_user_cal_inited = 1U;
+    ctx->user_cal_dirty      = 0U;
+    local_irq_enable();
+}
+
+int switch1_proto_consume_user_cal(switch1_proto_t *ctx, uint8_t stick22_out[22], uint8_t imu26_out[26])
+{
+    if (ctx == NULL || !ctx->user_cal_dirty) {
+        return 0;
+    }
+    local_irq_disable();
+    if (stick22_out != NULL) {
+        memcpy(stick22_out, ctx->spi_stick_user, sizeof(ctx->spi_stick_user));
+    }
+    if (imu26_out != NULL) {
+        memcpy(imu26_out, ctx->spi_imu_user, sizeof(ctx->spi_imu_user));
+    }
+    ctx->user_cal_dirty = 0U;
     local_irq_enable();
     return 1;
 }

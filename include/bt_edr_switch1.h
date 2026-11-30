@@ -112,6 +112,8 @@ uint8_t bt_edr_switch1_get_led_mask(void);
 uint8_t bt_edr_switch1_get_home_led(void);
 void    bt_edr_switch1_set_colors(const uint8_t colors13[13]);
 int     bt_edr_switch1_consume_colors(uint8_t out13[13]);
+void    bt_edr_switch1_set_user_cal(const uint8_t stick22[22], const uint8_t imu26[26]);
+int     bt_edr_switch1_consume_user_cal(uint8_t stick22_out[22], uint8_t imu26_out[26]);
 void    bt_edr_switch1_get_stats(bt_edr_switch1_stats_t *out);
 
 typedef struct {

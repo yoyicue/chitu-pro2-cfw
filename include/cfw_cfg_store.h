@@ -238,6 +238,10 @@ typedef struct __attribute__((packed)) {
     cfw_remap_slot_t remap[CFW_REMAP_SLOTS];
     cfw_turbo_slot_t turbo[CFW_TURBO_SLOTS];
     cfw_macro_slot_t macro[CFW_MACRO_SLOTS];
+
+    /* 6. Switch Virtual SPI User Calibration (0x8010 Stick 22B + 0x8026 IMU 26B; 0xFF=unset) */
+    uint8_t          spi_stick_user[22];
+    uint8_t          spi_imu_user[26];
 } cfw_cfg_t;
 
 typedef struct {

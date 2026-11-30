@@ -274,7 +274,7 @@ static void assert_sacred_regions_untouched(uint8_t sentinel)
 
 static void test_m25_cfg_and_calibration(void)
 {
-    assert(sizeof(cfw_cfg_t) == 2647U);
+    assert(sizeof(cfw_cfg_t) == 2695U);
     memset(g_mock_flash, 0xA5, sizeof(g_mock_flash));
     assert(cfw_cfg_store_init() == 0);
     assert(cfw_cfg_get()->sleep_min == 10U);
@@ -290,7 +290,7 @@ static void test_m25_cfg_and_calibration(void)
     }
     cfw_cfg_stats_t cs;
     cfw_cfg_get_stats(&cs);
-    assert(cs.generation == 5U && cs.active_slot == 0U && cs.record_bytes == 2667U);
+    assert(cs.generation == 5U && cs.active_slot == 0U && cs.record_bytes == 2715U);
     assert_sacred_regions_untouched(0xA5U);
 
     /* Simulate power-fail tearing in Slot 0 (gen 5) -> must recover Slot 1 (gen 4)! */
@@ -4496,7 +4496,134 @@ static void test_review_regression_gates(void)
         cfw_input_engine_reset_state();
     }
 
-    printf("[PASS] Review Regression Gates (61/61: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo)\n");
+    /* 62. Frozen IMU stays latched across reinit until live change; Switch SPI 0x6050 colors & 0x8010/0x8026 user cal persist */
+    {
+        /* 62a. Frozen IMU latches across re-init so identical stale frames stay suppressed until data changes */
+        hw_imu_health_t h;
+        hw_imu_health_reset(&h);
+        const uint8_t frozen12[12] = {
+            0x00U, 0x01U, 0x00U, 0x02U, 0x10U, 0x00U,
+            0x01U, 0xF4U, 0x00U, 0x00U, 0x00U, 0x00U
+        };
+        for (uint32_t k = 0U; k + 1U < HW_IMU_FROZEN_LIMIT; k++) {
+            assert(hw_imu_health_feed(&h, frozen12) == HW_IMU_HEALTH_OK);
+        }
+        assert(hw_imu_health_feed(&h, frozen12) == HW_IMU_HEALTH_REINIT);
+        assert(h.frozen_latched == 1U);
+
+        /* Re-init preserves frozen_latched -> subsequent identical frames are suppressed as DEAD_SAMPLE */
+        hw_imu_health_on_reinit(&h);
+        assert(h.frozen_latched == 1U);
+        for (uint32_t k = 0U; k + 1U < HW_IMU_FROZEN_LIMIT; k++) {
+            assert(hw_imu_health_feed(&h, frozen12) == HW_IMU_HEALTH_DEAD_SAMPLE);
+        }
+        assert(hw_imu_health_feed(&h, frozen12) == HW_IMU_HEALTH_REINIT);
+
+        /* Once a genuinely changed non-dead frame arrives, frozen_latched clears immediately */
+        const uint8_t live12[12] = {
+            0x00U, 0x01U, 0x00U, 0x02U, 0x10U, 0x01U,
+            0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+        };
+        assert(hw_imu_health_feed(&h, live12) == HW_IMU_HEALTH_OK);
+        assert(h.frozen_latched == 0U);
+
+        /* 62b. Switch SPI 0x6050 custom color readback (never shadowed by 0x603D) & 0x8010/0x8026 persistence */
+        memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+        assert(cfw_cfg_store_init() == 0);
+        switch1_proto_t sw_usb, sw_bt;
+        memset(&sw_usb, 0, sizeof(sw_usb));
+        memset(&sw_bt,  0, sizeof(sw_bt));
+        switch1_proto_init(&sw_usb, 1U);
+        switch1_proto_set_colors(&sw_usb, cfw_cfg_get()->spi_colors);
+        switch1_proto_set_user_cal(&sw_usb, cfw_cfg_get()->spi_stick_user, cfw_cfg_get()->spi_imu_user);
+
+        gp_state_t gp = { 0 };
+        gp.dpad = 8U;
+        uint8_t cmd[64], rep[49];
+
+        /* Write body color #123456 to 0x6050 via Subcmd 0x11 */
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x11U;
+        cmd[11] = 0x50U; cmd[12] = 0x60U; cmd[15] = 3U;
+        cmd[16] = 0x12U; cmd[17] = 0x34U; cmd[18] = 0x56U;
+        assert(switch1_proto_handle_output(&sw_usb, &gp, cmd, 24U, rep, sizeof(rep)) == 1);
+        assert(rep[13] == 0x80U && rep[14] == 0x11U && rep[15] == 0x00U);
+
+        /* Read 0x6050 (13B) -> MUST return #123456 (NOT old #323232!) */
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x10U;
+        cmd[11] = 0x50U; cmd[12] = 0x60U; cmd[15] = 13U;
+        assert(switch1_proto_handle_output(&sw_usb, &gp, cmd, 20U, rep, sizeof(rep)) == 1);
+        assert(rep[20] == 0x12U && rep[21] == 0x34U && rep[22] == 0x56U);
+
+        /* Spanning read 0x603D (25B) -> bytes 19..21 MUST also reflect live #123456 */
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x10U;
+        cmd[11] = 0x3DU; cmd[12] = 0x60U; cmd[15] = 25U;
+        assert(switch1_proto_handle_output(&sw_usb, &gp, cmd, 20U, rep, sizeof(rep)) == 1);
+        assert(rep[20 + 19] == 0x12U && rep[20 + 20] == 0x34U && rep[20 + 21] == 0x56U);
+
+        /* Write Left (0x8010) & Right (0x801B) User Stick Cal + User IMU Cal (0x8026) */
+        const uint8_t l_cal[11] = { 0xB2U, 0xA1U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U, 0x99U };
+        const uint8_t r_cal[11] = { 0xB2U, 0xA1U, 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU, 0x12U, 0x34U, 0x56U, 0x78U };
+        const uint8_t i_cal[26] = {
+            0xB2U, 0xA1U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U,
+            0x09U, 0x0AU, 0x0BU, 0x0CU, 0x0DU, 0x0EU, 0x0FU, 0x10U, 0x11U, 0x12U,
+            0x13U, 0x14U, 0x15U, 0x16U, 0x17U, 0x18U
+        };
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x11U; cmd[11] = 0x10U; cmd[12] = 0x80U; cmd[15] = 11U;
+        memcpy(&cmd[16], l_cal, 11U);
+        assert(switch1_proto_handle_output(&sw_usb, &gp, cmd, 30U, rep, sizeof(rep)) == 1);
+
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x11U; cmd[11] = 0x1BU; cmd[12] = 0x80U; cmd[15] = 11U;
+        memcpy(&cmd[16], r_cal, 11U);
+        assert(switch1_proto_handle_output(&sw_usb, &gp, cmd, 30U, rep, sizeof(rep)) == 1);
+
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x11U; cmd[11] = 0x26U; cmd[12] = 0x80U; cmd[15] = 26U;
+        memcpy(&cmd[16], i_cal, 26U);
+        assert(switch1_proto_handle_output(&sw_usb, &gp, cmd, 48U, rep, sizeof(rep)) == 1);
+
+        /* Consume from USB, save to Flash, cold-reload cfw_cfg_store, push to BT context */
+        uint8_t col13[13], stk22[22], imu26[26];
+        assert(switch1_proto_consume_colors(&sw_usb, col13) == 1);
+        assert(switch1_proto_consume_user_cal(&sw_usb, stk22, imu26) == 1);
+        memcpy(cfw_cfg_mut()->spi_colors, col13, 13U);
+        memcpy(cfw_cfg_mut()->spi_stick_user, stk22, 22U);
+        memcpy(cfw_cfg_mut()->spi_imu_user, imu26, 26U);
+        assert(cfw_cfg_flush_now() == 0);
+        assert(cfw_cfg_store_init() == 0);
+
+        switch1_proto_init(&sw_bt, 0U);
+        switch1_proto_set_colors(&sw_bt, cfw_cfg_get()->spi_colors);
+        switch1_proto_set_user_cal(&sw_bt, cfw_cfg_get()->spi_stick_user, cfw_cfg_get()->spi_imu_user);
+
+        /* Verify BT readback after cold reload matches every written byte */
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x10U; cmd[11] = 0x10U; cmd[12] = 0x80U; cmd[15] = 22U;
+        assert(switch1_proto_handle_output(&sw_bt, &gp, cmd, 20U, rep, sizeof(rep)) == 1);
+        assert(memcmp(&rep[20], l_cal, 11U) == 0);
+        assert(memcmp(&rep[31], r_cal, 11U) == 0);
+
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x10U; cmd[11] = 0x26U; cmd[12] = 0x80U; cmd[15] = 26U;
+        assert(switch1_proto_handle_output(&sw_bt, &gp, cmd, 20U, rep, sizeof(rep)) == 1);
+        assert(memcmp(&rep[20], i_cal, 26U) == 0);
+
+        /* Subcmd 0x12 sector erase at 0x8000 resets 0x8010 & 0x8026 cleanly back to 0xFF */
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x12U; cmd[11] = 0x00U; cmd[12] = 0x80U;
+        assert(switch1_proto_handle_output(&sw_bt, &gp, cmd, 20U, rep, sizeof(rep)) == 1);
+        assert(rep[13] == 0x80U && rep[14] == 0x12U && rep[15] == 0x00U);
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x01U; cmd[10] = 0x10U; cmd[11] = 0x10U; cmd[12] = 0x80U; cmd[15] = 22U;
+        assert(switch1_proto_handle_output(&sw_bt, &gp, cmd, 20U, rep, sizeof(rep)) == 1);
+        assert(rep[20] == 0xFFU && rep[31] == 0xFFU);
+    }
+
+    printf("[PASS] Review Regression Gates (62/62: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026)\n");
 }
 
 int main(int argc, char **argv)

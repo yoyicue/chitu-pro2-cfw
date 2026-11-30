@@ -598,13 +598,16 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
 
     // SW4: Virtual SPI Flash reads
     rpt.run_check("SW4", "Subcmd 0x10 Virtual SPI Flash Reads", || {
-        let queries: [(u32, u8, &str); 4] = [
+        let queries: [(u32, u8, &str); 5] = [
             (0x6020, 24, "IMUCal"),
             (0x603D, 25, "StickCal"),
             (0x6050, 13, "Colors"),
+            (0x8010, 22, "UserStick"),
             (0x8026, 26, "UserIMU"),
         ];
-        let mut summaries = Vec::with_capacity(4);
+        let mut summaries = Vec::with_capacity(5);
+        let mut stick_cal_603d: Option<Vec<u8>> = None;
+        let mut colors_6050: Option<Vec<u8>> = None;
         for (addr, len, name) in queries {
             let mut args = [0u8; 5];
             args[0..4].copy_from_slice(&addr.to_le_bytes());
@@ -615,7 +618,20 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
                 !data.is_empty(),
                 "empty SPI payload for {name} @0x{addr:04X}"
             );
+            if addr == 0x603D {
+                stick_cal_603d = Some(data.to_vec());
+            } else if addr == 0x6050 {
+                colors_6050 = Some(data.to_vec());
+            }
             summaries.push(format!("{name}@0x{addr:04X}({len}B)"));
+        }
+        if let (Some(sc), Some(col)) = (stick_cal_603d.as_ref(), colors_6050.as_ref()) {
+            ensure!(
+                sc.len() >= 25 && col.len() >= 6 && sc[19..25] == col[0..6],
+                "SPI 0x603D[19..25] ({:02X?}) does not match live 0x6050[0..6] ({:02X?})",
+                &sc[19..sc.len().min(25)],
+                &col[..col.len().min(6)]
+            );
         }
         Ok(summaries.join(", "))
     });
