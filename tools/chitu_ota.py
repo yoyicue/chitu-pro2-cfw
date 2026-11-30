@@ -343,11 +343,82 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
     return 1
 
 
+UBOOT_USB_VID = 0x4C4A
+UBOOT_USB_PID = 0x2342
+
+
 def parse_ble_uboot_ack(pkt: bytes) -> int | None:
     """Return status byte from a 0x53/10 FF02 UBOOT ACK packet, or None if unrelated."""
     if len(pkt) >= 5 and pkt[1] == 0x53 and pkt[2] == 0x10:
         return pkt[4]
     return None
+
+
+def count_usb_br23_uboot(sys_usb_root: str = "/sys/bus/usb/devices") -> int:
+    """Count connected JieLi BR23 UBOOT USB devices (4C4A:2342) without throwing."""
+    # 1. Linux sysfs (zero dependencies)
+    if os.path.isdir(sys_usb_root):
+        found = 0
+        try:
+            for entry in os.listdir(sys_usb_root):
+                vpath = os.path.join(sys_usb_root, entry, "idVendor")
+                ppath = os.path.join(sys_usb_root, entry, "idProduct")
+                if not (os.path.isfile(vpath) and os.path.isfile(ppath)):
+                    continue
+                try:
+                    vid = int(open(vpath, "r", encoding="utf-8").read().strip(), 16)
+                    pid = int(open(ppath, "r", encoding="utf-8").read().strip(), 16)
+                    if vid == UBOOT_USB_VID and pid == UBOOT_USB_PID:
+                        found += 1
+                except Exception:
+                    continue
+            return found
+        except Exception:
+            pass
+
+    # 2. PyUSB if installed (cross-platform: macOS / Linux / Windows)
+    try:
+        import usb.core  # type: ignore
+
+        devs = list(usb.core.find(find_all=True, idVendor=UBOOT_USB_VID, idProduct=UBOOT_USB_PID) or [])
+        return len(devs)
+    except Exception:
+        pass
+
+    # 3. macOS IOKit fallback via ioreg (zero third-party dependencies)
+    if sys.platform == "darwin":
+        try:
+            import re
+            import subprocess
+
+            out = subprocess.check_output(
+                ["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            )
+            blocks = out.split("+-o ")
+            found = 0
+            for blk in blocks:
+                mv = re.search(r'"idVendor"\s*=\s*(\d+)', blk)
+                mp = re.search(r'"idProduct"\s*=\s*(\d+)', blk)
+                if mv and mp and int(mv.group(1)) == UBOOT_USB_VID and int(mp.group(1)) == UBOOT_USB_PID:
+                    found += 1
+            return found
+        except Exception:
+            pass
+
+    return 0
+
+
+async def _wait_for_new_uboot_usb(before_count: int, timeout_s: float) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while True:
+        if count_usb_br23_uboot() > before_count:
+            return True
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(0.15)
 
 
 async def run_ble_ota(args: argparse.Namespace) -> int:
@@ -370,47 +441,62 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
     q_ff02: asyncio.Queue[bytes] = asyncio.Queue()
 
     if args.uboot:
-        last_err: str = "no 0x53/10 UBOOT ACK received"
+        before_uboot = count_usb_br23_uboot()
+        last_err: str = "no 0x53/10 UBOOT ACK or 4C4A:2342 USB enumeration observed"
         for attempt in range(1, 5):
             while not q_ff02.empty():
                 q_ff02.get_nowait()
+            wrote_cmd = False
             try:
                 async with BleakClient(target, timeout=12.0) as client:
-                    await client.start_notify(UUID_FF02, lambda _h, d: q_ff02.put_nowait(bytes(d)))
+                    has_ff02 = False
+                    try:
+                        await client.start_notify(UUID_FF02, lambda _h, d: q_ff02.put_nowait(bytes(d)))
+                        has_ff02 = True
+                    except Exception as exc:
+                        print(f"Note: FF02 notify unavailable ({exc}); will verify via USB 4C4A:2342 enumeration.")
+                    wrote_cmd = True
                     await client.write_gatt_char(
                         UUID_FF01, bytes([0x06, 0x53, 0x10, 0x01, 0x01, 0x02]), response=False
                     )
-                    deadline = asyncio.get_running_loop().time() + 2.0
                     ack_status: int | None = None
                     ack_pkt = b""
-                    while True:
-                        rem = deadline - asyncio.get_running_loop().time()
-                        if rem <= 0:
-                            break
-                        try:
-                            pkt = await asyncio.wait_for(q_ff02.get(), timeout=rem)
-                        except asyncio.TimeoutError:
-                            break
-                        st = parse_ble_uboot_ack(pkt)
-                        if st is not None:
-                            ack_status = st
-                            ack_pkt = pkt
-                            break
-                    if ack_status is None:
-                        last_err = "timed out waiting for 0x53/10 FF02 ACK"
-                        print(f"Attempt {attempt}/4 failed ({last_err}), retrying...")
-                        await asyncio.sleep(0.5)
-                        continue
-                    print(f"FF02 ACK: {ack_pkt.hex(' ')}")
-                    if ack_status != 0x00:
-                        print(f"ERROR: device rejected 0x53/10 UBOOT command (status=0x{ack_status:02x}).")
-                        return 1
-                    # Brief settle so BLE peripheral flushes ACK before link teardown
-                    await asyncio.sleep(0.25)
-                    print("Device rebooting cleanly into BR23UBOOT1.00 (4c4a:2342)!")
-                    print("Note: Regular USB-C data cable must ALREADY be plugged into the host.")
-                    return 0
+                    if has_ff02:
+                        deadline = asyncio.get_running_loop().time() + 1.5
+                        while True:
+                            rem = deadline - asyncio.get_running_loop().time()
+                            if rem <= 0:
+                                break
+                            try:
+                                pkt = await asyncio.wait_for(q_ff02.get(), timeout=rem)
+                            except asyncio.TimeoutError:
+                                break
+                            st = parse_ble_uboot_ack(pkt)
+                            if st is not None:
+                                ack_status = st
+                                ack_pkt = pkt
+                                break
+                    if ack_status is not None:
+                        print(f"FF02 ACK: {ack_pkt.hex(' ')}")
+                        if ack_status != 0x00:
+                            print(f"ERROR: device rejected 0x53/10 UBOOT command (status=0x{ack_status:02x}).")
+                            return 1
+                        await asyncio.sleep(0.25)
+                        print("Device rebooting cleanly into BR23UBOOT1.00 (4c4a:2342)!")
+                        print("Note: Regular USB-C data cable must ALREADY be plugged into the host.")
+                        return 0
+                    # No FF02 ACK (e.g. FF02 unavailable or device rebooted immediately): confirm via 4C4A:2342 USB!
+                    if await _wait_for_new_uboot_usb(before_uboot, 2.5):
+                        print("Confirmed BR23UBOOT1.00 (4c4a:2342) enumerated on USB!")
+                        return 0
+                    last_err = "no 0x53/10 FF02 ACK and 4C4A:2342 did not enumerate on USB"
+                    print(f"Attempt {attempt}/4 failed ({last_err}), retrying...")
+                    await asyncio.sleep(0.5)
             except Exception as exc:
+                # Device may disconnect BLE immediately upon jumping to USB UBOOT after FF01 write
+                if wrote_cmd and await _wait_for_new_uboot_usb(before_uboot, 2.5):
+                    print("Confirmed BR23UBOOT1.00 (4c4a:2342) enumerated on USB!")
+                    return 0
                 last_err = str(exc)
                 print(f"Attempt {attempt}/4 failed ({exc}), retrying...")
                 await asyncio.sleep(1.0)

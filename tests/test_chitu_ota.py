@@ -196,11 +196,19 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
         self.assertIn("flash_safe.py flash", out)
         self.assertNotIn("jluboottool.py", out)
 
-    def test_ble_uboot_requires_zero_status_ack_and_fails_on_silence_or_error_code(self) -> None:
+    def test_ble_uboot_requires_zero_status_ack_or_usb_reenum_and_fails_on_silence_or_error(self) -> None:
         import asyncio
 
-        def run_case(replies: list[bytes]) -> tuple[int, str, int]:
+        def run_case(
+            replies: list[bytes],
+            *,
+            fail_ff02_notify: bool = False,
+            usb_appears_after_write: bool = False,
+            disconnect_after_write: bool = False,
+        ) -> tuple[int, str, int, int]:
             attempts = 0
+            writes = 0
+            usb_state = {"count": 0}
 
             class FakeBleakClient:
                 def __init__(self, _target: str, timeout: float = 12.0) -> None:
@@ -215,12 +223,20 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
                     pass
 
                 async def start_notify(self, _uuid: str, cb) -> None:
+                    if fail_ff02_notify:
+                        raise RuntimeError("FF02 CCCD subscribe failed")
                     self._cb = cb
 
                 async def write_gatt_char(self, _uuid: str, _data: bytes, response: bool = False) -> None:
+                    nonlocal writes
+                    writes += 1
+                    if usb_appears_after_write:
+                        usb_state["count"] = 1
                     if self._cb is not None:
                         for pkt in replies:
                             self._cb(0, pkt)
+                    if disconnect_after_write:
+                        raise RuntimeError("BLE link dropped during reboot")
 
             fake_bleak = types.SimpleNamespace(BleakClient=FakeBleakClient, BleakScanner=None)
             real_wait_for = asyncio.wait_for
@@ -231,37 +247,53 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
             async def fast_sleep(_s: float) -> None:
                 return None
 
+            async def fast_wait_usb(before: int, _timeout_s: float) -> bool:
+                return chitu_ota.count_usb_br23_uboot() > before
+
             buf = io.StringIO()
             args = argparse.Namespace(addr="AA:BB:CC:DD:EE:FF", uboot=True, image=None)
             with (
                 mock.patch.dict(sys.modules, {"bleak": fake_bleak}),
                 mock.patch.object(chitu_ota.asyncio, "sleep", side_effect=fast_sleep),
                 mock.patch.object(chitu_ota.asyncio, "wait_for", side_effect=fast_wait_for),
+                mock.patch.object(chitu_ota, "count_usb_br23_uboot", side_effect=lambda: usb_state["count"]),
+                mock.patch.object(chitu_ota, "_wait_for_new_uboot_usb", side_effect=fast_wait_usb),
                 redirect_stdout(buf),
             ):
-                # Shorten loop deadline via immediate timeout if queue is empty
                 rc = asyncio.run(chitu_ota.run_ble_ota(args))
-            return rc, buf.getvalue(), attempts
+            return rc, buf.getvalue(), attempts, writes
 
         # 1. Valid 0x53/10 ACK with status=0x00 (after unrelated 0x07 noise) -> PASS (0)
-        rc_ok, out_ok, att_ok = run_case([
+        rc_ok, out_ok, att_ok, wr_ok = run_case([
             bytes([0x11, 0x07, 0x80, 0x80, 0x80, 0x80, 0x00]),
             bytes([0x06, 0x53, 0x10, 0x01, 0x00, 0x02]),
         ])
-        self.assertEqual(rc_ok, 0)
-        self.assertEqual(att_ok, 1)
+        self.assertEqual((rc_ok, att_ok, wr_ok), (0, 1, 1))
         self.assertIn("BR23UBOOT1.00", out_ok)
 
         # 2. Explicit failure status 0x04 -> FAIL (1) immediately, no false success print
-        rc_err, out_err, att_err = run_case([bytes([0x06, 0x53, 0x10, 0x01, 0x04, 0x02])])
-        self.assertEqual(rc_err, 1)
-        self.assertEqual(att_err, 1)
+        rc_err, out_err, att_err, wr_err = run_case([bytes([0x06, 0x53, 0x10, 0x01, 0x04, 0x02])])
+        self.assertEqual((rc_err, att_err, wr_err), (1, 1, 1))
         self.assertIn("0x04", out_err)
         self.assertNotIn("rebooting cleanly", out_err)
 
-        # 3. Complete silence (no ACK) -> FAIL (1), no false success print
-        rc_sil, out_sil, _ = run_case([])
+        # 3. FF02 subscribe fails, FF01 still written, 4C4A:2342 enumerates on USB -> PASS (0)
+        rc_nf, out_nf, att_nf, wr_nf = run_case(
+            [], fail_ff02_notify=True, usb_appears_after_write=True
+        )
+        self.assertEqual((rc_nf, att_nf, wr_nf), (0, 1, 1))
+        self.assertIn("4c4a:2342", out_nf.lower())
+
+        # 4. Device reboots immediately into 4C4A:2342 without sending FF02 ACK -> PASS (0)
+        rc_imm, _, att_imm, wr_imm = run_case(
+            [], usb_appears_after_write=True, disconnect_after_write=True
+        )
+        self.assertEqual((rc_imm, att_imm, wr_imm), (0, 1, 1))
+
+        # 5. Complete silence AND no 4C4A:2342 USB enumeration -> FAIL (1)
+        rc_sil, out_sil, _, wr_sil = run_case([])
         self.assertEqual(rc_sil, 1)
+        self.assertEqual(wr_sil, 4)
         self.assertNotIn("rebooting cleanly", out_sil)
 
 
