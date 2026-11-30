@@ -134,8 +134,8 @@ SDK_LIBS := \
 
 HDRS := $(wildcard include/*.h) boards/board_$(BOARD)_cfg.h
 
+.DEFAULT_GOAL := all
 .PHONY: all bank editions clean disasm verify test fetch-deps regress-cli regress-test regress-cross FORCE
-FORCE:
 
 all: $(TARGET).enc.bin
 
@@ -213,3 +213,5 @@ regress-cross:
 
 clean:
 	rm -rf build
+
+FORCE:

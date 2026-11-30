@@ -798,9 +798,16 @@ static void test_m34_safe_ota_and_bank_b_protection(const char *enc_path, const 
     fclose(fe);
     fclose(fb);
 
-    /* Plant Stock Bank B header (seq=2) at 0x07C000, then snapshot Bank B to verify 0 touches */
+    /* Plant Bank B header at seq = max(2, bnk_seq - 1) at 0x07C000 so `make BANK_SEQ=N test`
+     * verifies byte-exact Bank-A header + ENC match for any BANK_SEQ >= 3, and snapshot Bank B
+     * to verify 0 touches. */
+    uint8_t bnk_hdr_dec[32];
+    memcpy(bnk_hdr_dec, bnk_buf, 32U);
+    cfw_ota_xor32_ffff(bnk_hdr_dec);
+    uint16_t bnk_seq     = (uint16_t)(bnk_hdr_dec[6] | ((uint16_t)bnk_hdr_dec[7] << 8));
+    uint16_t plant_b_seq = (bnk_seq > 3U) ? (uint16_t)(bnk_seq - 1U) : 2U;
     uint8_t bank_b_hdr[32];
-    cfw_ota_build_bank_header(0xBEEFU, 0x5B000U, 2U, bank_b_hdr);
+    cfw_ota_build_bank_header(0xBEEFU, 0x5B000U, plant_b_seq, bank_b_hdr);
     memcpy(&g_mock_flash[CFW_OTA_BANK_B_HDR_ADDR], bank_b_hdr, 32U);
     uint8_t bank_b_copy[32];
     memcpy(bank_b_copy, &g_mock_flash[CFW_OTA_BANK_B_HDR_ADDR], 32U);

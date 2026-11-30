@@ -125,9 +125,10 @@ class FlashSafeTests(unittest.TestCase):
             raise FileNotFoundError(f"Built Bank-A image not found for test fixture: {img_path}")
         cls.img_path = os.path.abspath(img_path)
         cls.valid_bank_a = open(cls.img_path, "rb").read()
+        cls.bank_a_seq, _, _ = flash_safe.parse_bank_b_header(cls.valid_bank_a[:32])
         # Real devices ship Bank B with a lower seq (e.g. seq=2) than Bank A (default seq=3)
         cls.valid_bank = pack_chitu.make_bank_header(cls.valid_bank_a[32:], 2) + cls.valid_bank_a[32:]
-        cls.valid_bank_seq3 = cls.valid_bank_a
+        cls.valid_bank_same_seq = cls.valid_bank_a
         cls.km_unit_a = (b"\x11\x22\x33\x44\x55\x66" + b"\xAA" * (0x1000 - 6))
         cls.km_unit_b = (b"\x66\x55\x44\x33\x22\x11" + b"\xBB" * (0x1000 - 6))
 
@@ -318,12 +319,12 @@ class FlashSafeTests(unittest.TestCase):
         low_seq_img = os.path.join(tmp.name, "seq1_bankA.bin")
         open(low_seq_img, "wb").write(pack_chitu.make_bank_header(enc_payload, 1) + enc_payload)
 
-        for cand_img, expect_str in ((low_seq_img, "seq=1"), (self.img_path, "seq=3")):
+        for cand_img, expect_str in ((low_seq_img, "seq=1"), (self.img_path, f"seq={self.bank_a_seq}")):
             tdir, args, env_patch, log_path = self._setup_fake_uboot(
-                [("/dev/sg0", self.valid_bank_seq3, self.km_unit_a)],
+                [("/dev/sg0", self.valid_bank_same_seq, self.km_unit_a)],
                 cmd="flash",
             )
-            args.backup = self._make_backup_1m(tdir, self.valid_bank_seq3, self.km_unit_a)
+            args.backup = self._make_backup_1m(tdir, self.valid_bank_same_seq, self.km_unit_a)
             args.image = cand_img
             with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
                 with self.assertRaises(ValueError) as ctx:
