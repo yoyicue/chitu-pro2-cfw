@@ -23,6 +23,12 @@ static hw_imu_info_t g_imu;
 static uint32_t      g_imu_last_reprobe_ms;
 static uint8_t       g_imu_consec_err;
 static uint8_t       g_imu_drdy_miss;
+static uint8_t       g_imu_reinit_active;
+static uint8_t       g_imu_reinit_idx;
+static uint8_t       g_imu_reinit_who;
+static uint8_t       g_imu_reinit_pair;
+static uint8_t       g_imu_backoff_shift;
+static uint32_t      g_imu_reinit_next_ms;
 #endif
 
 static uint8_t  g_cal_done;
@@ -639,11 +645,111 @@ static void i2c_bus_recover_locked(void)
     I2C_DLY_H();
 }
 
+static void imu_schedule_reprobe(uint32_t now)
+{
+    g_imu.detected        = 0U;
+    g_imu_consec_err      = 0U;
+    g_imu_drdy_miss       = 0U;
+    g_imu_reinit_active   = 0U;
+    g_imu_last_reprobe_ms = now;
+    if (g_imu_backoff_shift < 3U) {
+        g_imu_backoff_shift++;
+    }
+}
+
+/* Non-blocking runtime IMU probe + register-pair stepper (0 ms blocking delay in main loop) */
+static int imu_reprobe_step_nb(uint32_t now)
+{
+    if (!g_imu_reinit_active) {
+        if ((uint32_t)(now - g_imu_last_reprobe_ms) < hw_imu_reprobe_backoff_ms(g_imu_backoff_shift)) {
+            return 0;
+        }
+        g_imu_last_reprobe_ms = now;
+        if (!i2c_bus_acquire()) {
+            return 0;
+        }
+        i2c_bus_recover_locked();
+
+        int found = -1;
+        uint8_t found_who = 0U;
+        for (uint32_t i = 0U; i < IMU_TABLE_LEN; i++) {
+            const imu_chip_desc_t *d = &g_imu_table[i];
+            uint8_t who = 0U;
+            if (!i2c_read_regs_locked(d->addr8_w, d->who_reg, &who, 1U) || who != d->who_val) {
+                continue;
+            }
+            if (d->who2_addr8_w != 0U) {
+                uint8_t who2 = 0U;
+                if (!i2c_read_regs_locked(d->who2_addr8_w, d->who2_reg, &who2, 1U)
+                    || who2 != d->who2_val) {
+                    continue;
+                }
+            }
+            found     = (int)i;
+            found_who = who;
+            break;
+        }
+        i2c_bus_release();
+
+        if (found < 0) {
+            if (g_imu_backoff_shift < 3U) {
+                g_imu_backoff_shift++;
+            }
+            return 0;
+        }
+        g_imu_reinit_active  = 1U;
+        g_imu_reinit_idx     = (uint8_t)found;
+        g_imu_reinit_who     = found_who;
+        g_imu_reinit_pair    = 0U;
+        g_imu_reinit_next_ms = now;
+    }
+
+    if ((int32_t)(now - g_imu_reinit_next_ms) < 0) {
+        return 0;
+    }
+
+    const imu_chip_desc_t *d = &g_imu_table[g_imu_reinit_idx];
+    if (g_imu_reinit_pair < d->init_pairs) {
+        if (!i2c_bus_acquire()) {
+            return 0;
+        }
+        uint8_t p           = g_imu_reinit_pair;
+        uint8_t val         = d->init_seq[p * 2U];
+        uint8_t reg         = d->init_seq[p * 2U + 1U];
+        uint8_t target_addr = (d->addr8_gyro_w != 0U && p >= 3U) ? d->addr8_gyro_w : d->addr8_w;
+        int wok             = i2c_write_reg_locked(target_addr, reg, val);
+        i2c_bus_release();
+        if (!wok) {
+            imu_schedule_reprobe(now);
+            return 0;
+        }
+        g_imu_reinit_pair++;
+        g_imu_reinit_next_ms = now + hw_imu_init_pair_settle_ms(p);
+        return 0;
+    }
+
+    g_imu.detected        = 1U;
+    g_imu.table_idx       = g_imu_reinit_idx;
+    g_imu.chip_id         = d->chip_id;
+    g_imu.i2c_addr_7bit   = (uint8_t)(d->addr8_w >> 1);
+    g_imu.who_reg         = d->who_reg;
+    g_imu.who_val         = g_imu_reinit_who;
+    g_imu.name            = d->name;
+    g_imu_consec_err      = 0U;
+    g_imu_drdy_miss       = 0U;
+    g_imu_reinit_active   = 0U;
+    g_imu_last_reprobe_ms = now;
+    return 1;
+}
+
 int hw_imu_init(void)
 {
-    g_imu.detected = 0U;
-    g_imu.name = "NONE";
-    g_imu_consec_err = 0U;
+    g_imu.detected        = 0U;
+    g_imu.name            = "NONE";
+    g_imu_consec_err      = 0U;
+    g_imu_drdy_miss       = 0U;
+    g_imu_reinit_active   = 0U;
+    g_imu_backoff_shift   = 0U;
     g_imu_last_reprobe_ms = br23_millis();
 
     if (!i2c_bus_acquire()) {
@@ -705,10 +811,9 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
     imu_check_cal_timeout(now);
 
     if (!g_imu.detected || g_imu.table_idx >= IMU_TABLE_LEN) {
-        /* Auto-retry IMU probe every 250 ms so cold-boot PB11 3.3V ramp / sensor POR
-         * never permanently disables 6-axis motion. */
-        if ((uint32_t)(now - g_imu_last_reprobe_ms) >= 250U) {
-            (void)hw_imu_init();
+        /* Strictly non-blocking re-probe/re-init (zero br23_delay_ms so button scan never stalls) */
+        if (!imu_reprobe_step_nb(now)) {
+            return 0;
         }
         if (!g_imu.detected || g_imu.table_idx >= IMU_TABLE_LEN) {
             return 0;
@@ -729,21 +834,17 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
             i2c_bus_release();
             g_imu.err_cnt++;
             if (++g_imu_consec_err >= 20U) {
-                g_imu_consec_err      = 0U;
-                g_imu.detected        = 0U;
-                g_imu_last_reprobe_ms = now;
+                imu_schedule_reprobe(now);
             }
             return 0;
         }
         if ((drdy & 0x01U) == 0U) {
             i2c_bus_release();
             if (++g_imu_drdy_miss >= HW_IMU_STALE_LIMIT) {
-                g_imu_drdy_miss       = 0U;
-                g_imu.raw_gx          = 0;
-                g_imu.raw_gy          = 0;
-                g_imu.raw_gz          = 0;
-                g_imu.detected        = 0U;
-                g_imu_last_reprobe_ms = now;
+                g_imu.raw_gx = 0;
+                g_imu.raw_gy = 0;
+                g_imu.raw_gz = 0;
+                imu_schedule_reprobe(now);
             }
             return 0;
         }
@@ -756,14 +857,13 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
     if (!ok1 || !ok2) {
         g_imu.err_cnt++;
         if (++g_imu_consec_err >= 20U) {
-            /* Sustained I2C NACK -> trigger bus recovery & re-init on next reprobe slot */
-            g_imu_consec_err      = 0U;
-            g_imu.detected        = 0U;
-            g_imu_last_reprobe_ms = br23_millis();
+            /* Sustained I2C NACK -> trigger non-blocking bus recovery & re-init */
+            imu_schedule_reprobe(now);
         }
         return 0;
     }
-    g_imu_consec_err = 0U;
+    g_imu_consec_err    = 0U;
+    g_imu_backoff_shift = 0U;
 
     int16_t raw[6];
     hw_imu_decode_raw(d->chip_id, buf, raw);

@@ -4333,7 +4333,28 @@ static void test_review_regression_gates(void)
         assert(out_bits[0x82] == 63U * 8U);
     }
 
-    printf("[PASS] Review Regression Gates (58/58: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 BE Decode, Switch USB 0x3F Descriptor)\n");
+    /* 59. Runtime IMU recovery is strictly non-blocking (0 ms br23_delay_ms across 2s) with exponential backoff */
+    {
+        assert(hw_imu_reprobe_backoff_ms(0U) == 250U);
+        assert(hw_imu_reprobe_backoff_ms(1U) == 500U);
+        assert(hw_imu_reprobe_backoff_ms(2U) == 1000U);
+        assert(hw_imu_reprobe_backoff_ms(3U) == 2000U);
+        assert(hw_imu_reprobe_backoff_ms(9U) == 2000U);
+        assert(hw_imu_init_pair_settle_ms(0U) == 20U);
+        assert(hw_imu_init_pair_settle_ms(1U) == 5U);
+
+        /* Run 400 x 5ms hw_imu_read() ticks (2.0 s) while bus has no ACK -> g_mock_ms MUST NEVER jump via br23_delay_ms! */
+        g_mock_ms = 100000U;
+        gp_imu_sample_t smp = { 0, 0, 4096, 0, 0, 0 };
+        for (uint32_t k = 0U; k < 400U; k++) {
+            uint32_t before = g_mock_ms;
+            (void)hw_imu_read(&smp);
+            assert(g_mock_ms == before); /* Strictly 0 ms blocking delay inside hw_imu_read()! */
+            g_mock_ms += 5U;
+        }
+    }
+
+    printf("[PASS] Review Regression Gates (59/59: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 BE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe)\n");
 }
 
 int main(int argc, char **argv)

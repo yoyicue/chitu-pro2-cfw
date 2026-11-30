@@ -72,6 +72,18 @@ static inline void hw_imu_apply_stale_guard(uint8_t *stale_cnt, int read_ok, gp_
     }
 }
 
+/* Non-blocking runtime IMU re-probe backoff (250/500/1000/2000 ms) & per-register settle (20/5 ms) */
+static inline uint32_t hw_imu_reprobe_backoff_ms(uint8_t backoff_shift)
+{
+    uint8_t sh = (backoff_shift > 3U) ? 3U : backoff_shift;
+    return 250U << sh;
+}
+
+static inline uint32_t hw_imu_init_pair_settle_ms(uint8_t pair_idx)
+{
+    return (pair_idx == 0U) ? 20U : 5U;
+}
+
 /* Non-blocking 6-axis static self-calibration (+/-256 LSB stillness window for ~2.0 s):
  *   - hw_imu_cal_start() begins sampling;
  *   - hw_imu_cal_consume_result() returns 1 when finished (*ok_out=1 on success, 0 on timeout). */
