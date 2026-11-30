@@ -40,8 +40,14 @@ void hw_imu_set_offsets(const int16_t off6[6]);
 /* Set offsets from Stock VM ID 37 (auto-converts raw Z rest gravity ~+3692 into Z bias vs +4096) */
 void hw_imu_set_vm37_offsets(const int16_t vm37_off[6]);
 
-/* Apply Stock 0.22 per-chip PCB orientation normalization (chip_id 1/13/19/21) in-place */
+/* Apply per-chip PCB orientation axis normalization (chip_id 1/13/19/21) in-place */
 void hw_imu_normalize_axes(uint8_t chip_id, int16_t raw[6]);
+
+/* Query per-chip 16-bit register byte order (1 = little-endian, 0 = big-endian) */
+uint8_t hw_imu_chip_is_le(uint8_t chip_id);
+
+/* Decode 12-byte raw accel+gyro burst and apply per-chip axis normalization */
+void hw_imu_decode_raw(uint8_t chip_id, const uint8_t buf12[12], int16_t raw_out[6]);
 
 /* Scale zero-biased gyro LSB to Switch Pro standard 14.2857 LSB/dps */
 int16_t hw_imu_scale_gyro(uint8_t chip_id, int16_t val);
