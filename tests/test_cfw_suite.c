@@ -2697,7 +2697,44 @@ static void test_review_regression_gates(void)
         bt_ble_kr_set_shutdown_freeze(0U);
     }
 
-    printf("[PASS] Review Regression Gates (23/23: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec)\n");
+    /* 24. Wired Xbox gyro-to-stick aim assist stays sampled when native sw_6axis is OFF & returns to center on stop */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        cfg->motion.sw_6axis   = 2U; /* Native Switch 6-axis OFF */
+        cfg->motion.map_sw     = 1U; /* Gyro-to-stick aim assist ON */
+        cfg->motion.method     = 0U; /* Always active */
+        cfg->motion.map_model  = 2U; /* Map to Right Stick */
+        cfg->motion.horiz_axis = 0U; /* Yaw (gz) -> horizontal */
+        cfg->motion.sens       = 40U;
+        cfg->motion.deadzone   = 0U;
+
+        /* MUST still require IMU polling in wired Xbox mode! */
+        assert(cfw_input_needs_imu_sample(1, 0) == 1);
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, -400 };
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        /* Right stick deflects cleanly while native 6-axis output remains neutral */
+        assert(out_st.rx > 1000);
+        assert(out_st.imu_ring[2].gz == 0);
+
+        /* Stopping controller rotation immediately returns right stick to 0 (no stuck deflection) */
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
+        cfw_input_engine_tick(&raw_st, &out_st, 105U);
+        assert(out_st.rx == 0 && out_st.ry == 0);
+
+        /* Turning BOTH sw_6axis OFF and map_sw OFF restores wired Xbox 1000Hz zero-I2C-stall fast path */
+        cfg->motion.map_sw = 0U;
+        assert(cfw_input_needs_imu_sample(1, 0) == 0);
+        assert(cfw_input_needs_imu_sample(1, 1) == 1); /* IMU cal still samples */
+        assert(cfw_input_needs_imu_sample(0, 0) == 1); /* Non-Xbox still samples */
+    }
+
+    printf("[PASS] Review Regression Gates (24/24: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU)\n");
 }
 
 int main(int argc, char **argv)

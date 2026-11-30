@@ -1313,6 +1313,15 @@ int cfw_input_consume_rumble_cue(uint16_t *hz_out, uint8_t *pct_out, uint16_t *m
     return 1;
 }
 
+int cfw_input_needs_imu_sample(int wired_xbox, int imu_cal_active)
+{
+    const cfw_cfg_t *cfg = cfw_cfg_get();
+    if (!wired_xbox || imu_cal_active) {
+        return 1;
+    }
+    return (cfg->motion.sw_6axis == 1U || cfg->motion.map_sw == 1U) ? 1 : 0;
+}
+
 void cfw_input_get_status(cfw_input_status_t *out)
 {
     if (out == NULL) {

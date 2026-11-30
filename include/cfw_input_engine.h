@@ -61,6 +61,10 @@ int  cfw_input_consume_ble_macro_done(void);
 int  cfw_input_consume_op_flash(uint8_t *blink_count_out);
 int  cfw_input_consume_rumble_cue(uint16_t *hz_out, uint8_t *pct_out, uint16_t *ms_out);
 
+/* Returns 1 when 200 Hz IMU polling is required (always outside wired Xbox, or whenever
+ * native 6-axis, gyro-to-stick aim assist, or IMU calibration is active). */
+int  cfw_input_needs_imu_sample(int wired_xbox, int imu_cal_active);
+
 void cfw_input_get_status(cfw_input_status_t *out);
 
 /* Canonical 30-bit macro mask <-> Mobapad `kr` key code array helpers */

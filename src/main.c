@@ -2166,8 +2166,7 @@ void cfw_main(void)
             } else {
                 last_imu_ms += 5U;
             }
-            int need_imu = (!wired_xbox || cfw_cfg_get()->motion.sw_6axis == 1U
-                            || hw_imu_cal_is_active()) ? 1 : 0;
+            int need_imu = cfw_input_needs_imu_sample(wired_xbox, hw_imu_cal_is_active());
             g_raw_state.imu_seq++;
             g_state.imu_seq = g_raw_state.imu_seq;
             if (need_imu) {
@@ -2180,6 +2179,10 @@ void cfw_main(void)
                     g_state.imu_ring[0] = g_raw_state.imu_ring[0];
                     g_state.imu_ring[1] = g_raw_state.imu_ring[1];
                     g_state.imu_ring[2] = g_raw_state.imu_ring[2];
+                }
+            } else {
+                for (uint32_t s = 0U; s < 3U; s++) {
+                    g_raw_state.imu_ring[s] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
                 }
             }
         }
