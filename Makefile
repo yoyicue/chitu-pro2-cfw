@@ -134,7 +134,8 @@ SDK_LIBS := \
 
 HDRS := $(wildcard include/*.h) boards/board_$(BOARD)_cfg.h
 
-.PHONY: all bank editions clean disasm verify test fetch-deps regress-cli regress-test regress-cross
+.PHONY: all bank editions clean disasm verify test fetch-deps regress-cli regress-test regress-cross FORCE
+FORCE:
 
 all: $(TARGET).enc.bin
 
@@ -163,14 +164,14 @@ $(TARGET).elf: $(OBJS) ld/pro2hd.ld
 $(BUILD_DIR)/app.bin: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
 
-$(TARGET).enc.bin: $(BUILD_DIR)/app.bin tools/pack_chitu.py
+$(TARGET).enc.bin: $(BUILD_DIR)/app.bin tools/pack_chitu.py $(CFG_SOURCE) FORCE
 	python3 tools/pack_chitu.py \
 		--app $(BUILD_DIR)/app.bin \
 		--stock-dec $(CFG_SOURCE) \
 		--out-dec $(TARGET).dec.bin \
 		--out-enc $(TARGET).enc.bin
 
-$(TARGET)_bankA.bin: $(BUILD_DIR)/app.bin tools/pack_chitu.py
+$(TARGET)_bankA.bin: $(BUILD_DIR)/app.bin tools/pack_chitu.py $(CFG_SOURCE) FORCE
 	python3 tools/pack_chitu.py \
 		--app $(BUILD_DIR)/app.bin \
 		--stock-dec $(CFG_SOURCE) \
