@@ -71,6 +71,7 @@ static uint8_t              g_prev_motion_sec_key;
 /* 20-slot Turbo runtime state */
 static uint8_t              g_turbo_prev_pressed[CFW_TURBO_SLOTS];
 static uint8_t              g_turbo_auto_on[CFW_TURBO_SLOTS];
+static uint8_t              g_turbo_combo_lock[CFW_TURBO_SLOTS];
 static uint32_t             g_turbo_phase_ms[CFW_TURBO_SLOTS];
 static uint8_t              g_turbo_firing_now;
 static uint8_t              g_turbo_rate_now;
@@ -585,6 +586,7 @@ static void toggle_turbo_key(uint8_t kr_key, uint32_t now_ms)
     cfg->turbo[idx].mode    = nxt;
     cfg->turbo[idx].rate_hz = preset_to_hz(cfg->turbo_preset);
     g_turbo_auto_on[idx]    = 0U;
+    g_turbo_combo_lock[idx] = 1U;
     cfw_cfg_mark_dirty(now_ms);
     stage_rumble((nxt == 2U) ? 130U : 190U, 45U, 90U);
     stage_op_flash((nxt == 2U) ? 1U : ((nxt == 0U) ? 2U : 3U));
@@ -603,6 +605,11 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
             g_m_combo_consumed[m] = 0U;
         } else if ((raw_btns & GP_BTN_CFG) != 0U) {
             g_m_combo_consumed[m] = 1U;
+        }
+    }
+    for (uint32_t i = 0U; i < CFW_TURBO_SLOTS; i++) {
+        if (g_turbo_combo_lock[i] && !raw_kr_is_pressed(cfg->turbo[i].kr_key, raw_btns, raw_udlr)) {
+            g_turbo_combo_lock[i] = 0U;
         }
     }
 
@@ -810,6 +817,7 @@ void cfw_input_engine_reset_state(void)
     memset(g_stick_method_latched, 0, sizeof(g_stick_method_latched));
     memset(g_turbo_prev_pressed, 0, sizeof(g_turbo_prev_pressed));
     memset(g_turbo_auto_on, 0, sizeof(g_turbo_auto_on));
+    memset(g_turbo_combo_lock, 0, sizeof(g_turbo_combo_lock));
     memset(g_macro_prev_key, 0, sizeof(g_macro_prev_key));
     memset(g_macro_play, 0, sizeof(g_macro_play));
     memset(&g_macro_rec, 0, sizeof(g_macro_rec));
@@ -937,8 +945,12 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         uint32_t t_bt = cfw_kr_to_gp_btn(kr_k, &t_dp);
 
         int is_down = 0;
-        if (kr_k >= KR_KEY_M1 && kr_k <= KR_KEY_M3) {
-            is_down = raw_kr_is_pressed(kr_k, raw_btns, raw_udlr);
+        if (g_turbo_combo_lock[i]) {
+            is_down = 0;
+        } else if (kr_k >= KR_KEY_M1 && kr_k <= KR_KEY_M3) {
+            uint32_t m_idx = (uint32_t)(kr_k - KR_KEY_M1);
+            is_down = (!g_m_combo_consumed[m_idx]
+                       && raw_kr_is_pressed(kr_k, raw_btns, raw_udlr)) ? 1 : 0;
         } else if (t_bt != 0U) {
             is_down = ((mapped_btns & t_bt) != 0U) ? 1 : 0;
         } else if (t_dp != 0U) {

@@ -3376,7 +3376,79 @@ static void test_review_regression_gates(void)
         assert(out_st.buttons == GP_BTN_B && out_st.dpad == 8U);
     }
 
-    printf("[PASS] Review Regression Gates (36/36: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo)\n");
+    /* 37. Releasing CFG before GL (or action key) after CFG+key Full-Auto toggle never starts turbo prematurely */
+    {
+        cfw_cfg_reset_defaults(1); /* Default GL (M1) -> B */
+        cfw_input_engine_init();
+        int m1_tidx = cfw_cfg_find_turbo_idx(KR_KEY_M1);
+        int a_tidx  = cfw_cfg_find_turbo_idx(KR_KEY_A);
+        assert(m1_tidx >= 0 && a_tidx >= 0);
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* 37a. CFG+GL twice: Off -> Semi-Auto -> Full-Auto, releasing CFG BEFORE GL on the 2nd toggle */
+        raw_st.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        raw_st.buttons = GP_BTN_CFG | GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 110U); /* Off -> Semi */
+        assert(cfw_cfg_get()->turbo[m1_tidx].mode == 0U);
+        raw_st.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw_st, &out_st, 120U);
+        raw_st.buttons = GP_BTN_CFG | GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 130U); /* Semi -> Full-Auto */
+        assert(cfw_cfg_get()->turbo[m1_tidx].mode == 1U);
+
+        /* Release CFG FIRST while GL stays held -> MUST NOT start Full-Auto or output B */
+        cfw_input_status_t ist;
+        raw_st.buttons = GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 140U);
+        cfw_input_get_status(&ist);
+        assert(out_st.buttons == 0U && ist.turbo_firing == 0U);
+
+        /* Release GL (hands off) -> MUST stay completely idle */
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 150U);
+        cfw_input_engine_tick(&raw_st, &out_st, 200U);
+        cfw_input_get_status(&ist);
+        assert(out_st.buttons == 0U && ist.turbo_firing == 0U);
+
+        /* Next fresh GL press & release -> NOW Full-Auto starts cleanly */
+        raw_st.buttons = GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 300U);
+        cfw_input_get_status(&ist);
+        assert(out_st.buttons == GP_BTN_B && ist.turbo_firing == 1U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 310U);
+        cfw_input_get_status(&ist);
+        assert(out_st.buttons == GP_BTN_B && ist.turbo_firing == 1U);
+
+        /* 37b. Same guard for CFG+A switching A to Full-Auto with CFG released before A */
+        raw_st.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw_st, &out_st, 400U);
+        raw_st.buttons = GP_BTN_CFG | GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 410U); /* Off -> Semi */
+        raw_st.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw_st, &out_st, 420U);
+        raw_st.buttons = GP_BTN_CFG | GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 430U); /* Semi -> Full-Auto */
+        assert(cfw_cfg_get()->turbo[a_tidx].mode == 1U);
+
+        raw_st.buttons = GP_BTN_A; /* Release CFG first while A stays held */
+        cfw_input_engine_tick(&raw_st, &out_st, 440U);
+        raw_st.buttons = 0U; /* Release A (hands off) */
+        cfw_input_engine_tick(&raw_st, &out_st, 450U);
+        assert((out_st.buttons & GP_BTN_A) == 0U);
+        /* Next fresh tap on A starts Full-Auto cleanly */
+        raw_st.buttons = GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 500U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 510U);
+        assert((out_st.buttons & GP_BTN_A) != 0U);
+    }
+
+    printf("[PASS] Review Regression Gates (37/37: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch)\n");
 }
 
 int main(int argc, char **argv)
