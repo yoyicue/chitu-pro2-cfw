@@ -107,21 +107,37 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
                     chitu_ota.find_cdc_port(None, sys_tty_root=sys_tty, dev_root=dev_dir)
                 self.assertIn("--port", str(ctx.exception))
 
-    def test_hidraw_discovery_filters_strictly_for_switch_pro_vid_pid(self) -> None:
+    def test_hidraw_discovery_filters_strictly_for_switch_pro_usb_bus_vid_pid(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_chitu_hidraw_") as tmp:
             sys_hid = os.path.join(tmp, "sys_hidraw")
             dev_dir = os.path.join(tmp, "dev")
             os.makedirs(dev_dir, exist_ok=True)
             for name, hid_id in (
-                ("hidraw0", "0003:0000046D:0000C52B"),
-                ("hidraw1", "0003:0000057E:00002009"),
+                ("hidraw0", "0003:0000046D:0000C52B"),  # USB keyboard/dongle (wrong VID/PID)
+                ("hidraw1", "0005:0000057E:00002009"),  # Bluetooth Switch Pro (BUS_BLUETOOTH=0005)
+                ("hidraw2", "0003:0000057E:00002009"),  # Wired USB Switch Pro (BUS_USB=0003)
             ):
                 d = os.path.join(sys_hid, name, "device")
                 os.makedirs(d, exist_ok=True)
                 open(os.path.join(d, "uevent"), "w", encoding="utf-8").write(f"HID_ID={hid_id}\n")
                 open(os.path.join(dev_dir, name), "wb").close()
             found = chitu_ota.find_switch_hidraw_paths(sys_hidraw_root=sys_hid, dev_root=dev_dir)
-            self.assertEqual(found, [os.path.join(dev_dir, "hidraw1")])
+            usb_node = os.path.join(dev_dir, "hidraw2")
+            bt_node = os.path.join(dev_dir, "hidraw1")
+            self.assertEqual(found, [usb_node])
+
+            # Coexisting Bluetooth Switch Pro MUST NOT trigger false multi-device ambiguity in usb-uboot
+            with (
+                mock.patch.object(chitu_ota, "find_cdc_port", return_value=None),
+                mock.patch.object(chitu_ota, "find_switch_hidraw_paths", return_value=found),
+            ):
+                rc = chitu_ota.cmd_usb_uboot(argparse.Namespace(port=None))
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                open(usb_node, "rb").read(),
+                bytes([0x05, 0x06, 0x53, 0x10, 0x01, 0x01, 0x01]) + bytes(57),
+            )
+            self.assertEqual(open(bt_node, "rb").read(), b"")
 
     def test_inspect_accepts_valid_and_rejects_one_byte_corrupted_bank_a_image(self) -> None:
         valid_img = os.path.join(REPO_ROOT, "build", "pro2hd", "chitu_pro2_pro2hd_bankA.bin")

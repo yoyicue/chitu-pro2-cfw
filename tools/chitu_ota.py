@@ -34,6 +34,7 @@ CHITU_CDC_VID = 0x1209
 CHITU_CDC_PID = 0x5242
 SWITCH_PRO_VID = 0x057E
 SWITCH_PRO_PID = 0x2009
+USB_HID_BUS = 0x0003
 
 UUID_FF01 = "0000ff01-0000-1000-8000-00805f9b34fb"
 UUID_FF02 = "0000ff02-0000-1000-8000-00805f9b34fb"
@@ -205,7 +206,7 @@ def find_cdc_port(
 def find_switch_hidraw_paths(
     sys_hidraw_root: str = "/sys/class/hidraw", dev_root: str = "/dev"
 ) -> list[str]:
-    """Return verified Linux hidraw nodes matching Switch Pro USB VID:PID 057E:2009."""
+    """Return verified Linux USB hidraw nodes matching Switch Pro USB VID:PID 057E:2009 (BUS_USB=0003)."""
     if not os.path.isdir(sys_hidraw_root):
         return []
     matches: list[str] = []
@@ -226,11 +227,12 @@ def find_switch_hidraw_paths(
                 parts = line.split("=", 1)[1].strip().split(":")
                 if len(parts) == 3:
                     try:
+                        bus = int(parts[0], 16)
                         vid = int(parts[1], 16)
                         pid = int(parts[2], 16)
                     except ValueError:
                         continue
-                    if vid == SWITCH_PRO_VID and pid == SWITCH_PRO_PID:
+                    if bus == USB_HID_BUS and vid == SWITCH_PRO_VID and pid == SWITCH_PRO_PID:
                         dev_path = os.path.join(dev_root, name)
                         if os.path.exists(dev_path):
                             matches.append(dev_path)
