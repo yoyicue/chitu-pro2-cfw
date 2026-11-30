@@ -281,6 +281,38 @@ fn find_wired_xbox_hid_pid() -> Option<u16> {
     None
 }
 
+/// Validates XB4 BT Xbox HID input report (fails if no 0x01 report arrives within the wait window).
+pub fn validate_xb4_bt_report(
+    got: Option<&XboxBtReport1>,
+    allow_pressed: bool,
+    label: &str,
+    pid: u16,
+) -> Result<String> {
+    let r = got.ok_or_else(|| {
+        anyhow::anyhow!("timed out waiting for BT Xbox 0x01 input report from {label} (0x{pid:04X})")
+    })?;
+    if !allow_pressed {
+        for (name, v) in [("LX", r.lx), ("LY", r.ly), ("RX", r.rx), ("RY", r.ry)] {
+            let diff = (v as i32 - 32768).abs();
+            ensure!(
+                diff <= 10_000,
+                "BT Xbox {name}={v} outside centered rest (32768 +/- 10000)"
+            );
+        }
+        ensure!(r.lt < 128 && r.rt < 128, "BT Xbox triggers non-zero at rest");
+        ensure!(r.hat == 0, "BT Xbox hat={} != 0 at rest", r.hat);
+        ensure!(
+            r.buttons == 0,
+            "BT Xbox buttons=0x{:04X} != 0 at rest",
+            r.buttons
+        );
+    }
+    Ok(format!(
+        "{label}: 0x01 OK sticks=({},{},{},{}) lt={} rt={} hat={} btns=0x{:04X}",
+        r.lx, r.ly, r.rx, r.ry, r.lt, r.rt, r.hat, r.buttons
+    ))
+}
+
 pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
     let bt_hid = find_bt_xbox_hid();
     let wired_hid_pid = find_wired_xbox_hid_pid();
@@ -599,7 +631,7 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
         rpt.run_check("XB4", "BT Xbox HID Input Report (0x01)", || {
             let mut buf = [0u8; 64];
             let mut got: Option<XboxBtReport1> = None;
-            let deadline = Instant::now() + Duration::from_millis(700);
+            let deadline = Instant::now() + Duration::from_millis(1000);
             while Instant::now() < deadline {
                 let n = dev.read_timeout(&mut buf, 40)?;
                 if n >= 16 && buf[0] == 0x01 {
@@ -607,34 +639,7 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
                     break;
                 }
             }
-            if let Some(r) = got {
-                if !opts.allow_pressed {
-                    for (name, v) in [("LX", r.lx), ("LY", r.ly), ("RX", r.rx), ("RY", r.ry)] {
-                        let diff = (v as i32 - 32768).abs();
-                        ensure!(
-                            diff <= 10_000,
-                            "BT Xbox {name}={v} outside centered rest (32768 +/- 10000)"
-                        );
-                    }
-                    ensure!(r.lt < 128 && r.rt < 128, "BT Xbox triggers non-zero at rest");
-                    ensure!(r.hat == 0, "BT Xbox hat={} != 0 at rest", r.hat);
-                    ensure!(
-                        r.buttons == 0,
-                        "BT Xbox buttons=0x{:04X} != 0 at rest",
-                        r.buttons
-                    );
-                }
-                Ok(format!(
-                    "{label}: 0x01 OK sticks=({},{},{},{}) lt={} rt={} hat={} btns=0x{:04X}",
-                    r.lx, r.ly, r.rx, r.ry, r.lt, r.rt, r.hat, r.buttons
-                ))
-            } else {
-                // Idle BT HID only sends packets on state change or periodic keepalive.
-                Ok(format!(
-                    "{label}: HID handle opened cleanly (0x{:04X}, idle without input delta)",
-                    pid
-                ))
-            }
+            validate_xb4_bt_report(got.as_ref(), opts.allow_pressed, &label, pid)
         });
 
         if opts.skip_rumble {
@@ -702,5 +707,21 @@ mod tests {
         let p = build_xbox_bt_rumble(150, 40, 20);
         assert_eq!(p, [0x03, 0x0F, 0, 0, 100, 40, 20, 0, 0]);
         assert_eq!(build_xbox_bt_rumble_stop(), [0x03, 0x0F, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn xb4_fails_when_no_0x01_report_arrives() {
+        assert!(validate_xb4_bt_report(None, false, "Xbox BLE", 0x0B13).is_err());
+        let ok = XboxBtReport1 {
+            lx: 32768,
+            ly: 32768,
+            rx: 32768,
+            ry: 32768,
+            lt: 0,
+            rt: 0,
+            hat: 0,
+            buttons: 0,
+        };
+        assert!(validate_xb4_bt_report(Some(&ok), false, "Xbox BLE", 0x0B13).is_ok());
     }
 }

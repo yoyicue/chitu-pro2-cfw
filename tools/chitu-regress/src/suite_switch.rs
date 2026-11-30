@@ -415,6 +415,46 @@ impl Drop for RumbleStopGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sw9Verdict {
+    Pass(String),
+    Skip(String),
+    Fail(String),
+}
+
+/// Evaluates SW9 NFC/MCU check without false PASS on USB truncation, bad 0x31 CRC, or failed 0x30 restore.
+pub fn evaluate_sw9_nfc(
+    is_usb: bool,
+    ack21_crc_ok: bool,
+    got_31: bool,
+    r31_crc_ok: bool,
+    restore_22_ok: bool,
+    restore_03_ok: bool,
+) -> Sw9Verdict {
+    if !restore_22_ok || !restore_03_ok {
+        return Sw9Verdict::Fail(format!(
+            "failed to restore MCU/0x30 after NFC check (0x22_suspend_ok={restore_22_ok}, 0x03_mode30_ok={restore_03_ok})"
+        ));
+    }
+    if !ack21_crc_ok {
+        return Sw9Verdict::Fail("Subcmd 0x21 MCU ACK CRC8-SMBUS mismatch".into());
+    }
+    if got_31 && !r31_crc_ok {
+        return Sw9Verdict::Fail("0x31 report 313B MCU CRC8-SMBUS mismatch".into());
+    }
+    if got_31 {
+        return Sw9Verdict::Pass("MCU 0x21 + 362B 0x31 CRC8-SMBUS=OK (restored 0x30)".into());
+    }
+    if is_usb {
+        Sw9Verdict::Skip(
+            "MCU 0x21 ACK OK & restored 0x30, but host USB HID did not expose full 362B 0x31 report (run over BT for full 0x31 verification)"
+                .into(),
+        )
+    } else {
+        Sw9Verdict::Fail("did not receive 362B 0x31 report over BT".into())
+    }
+}
+
 pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
     let mut sess = SwitchSession::open(opts.transport)?;
     let transport_label = sess.transport_label.clone();
@@ -642,11 +682,14 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
         });
     }
 
-    // SW9: Optional 0x31 NFC/MCU check (BT 362B report)
+    // SW9: Optional 0x31 NFC/MCU check (BT/USB 362B report + verified 0x30 restore)
     if opts.test_nfc {
-        rpt.run_check("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", || {
-            let _ = sess.send_subcmd(0x03, &[0x31])?;
-            let _ = sess.send_subcmd(0x22, &[0x01])?;
+        let t0 = Instant::now();
+        let sw9_res: Result<Sw9Verdict> = (|| {
+            let a31 = sess.send_subcmd(0x03, &[0x31])?;
+            ensure!(a31[13] == 0x80, "Subcmd 0x03->0x31 ACK byte != 0x80");
+            let a22 = sess.send_subcmd(0x22, &[0x01])?;
+            ensure!(a22[13] == 0x80, "Subcmd 0x22->0x01 ACK byte != 0x80");
             // MCU config -> NFC mode (0x21 0x00 0x04)
             let mcu_ack = sess.send_subcmd(0x21, &[0x21, 0x00, 0x04])?;
             let crc_ok = mcu_ack.len() >= 49
@@ -666,20 +709,45 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
                 }
             }
 
-            // Always restore MCU suspend + standard 0x30 mode
-            let _ = sess.send_subcmd(0x22, &[0x00]);
-            let _ = sess.send_subcmd(0x03, &[0x30]);
+            // Always restore MCU suspend + standard 0x30 mode AND check both ACKs!
+            let restore_22_ok = sess
+                .send_subcmd(0x22, &[0x00])
+                .map(|a| a.len() >= 14 && a[13] == 0x80)
+                .unwrap_or(false);
+            let restore_03_ok = sess
+                .send_subcmd(0x03, &[0x30])
+                .map(|a| a.len() >= 14 && a[13] == 0x80)
+                .unwrap_or(false);
 
-            ensure!(crc_ok, "Subcmd 0x21 MCU ACK CRC8-SMBUS mismatch");
-            if sess.is_usb {
-                Ok("MCU 0x21 CRC8=OK (USB 64B HID descriptor keeps 0x30 framing; restored 0x30)"
-                    .into())
-            } else {
-                ensure!(got_31, "did not receive 362B 0x31 report over BT");
-                ensure!(r31_crc_ok, "0x31 report 313B MCU CRC8-SMBUS mismatch");
-                Ok("MCU 0x21 + 362B 0x31 CRC8-SMBUS=OK (restored 0x30)".into())
+            Ok(evaluate_sw9_nfc(
+                sess.is_usb,
+                crc_ok,
+                got_31,
+                r31_crc_ok,
+                restore_22_ok,
+                restore_03_ok,
+            ))
+        })();
+        let dur_ms = t0.elapsed().as_millis() as u64;
+        match sw9_res {
+            Ok(Sw9Verdict::Pass(msg)) => {
+                rpt.record_pass("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", msg, dur_ms);
             }
-        });
+            Ok(Sw9Verdict::Skip(msg)) => {
+                rpt.record_skip("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", msg);
+            }
+            Ok(Sw9Verdict::Fail(msg)) => {
+                rpt.record_fail("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", msg, dur_ms);
+            }
+            Err(err) => {
+                rpt.record_fail(
+                    "SW9",
+                    "NFC/MCU Report 0x31 & CRC8-SMBUS",
+                    format!("{err:#}"),
+                    dur_ms,
+                );
+            }
+        }
     } else {
         rpt.record_skip(
             "SW9",
@@ -759,5 +827,42 @@ mod tests {
     #[test]
     fn crc8_smbus_matches_standard_check_vector() {
         assert_eq!(crc8_smbus(b"123456789"), 0xF4);
+    }
+
+    #[test]
+    fn sw9_nfc_verdict_blocks_usb_false_pass_and_restore_failure() {
+        // USB missing 362B 0x31 report MUST return Skip (NEVER false Pass!)
+        assert!(matches!(
+            evaluate_sw9_nfc(true, true, false, false, true, true),
+            Sw9Verdict::Skip(_)
+        ));
+        // USB bad 0x31 CRC MUST Fail!
+        assert!(matches!(
+            evaluate_sw9_nfc(true, true, true, false, true, true),
+            Sw9Verdict::Fail(_)
+        ));
+        // Failed 0x03->0x30 or 0x22->0x00 restore MUST Fail (never claim restored 0x30!)
+        assert!(matches!(
+            evaluate_sw9_nfc(true, true, true, true, true, false),
+            Sw9Verdict::Fail(_)
+        ));
+        assert!(matches!(
+            evaluate_sw9_nfc(true, true, false, false, false, true),
+            Sw9Verdict::Fail(_)
+        ));
+        // Valid 362B 0x31 + valid CRC + valid restore -> Pass on both USB and BT
+        assert!(matches!(
+            evaluate_sw9_nfc(true, true, true, true, true, true),
+            Sw9Verdict::Pass(_)
+        ));
+        assert!(matches!(
+            evaluate_sw9_nfc(false, true, true, true, true, true),
+            Sw9Verdict::Pass(_)
+        ));
+        // BT missing 362B 0x31 MUST Fail
+        assert!(matches!(
+            evaluate_sw9_nfc(false, true, false, false, true, true),
+            Sw9Verdict::Fail(_)
+        ));
     }
 }

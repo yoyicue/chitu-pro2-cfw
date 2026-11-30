@@ -187,6 +187,25 @@ struct ChituRegressCoreTests {
             #expect(!ev.isRestNeutral)
             #expect(ev.keys == [entry.code])
             #expect(ev.keyNames == [entry.name])
+            // KR9 idle check MUST fail when any button is stuck even if all 4 sticks are centered!
+            #expect(throws: KrProtocolError.self) {
+                try KrCodec.validate07IdleEvent(ev)
+            }
+        }
+        // Neutral 0x07 frame with centered sticks and zero keys passes KR9 idle validation
+        try KrCodec.validate07IdleEvent(try KrCodec.parse07TestKeyEvent(neutral))
+
+        // Multi-controller BLE selection MUST honor explicit targetName strictly (never hijacked by FF00/brand!)
+        #expect(!KrBleClient.matchesTarget(deviceName: "Mobapad-Pro2-HD-Other", hasFF00: true, targetName: "Mobapad-Pro2-HD-Target"))
+        #expect(KrBleClient.matchesTarget(deviceName: "Mobapad-Pro2-HD-Target", hasFF00: false, targetName: "Mobapad-Pro2-HD-Target"))
+        let bench = [
+            (name: "Mobapad-Pro2-HD-Other", hasFF00: true),
+            (name: "Mobapad-Pro2-HD-Target", hasFF00: true),
+        ]
+        #expect(try KrBleClient.selectCandidateIndex(candidates: bench, targetName: "Mobapad-Pro2-HD-Target") == 1)
+        #expect(try KrBleClient.selectCandidateIndex(candidates: [bench[0]], targetName: "Mobapad-Pro2-HD-Target") == nil)
+        #expect(throws: KrBleError.self) {
+            _ = try KrBleClient.selectCandidateIndex(candidates: bench, targetName: "Mobapad-Pro2-HD")
         }
     }
 

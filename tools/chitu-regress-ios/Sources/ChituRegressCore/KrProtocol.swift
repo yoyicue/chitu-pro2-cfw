@@ -620,6 +620,24 @@ public enum KrCodec {
         )
     }
 
+    /// Validates a `0x07` Key Test idle frame: all 4 stick axes centered (`0x80 +/- 12`) AND zero stuck keys.
+    public static func validate07IdleEvent(_ ev: KrTestModeKeyEvent) throws {
+        let tol = 12
+        guard abs(Int(ev.lx) - 0x80) <= tol,
+              abs(Int(ev.ly) - 0x80) <= tol,
+              abs(Int(ev.rx) - 0x80) <= tol,
+              abs(Int(ev.ry) - 0x80) <= tol else {
+            throw KrProtocolError.unexpectedReply(
+                "0x07 idle stick center out of range: (\(ev.lx),\(ev.ly),\(ev.rx),\(ev.ry))"
+            )
+        }
+        guard ev.keys.isEmpty else {
+            throw KrProtocolError.unexpectedReply(
+                "0x07 idle check detected stuck key(s): \(ev.keyNames)"
+            )
+        }
+    }
+
     public static func parse7901Macros(_ payload: [UInt8]) throws -> [KrMacroSlotSummary] {
         if payload.count <= 7 {
             return []

@@ -36,6 +36,8 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var rxWaiter: CheckedContinuation<[UInt8]?, Error>?
     private var targetName: String = KrConstants.bleDefaultName
     private var logHandler: ((String) -> Void)?
+    private var discoveredById: [UUID: (peripheral: CBPeripheral, name: String, hasFF00: Bool)] = [:]
+    private var scanSelectScheduled: Bool = false
 
     public override init() {
         super.init()
@@ -568,15 +570,7 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 bodyResult: bodyResult,
                 exitError: exitError
             )
-            let tol = 12
-            guard abs(Int(ev.lx) - 0x80) <= tol,
-                  abs(Int(ev.ly) - 0x80) <= tol,
-                  abs(Int(ev.rx) - 0x80) <= tol,
-                  abs(Int(ev.ry) - 0x80) <= tol else {
-                throw KrProtocolError.unexpectedReply(
-                    "0x07 idle stick center out of range: (\(ev.lx),\(ev.ly),\(ev.rx),\(ev.ry))"
-                )
-            }
+            try KrCodec.validate07IdleEvent(ev)
             return String(
                 format: "0x79/01 [%@], 0x07 idle OK sticks=(0x%02X,0x%02X,0x%02X,0x%02X) keys=%@",
                 macroDesc, ev.lx, ev.ly, ev.rx, ev.ry, ev.keyNames.description
@@ -684,6 +678,47 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
     }
 
+    /// Strict BLE peripheral name matcher: when `targetName` is non-empty, requires the device name
+    /// to match `targetName` (never hijacked by another same-brand or 0xFF00 controller on the bench).
+    public static func matchesTarget(deviceName: String, hasFF00: Bool, targetName: String) -> Bool {
+        let needle = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !needle.isEmpty {
+            return deviceName.localizedCaseInsensitiveContains(needle)
+        }
+        return deviceName.localizedCaseInsensitiveContains("mobapad") || hasFF00
+    }
+
+    /// Selects a single unambiguous candidate index among BLE peripherals matching `targetName`.
+    public static func selectCandidateIndex(
+        candidates: [(name: String, hasFF00: Bool)],
+        targetName: String
+    ) throws -> Int? {
+        let needle = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = candidates.indices.filter { idx in
+            matchesTarget(
+                deviceName: candidates[idx].name,
+                hasFF00: candidates[idx].hasFF00,
+                targetName: targetName
+            )
+        }
+        if matches.isEmpty {
+            return nil
+        }
+        if matches.count == 1 {
+            return matches[0]
+        }
+        if !needle.isEmpty {
+            let exact = matches.filter { candidates[$0].name.caseInsensitiveCompare(needle) == .orderedSame }
+            if exact.count == 1 {
+                return exact[0]
+            }
+        }
+        let desc = matches.map { candidates[$0].name.isEmpty ? "<unnamed>" : candidates[$0].name }.joined(separator: ", ")
+        throw KrBleError.deviceNotFound(
+            "ambiguous BLE match for '\(targetName)': \(matches.count) controllers (\(desc)); specify an exact device name or power off extra controllers"
+        )
+    }
+
     private func scanAndSetup(name: String) async throws -> String {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
@@ -693,17 +728,24 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
                 self.txChar = nil
                 self.rxChar = nil
                 self.rxQueue.removeAll()
+                self.discoveredById.removeAll()
+                self.scanSelectScheduled = false
                 self.log("Checking connected & advertising BLE peripherals for \(name) / 0xFF00...")
                 let svc = CBUUID(string: KrConstants.serviceUUIDString)
                 let connected = self.central.retrieveConnectedPeripherals(withServices: [svc])
-                if let existing = connected.first(where: { p in
-                    let pname = p.name ?? ""
-                    return pname == name || pname.localizedCaseInsensitiveContains("mobapad") || connected.count == 1
-                }) {
-                    self.log("Reusing already-connected BLE peripheral: \(existing.name ?? existing.identifier.uuidString)")
-                    self.peripheral = existing
-                    existing.delegate = self
-                    self.central.connect(existing, options: nil)
+                let connMeta = connected.map { (name: $0.name ?? "", hasFF00: true) }
+                do {
+                    if let idx = try Self.selectCandidateIndex(candidates: connMeta, targetName: name) {
+                        let existing = connected[idx]
+                        self.log("Reusing already-connected BLE peripheral: \(existing.name ?? existing.identifier.uuidString)")
+                        self.peripheral = existing
+                        existing.delegate = self
+                        self.central.connect(existing, options: nil)
+                        return
+                    }
+                } catch {
+                    self.connectCont = nil
+                    cont.resume(throwing: error)
                     return
                 }
                 self.central.scanForPeripherals(withServices: [svc], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
@@ -799,12 +841,34 @@ public final class KrBleClient: NSObject, CBCentralManagerDelegate, CBPeripheral
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
         let advSvcs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
         let hasFF00 = advSvcs.contains { $0.uuidString.uppercased().contains("FF00") }
-        if advName == targetName || advName.localizedCaseInsensitiveContains("mobapad") || hasFF00 {
-            log("Found BLE device: \(advName.isEmpty ? peripheral.identifier.uuidString : advName) (RSSI \(RSSI))")
-            self.peripheral = peripheral
-            peripheral.delegate = self
-            central.stopScan()
-            central.connect(peripheral, options: nil)
+        guard Self.matchesTarget(deviceName: advName, hasFF00: hasFF00, targetName: targetName) else {
+            return
+        }
+        discoveredById[peripheral.identifier] = (peripheral: peripheral, name: advName, hasFF00: hasFF00)
+        if !scanSelectScheduled {
+            scanSelectScheduled = true
+            // Brief 0.6 s collection window so co-located controllers on a test bench are detected for ambiguity
+            queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.peripheral == nil, let cont = self.connectCont else { return }
+                let list = Array(self.discoveredById.values)
+                let meta = list.map { (name: $0.name, hasFF00: $0.hasFF00) }
+                do {
+                    guard let idx = try Self.selectCandidateIndex(candidates: meta, targetName: self.targetName) else {
+                        self.scanSelectScheduled = false
+                        return
+                    }
+                    let chosen = list[idx]
+                    self.log("Found BLE device: \(chosen.name.isEmpty ? chosen.peripheral.identifier.uuidString : chosen.name)")
+                    self.peripheral = chosen.peripheral
+                    chosen.peripheral.delegate = self
+                    self.central.stopScan()
+                    self.central.connect(chosen.peripheral, options: nil)
+                } catch {
+                    self.central.stopScan()
+                    self.connectCont = nil
+                    cont.resume(throwing: error)
+                }
+            }
         }
     }
 

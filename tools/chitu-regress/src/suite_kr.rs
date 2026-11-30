@@ -846,6 +846,92 @@ struct KrClient {
     sn: u8,
 }
 
+/// Strict BLE peripheral matcher: when `--ble-name` is non-empty, requires the device's
+/// advertised local name to match the filter (never hijacked by another controller broadcasting FF00).
+pub fn ble_peripheral_matches_filter(
+    local_name: Option<&str>,
+    has_ff00: bool,
+    name_filter: &str,
+) -> bool {
+    let needle = name_filter.trim().to_ascii_lowercase();
+    if !needle.is_empty() {
+        local_name
+            .map(|n| n.to_ascii_lowercase().contains(&needle))
+            .unwrap_or(false)
+    } else {
+        let is_mobapad = local_name
+            .map(|n| n.to_ascii_lowercase().contains("mobapad"))
+            .unwrap_or(false);
+        is_mobapad || has_ff00
+    }
+}
+
+/// Selects a single unambiguous BLE candidate index from discovered `(local_name, has_ff00)` entries.
+pub fn select_ble_candidate(
+    candidates: &[(Option<&str>, bool)],
+    name_filter: &str,
+) -> Result<Option<usize>> {
+    let needle = name_filter.trim().to_ascii_lowercase();
+    let matches: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, has_ff00))| ble_peripheral_matches_filter(*name, *has_ff00, name_filter))
+        .map(|(i, _)| i)
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() == 1 {
+        return Ok(Some(matches[0]));
+    }
+    if !needle.is_empty() {
+        let exact: Vec<usize> = matches
+            .iter()
+            .copied()
+            .filter(|&i| {
+                candidates[i]
+                    .0
+                    .map(|n| n.to_ascii_lowercase() == needle)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Ok(Some(exact[0]));
+        }
+    }
+    let names: Vec<String> = matches
+        .iter()
+        .map(|&i| candidates[i].0.unwrap_or("<unnamed>").to_string())
+        .collect();
+    bail!(
+        "ambiguous BLE match for filter {:?}: {} devices found ({}); pass an exact --ble-name or power off extra controllers",
+        name_filter,
+        matches.len(),
+        names.join(", ")
+    );
+}
+
+/// Validates a `0x07` Key Test idle frame: all 4 stick axes centered (`0x80 +/- 12`) AND zero stuck keys.
+pub fn validate_07_idle_event(ev: &KrTestModeKeyEvent) -> Result<()> {
+    ensure!(
+        ev.lx.abs_diff(0x80) <= 12
+            && ev.ly.abs_diff(0x80) <= 12
+            && ev.rx.abs_diff(0x80) <= 12
+            && ev.ry.abs_diff(0x80) <= 12,
+        "0x07 idle stick center out of range: ({},{},{},{})",
+        ev.lx,
+        ev.ly,
+        ev.rx,
+        ev.ry
+    );
+    ensure!(
+        ev.keys.is_empty(),
+        "0x07 idle check detected stuck key(s): {:?}",
+        ev.keys.iter().map(|&k| kr_key_name(k)).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 impl KrClient {
     async fn connect(opts: &KrOptions) -> Result<Self> {
         match opts.transport {
@@ -905,27 +991,26 @@ impl KrClient {
             .await
             .context("starting BLE scan")?;
 
-        let needle = name_filter.to_ascii_lowercase();
         let deadline = Instant::now() + Duration::from_secs(scan_secs.max(3));
         let mut found: Option<Peripheral> = None;
+        // Brief initial scan settle so multiple co-located controllers can all advertise before selection
+        tokio::time::sleep(Duration::from_millis(600)).await;
 
         while Instant::now() < deadline {
             let peripherals = adapter.peripherals().await?;
+            let mut meta: Vec<(Peripheral, Option<String>, bool)> = Vec::new();
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
-                    let name_match = props
-                        .local_name
-                        .as_deref()
-                        .map(|n| n.to_ascii_lowercase().contains(&needle))
-                        .unwrap_or(false);
                     let svc_match = props.services.contains(&KR_SVC_UUID);
-                    if name_match || svc_match {
-                        found = Some(p);
-                        break;
-                    }
+                    meta.push((p, props.local_name, svc_match));
                 }
             }
-            if found.is_some() {
+            let view: Vec<(Option<&str>, bool)> = meta
+                .iter()
+                .map(|(_, n, s)| (n.as_deref(), *s))
+                .collect();
+            if let Some(idx) = select_ble_candidate(&view, name_filter)? {
+                found = Some(meta.swap_remove(idx).0);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1604,17 +1689,7 @@ pub async fn run_kr_suite(opts: &KrOptions) -> Result<SuiteReport> {
 
         let exit_res = exit_keytest_mode(&mut client).await;
         let ev = combine_keytest_lifecycle(enter_res, test_res, exit_res)?;
-        ensure!(
-            ev.lx.abs_diff(0x80) <= 12
-                && ev.ly.abs_diff(0x80) <= 12
-                && ev.rx.abs_diff(0x80) <= 12
-                && ev.ry.abs_diff(0x80) <= 12,
-            "0x07 idle stick center out of range: ({},{},{},{})",
-            ev.lx,
-            ev.ly,
-            ev.rx,
-            ev.ry
-        );
+        validate_07_idle_event(&ev)?;
         Ok(format!(
             "0x79/01 [{}], 0x07 idle OK sticks=({:#04X},{:#04X},{:#04X},{:#04X}) keys={:?}",
             macro_summary,
@@ -2303,5 +2378,30 @@ mod tests {
         assert!(tr3.on_press_frame(&make_ev(0x01)).1);
         assert!(tr3.on_release_frame(&make_ev(0x00)));
         assert_eq!(tr3.finish(), KeytestKeyVerdict::Passed);
+
+        // KR8 idle check MUST fail when any key is stuck even if sticks are centered!
+        assert!(validate_07_idle_event(&make_ev(0x00)).is_ok());
+        assert!(validate_07_idle_event(&make_ev(0x01)).is_err());
+    }
+
+    #[test]
+    fn ble_selection_honors_ble_name_strictly_and_blocks_multi_device_hijack() {
+        // Another controller broadcasting FF00 MUST NOT hijack explicit `--ble-name`!
+        let cands = [
+            (Some("Mobapad-Pro2-HD-Other"), true),
+            (Some("Mobapad-Pro2-HD-Target"), true),
+        ];
+        assert!(!ble_peripheral_matches_filter(cands[0].0, true, "Mobapad-Pro2-HD-Target"));
+        assert_eq!(
+            select_ble_candidate(&cands, "Mobapad-Pro2-HD-Target").unwrap(),
+            Some(1)
+        );
+        // When target name is absent, another FF00 device MUST NOT be selected
+        assert_eq!(
+            select_ble_candidate(&[cands[0]], "Mobapad-Pro2-HD-Target").unwrap(),
+            None
+        );
+        // Two identical/ambiguous matching controllers -> explicit error instead of writing the wrong one
+        assert!(select_ble_candidate(&cands, "Mobapad-Pro2-HD").is_err());
     }
 }
