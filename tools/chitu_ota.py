@@ -354,6 +354,32 @@ def parse_ble_uboot_ack(pkt: bytes) -> int | None:
     return None
 
 
+def select_ble_target(devs: list, name_substr: str = "Mobapad-Pro2-HD") -> str:
+    """Return unique BLE address matching name_substr, or raise RuntimeError on 0 or >1 matches."""
+    matches: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for d in devs:
+        name = getattr(d, "name", None) or ""
+        addr = getattr(d, "address", None) or ""
+        if name_substr in name and addr and addr not in seen:
+            seen.add(addr)
+            matches.append((addr, name))
+    if not matches:
+        raise RuntimeError(f"{name_substr} not found in BLE scan.")
+    if len(matches) > 1:
+        desc = ", ".join(f"{name} ({addr})" for addr, name in matches)
+        raise RuntimeError(
+            f"Multiple {name_substr} devices found ({desc}); pass --addr to select one."
+        )
+    return matches[0][0]
+
+
+def _count_win_usb_device_ids(multi_sz: str, vid: int = UBOOT_USB_VID, pid: int = UBOOT_USB_PID) -> int:
+    """Count present USB device instances matching VID/PID in a Windows MULTI_SZ list."""
+    prefix = f"USB\\VID_{vid:04X}&PID_{pid:04X}\\"
+    return sum(1 for entry in multi_sz.split("\0") if entry.upper().startswith(prefix))
+
+
 def count_usb_br23_uboot(sys_usb_root: str = "/sys/bus/usb/devices") -> int:
     """Count connected JieLi BR23 UBOOT USB devices (4C4A:2342) without throwing."""
     # 1. Linux sysfs (zero dependencies)
@@ -408,6 +434,31 @@ def count_usb_br23_uboot(sys_usb_root: str = "/sys/bus/usb/devices") -> int:
         except Exception:
             pass
 
+    # 4. Windows native Configuration Manager fallback via cfgmgr32.dll (zero dependencies)
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            cfgmgr32 = ctypes.WinDLL("cfgmgr32")
+            flags = 0x00000100 | 0x00000001  # CM_GETIDLIST_FILTER_PRESENT | FILTER_ENUMERATOR
+            cfgmgr32.CM_Get_Device_ID_List_SizeW.argtypes = [
+                ctypes.POINTER(wintypes.ULONG), wintypes.LPCWSTR, wintypes.ULONG
+            ]
+            cfgmgr32.CM_Get_Device_ID_List_SizeW.restype = wintypes.ULONG
+            cfgmgr32.CM_Get_Device_ID_ListW.argtypes = [
+                wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG
+            ]
+            cfgmgr32.CM_Get_Device_ID_ListW.restype = wintypes.ULONG
+
+            buf_len = wintypes.ULONG(0)
+            if cfgmgr32.CM_Get_Device_ID_List_SizeW(ctypes.byref(buf_len), "USB", flags) == 0 and buf_len.value > 0:
+                buf = ctypes.create_unicode_buffer(buf_len.value)
+                if cfgmgr32.CM_Get_Device_ID_ListW("USB", buf, buf_len.value, flags) == 0:
+                    return _count_win_usb_device_ids(buf[: buf_len.value], UBOOT_USB_VID, UBOOT_USB_PID)
+        except Exception:
+            pass
+
     return 0
 
 
@@ -428,12 +479,10 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
     if not target:
         print("Scanning for 'Mobapad-Pro2-HD'...")
         devs = await BleakScanner.discover(timeout=5.0)
-        for d in devs:
-            if d.name and "Mobapad-Pro2-HD" in d.name:
-                target = d.address
-                break
-        if not target:
-            print("ERROR: Mobapad-Pro2-HD not found in BLE scan.")
+        try:
+            target = select_ble_target(list(devs))
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}")
             return 1
 
     print(f"Connecting to {target}...")
@@ -442,11 +491,14 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
 
     if args.uboot:
         before_uboot = count_usb_br23_uboot()
+        ever_wrote_cmd = False
         last_err: str = "no 0x53/10 UBOOT ACK or 4C4A:2342 USB enumeration observed"
         for attempt in range(1, 5):
+            if ever_wrote_cmd and count_usb_br23_uboot() > before_uboot:
+                print("Confirmed BR23UBOOT1.00 (4c4a:2342) enumerated on USB!")
+                return 0
             while not q_ff02.empty():
                 q_ff02.get_nowait()
-            wrote_cmd = False
             try:
                 async with BleakClient(target, timeout=12.0) as client:
                     has_ff02 = False
@@ -455,7 +507,7 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
                         has_ff02 = True
                     except Exception as exc:
                         print(f"Note: FF02 notify unavailable ({exc}); will verify via USB 4C4A:2342 enumeration.")
-                    wrote_cmd = True
+                    ever_wrote_cmd = True
                     await client.write_gatt_char(
                         UUID_FF01, bytes([0x06, 0x53, 0x10, 0x01, 0x01, 0x02]), response=False
                     )
@@ -486,7 +538,7 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
                         print("Note: Regular USB-C data cable must ALREADY be plugged into the host.")
                         return 0
                     # No FF02 ACK (e.g. FF02 unavailable or device rebooted immediately): confirm via 4C4A:2342 USB!
-                    if await _wait_for_new_uboot_usb(before_uboot, 2.5):
+                    if await _wait_for_new_uboot_usb(before_uboot, 4.0):
                         print("Confirmed BR23UBOOT1.00 (4c4a:2342) enumerated on USB!")
                         return 0
                     last_err = "no 0x53/10 FF02 ACK and 4C4A:2342 did not enumerate on USB"
@@ -494,12 +546,15 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
                     await asyncio.sleep(0.5)
             except Exception as exc:
                 # Device may disconnect BLE immediately upon jumping to USB UBOOT after FF01 write
-                if wrote_cmd and await _wait_for_new_uboot_usb(before_uboot, 2.5):
+                if ever_wrote_cmd and await _wait_for_new_uboot_usb(before_uboot, 4.0):
                     print("Confirmed BR23UBOOT1.00 (4c4a:2342) enumerated on USB!")
                     return 0
                 last_err = str(exc)
                 print(f"Attempt {attempt}/4 failed ({exc}), retrying...")
                 await asyncio.sleep(1.0)
+        if ever_wrote_cmd and count_usb_br23_uboot() > before_uboot:
+            print("Confirmed BR23UBOOT1.00 (4c4a:2342) enumerated on USB!")
+            return 0
         print(f"ERROR: failed to trigger BLE UBOOT after 4 attempts: {last_err}")
         return 1
 

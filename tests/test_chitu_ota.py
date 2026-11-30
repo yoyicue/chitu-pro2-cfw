@@ -296,6 +296,89 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
         self.assertEqual(wr_sil, 4)
         self.assertNotIn("rebooting cleanly", out_sil)
 
+    def test_ble_target_selection_rejects_multiple_controllers_and_requires_addr(self) -> None:
+        import asyncio
+
+        d1 = types.SimpleNamespace(name="Mobapad-Pro2-HD", address="11:22:33:44:55:66")
+        d2 = types.SimpleNamespace(name="Mobapad-Pro2-HD", address="AA:BB:CC:DD:EE:FF")
+        other = types.SimpleNamespace(name="Other-BLE", address="00:00:00:00:00:01")
+
+        self.assertEqual(chitu_ota.select_ble_target([other, d1]), "11:22:33:44:55:66")
+        with self.assertRaises(RuntimeError) as ctx:
+            chitu_ota.select_ble_target([d1, d2])
+        self.assertIn("--addr", str(ctx.exception))
+
+        class FakeScanner:
+            @staticmethod
+            async def discover(timeout: float = 5.0):
+                return [d1, d2]
+
+        class NeverConnectClient:
+            def __init__(self, *_a, **_kw) -> None:
+                raise AssertionError("Must not connect when multiple controllers match")
+
+        fake_bleak = types.SimpleNamespace(BleakClient=NeverConnectClient, BleakScanner=FakeScanner)
+        buf = io.StringIO()
+        args = argparse.Namespace(addr=None, uboot=True, image=None)
+        with mock.patch.dict(sys.modules, {"bleak": fake_bleak}), redirect_stdout(buf):
+            rc = asyncio.run(chitu_ota.run_ble_ota(args))
+        self.assertEqual(rc, 1)
+        self.assertIn("--addr", buf.getvalue())
+
+    def test_ble_uboot_confirms_late_usb_enumeration_after_ble_exits_and_parses_win_ids(self) -> None:
+        import asyncio
+
+        multi_sz = (
+            "USB\\VID_1209&PID_5242\\0001\0"
+            "usb\\vid_4c4a&pid_2342\\6&12345&0&2\0"
+            "USB\\VID_4C4A&PID_2342&MI_00\\7&9999&0&0000\0\0"
+        )
+        self.assertEqual(chitu_ota._count_win_usb_device_ids(multi_sz), 1)
+
+        usb_state = {"count": 0}
+        attempts = {"n": 0}
+
+        class LateUsbBleakClient:
+            def __init__(self, _target: str, timeout: float = 12.0) -> None:
+                pass
+
+            async def __aenter__(self):
+                attempts["n"] += 1
+                if attempts["n"] >= 2:
+                    usb_state["count"] = 1  # Device finished rebooting into USB UBOOT by attempt 2
+                    raise RuntimeError("BLE device disappeared after reboot")
+                return self
+
+            async def __aexit__(self, *_exc) -> None:
+                pass
+
+            async def start_notify(self, _uuid: str, _cb) -> None:
+                raise RuntimeError("FF02 unavailable")
+
+            async def write_gatt_char(self, _uuid: str, _data: bytes, response: bool = False) -> None:
+                return None
+
+        fake_bleak = types.SimpleNamespace(BleakClient=LateUsbBleakClient, BleakScanner=None)
+
+        async def fast_sleep(_s: float) -> None:
+            return None
+
+        async def fast_wait_usb(before: int, _timeout_s: float) -> bool:
+            return chitu_ota.count_usb_br23_uboot() > before
+
+        buf = io.StringIO()
+        args = argparse.Namespace(addr="AA:BB:CC:DD:EE:FF", uboot=True, image=None)
+        with (
+            mock.patch.dict(sys.modules, {"bleak": fake_bleak}),
+            mock.patch.object(chitu_ota.asyncio, "sleep", side_effect=fast_sleep),
+            mock.patch.object(chitu_ota, "count_usb_br23_uboot", side_effect=lambda: usb_state["count"]),
+            mock.patch.object(chitu_ota, "_wait_for_new_uboot_usb", side_effect=fast_wait_usb),
+            redirect_stdout(buf),
+        ):
+            rc = asyncio.run(chitu_ota.run_ble_ota(args))
+        self.assertEqual(rc, 0)
+        self.assertIn("4c4a:2342", buf.getvalue().lower())
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ChituOtaPortSelectionTests)
