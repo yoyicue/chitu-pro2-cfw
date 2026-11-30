@@ -251,17 +251,24 @@ impl Drop for BtRumbleGuard<'_> {
     }
 }
 
-fn find_bt_xbox_hid() -> Option<(u16, String, HidDevice)> {
+fn find_bt_xbox_hid() -> Option<(u16, String, HidDevice, bool)> {
     let api = HidApi::new().ok()?;
     for info in api.device_list() {
         if info.vendor_id() == XBOX_VID
             && (info.product_id() == XBOX_PID_BT_EDR || info.product_id() == XBOX_PID_BLE_HOGP)
         {
             if let Ok(dev) = api.open_path(info.path()) {
+                let is_win_xinputhid = cfg!(windows)
+                    && info
+                        .path()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("&ig_");
                 return Some((
                     info.product_id(),
                     xbox_pid_label(info.product_id()).to_string(),
                     dev,
+                    is_win_xinputhid,
                 ));
             }
         }
@@ -279,6 +286,39 @@ fn find_wired_xbox_hid_pid() -> Option<u16> {
         }
     }
     None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Xb4Verdict {
+    Pass(String),
+    Skip(String),
+    Fail(String),
+}
+
+/// Evaluates XB4 BT Xbox HID 0x01 report:
+/// - macOS / Linux (and non-xinputhid Windows handles): missing 0x01 within wait window is always Fail.
+/// - Windows xinputhid.sys (&IG_xx) after XB2 verified live XInput state: identical idle 0x01 reports
+///   are deduplicated in the kernel driver, so 0 packets at rest is recorded as Skip (never false Pass).
+pub fn evaluate_xb4_bt_report(
+    got: Option<&XboxBtReport1>,
+    allow_pressed: bool,
+    label: &str,
+    pid: u16,
+    win_xinputhid_idle_dedup: bool,
+) -> Xb4Verdict {
+    match got {
+        Some(r) => match validate_xb4_bt_report(Some(r), allow_pressed, label, pid) {
+            Ok(msg) => Xb4Verdict::Pass(msg),
+            Err(err) => Xb4Verdict::Fail(format!("{err:#}")),
+        },
+        None if win_xinputhid_idle_dedup => Xb4Verdict::Skip(format!(
+            "{label}: Windows xinputhid.sys (&IG_xx) deduplicates identical idle 0x01 reports at rest; \
+             XB2 verified live XInput state (nudge a stick to sample raw 0x01)"
+        )),
+        None => Xb4Verdict::Fail(format!(
+            "timed out waiting for BT Xbox 0x01 input report from {label} (0x{pid:04X})"
+        )),
+    }
 }
 
 /// Validates XB4 BT Xbox HID input report (fails if no 0x01 report arrives within the wait window).
@@ -380,7 +420,7 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
         );
     }
 
-    let transport = if let Some((_, ref label, _)) = bt_hid {
+    let transport = if let Some((_, ref label, _, _)) = bt_hid {
         label.clone()
     } else if let Some(pid) = wired_hid_pid {
         xbox_pid_label(pid).to_string()
@@ -419,13 +459,15 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
             wired_hid_pid.map(xbox_pid_label).unwrap_or("none"),
             bt_hid
                 .as_ref()
-                .map(|(_, l, _)| l.as_str())
+                .map(|(_, l, _, _)| l.as_str())
                 .unwrap_or("none")
         ),
         0,
     );
 
     // XB2 & XB3: On Windows, prefer direct XInput1_4 (works in both SSH & desktop); fallback to gilrs
+    #[allow(unused_mut)]
+    let mut xb2_xinput_ok = false;
     #[cfg(windows)]
     let used_xinput = if let Some((ref lib, slot, _)) = xinput_ctx {
         rpt.run_check("XB2", "Win32 XInput Polling & Rest State", || {
@@ -462,6 +504,7 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
                 );
             }
             let dpkt = st1.packet_number.wrapping_sub(st0.packet_number);
+            xb2_xinput_ok = true;
             Ok(format!(
                 "slot#{slot} pkt={} (+{dpkt}), btns=0x{:04X}, LT={} RT={}, sticks=({},{},{},{})",
                 st1.packet_number,
@@ -627,8 +670,9 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
     }
 
     // XB4 & XB5: Direct Wireless BT Xbox HID Input (0x01) + PID Rumble (0x03)
-    if let Some((pid, label, dev)) = bt_hid {
-        rpt.run_check("XB4", "BT Xbox HID Input Report (0x01)", || {
+    if let Some((pid, label, dev, is_win_xinputhid)) = bt_hid {
+        let t0 = Instant::now();
+        let read_res = (|| -> Result<Option<XboxBtReport1>> {
             let mut buf = [0u8; 64];
             let mut got: Option<XboxBtReport1> = None;
             let deadline = Instant::now() + Duration::from_millis(1000);
@@ -639,8 +683,34 @@ pub fn run_xbox_suite(opts: &XboxOptions) -> Result<SuiteReport> {
                     break;
                 }
             }
-            validate_xb4_bt_report(got.as_ref(), opts.allow_pressed, &label, pid)
-        });
+            Ok(got)
+        })();
+        let dt_ms = t0.elapsed().as_millis() as u64;
+        match read_res {
+            Ok(got) => match evaluate_xb4_bt_report(
+                got.as_ref(),
+                opts.allow_pressed,
+                &label,
+                pid,
+                is_win_xinputhid && xb2_xinput_ok,
+            ) {
+                Xb4Verdict::Pass(msg) => {
+                    rpt.record_pass("XB4", "BT Xbox HID Input Report (0x01)", msg, dt_ms)
+                }
+                Xb4Verdict::Skip(msg) => {
+                    rpt.record_skip("XB4", "BT Xbox HID Input Report (0x01)", msg)
+                }
+                Xb4Verdict::Fail(msg) => {
+                    rpt.record_fail("XB4", "BT Xbox HID Input Report (0x01)", msg, dt_ms)
+                }
+            },
+            Err(err) => rpt.record_fail(
+                "XB4",
+                "BT Xbox HID Input Report (0x01)",
+                format!("{err:#}"),
+                dt_ms,
+            ),
+        }
 
         if opts.skip_rumble {
             rpt.record_skip("XB5", "BT Xbox PID Rumble (0x03)", "--skip-rumble set");
@@ -712,6 +782,14 @@ mod tests {
     #[test]
     fn xb4_fails_when_no_0x01_report_arrives() {
         assert!(validate_xb4_bt_report(None, false, "Xbox BLE", 0x0B13).is_err());
+        assert!(matches!(
+            evaluate_xb4_bt_report(None, false, "Xbox Classic BT EDR (045E:02E0)", 0x02E0, false),
+            Xb4Verdict::Fail(_)
+        ));
+        assert!(matches!(
+            evaluate_xb4_bt_report(None, false, "Xbox Classic BT EDR (045E:02E0)", 0x02E0, true),
+            Xb4Verdict::Skip(_)
+        ));
         let ok = XboxBtReport1 {
             lx: 32768,
             ly: 32768,
@@ -723,5 +801,15 @@ mod tests {
             buttons: 0,
         };
         assert!(validate_xb4_bt_report(Some(&ok), false, "Xbox BLE", 0x0B13).is_ok());
+        assert!(matches!(
+            evaluate_xb4_bt_report(
+                Some(&ok),
+                false,
+                "Xbox Classic BT EDR (045E:02E0)",
+                0x02E0,
+                true
+            ),
+            Xb4Verdict::Pass(_)
+        ));
     }
 }
