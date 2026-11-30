@@ -20,6 +20,11 @@ import subprocess
 import sys
 import time
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import pack_chitu  # noqa: E402
+
 ENC_KEY = 0xA80F
 BANK_A_ADDR = 0x003000
 BANK_A_MAX = 0x00079000
@@ -63,10 +68,15 @@ def parse_enc_payload(path: str) -> tuple[bytes, str]:
     raw = open(path, "rb").read()
     if len(raw) < 192:
         raise ValueError(f"Image too small: {len(raw)} B")
+    if not pack_chitu.verify_image(path):
+        raise ValueError(f"Image integrity verification FAILED: {path}")
     hdr_try = xor32_ffff(raw[:32])
     hcrc, flag, dcrc, seq, sz = struct.unpack("<HHHHI", hdr_try[:12])
     if flag == DUAL_BANK_FLAG and hcrc == crc16_jl(hdr_try[2:32]) and sz == len(raw) - 32:
         enc = raw[32:]
+        calc_dcrc = crc16_jl(enc)
+        if calc_dcrc != dcrc:
+            raise ValueError(f"Dual-Bank data CRC-16 mismatch: hdr=0x{dcrc:04x}, calc=0x{calc_dcrc:04x}")
         kind = f"DUAL-BANK _bankA.bin (seq={seq}, bank_dcrc=0x{dcrc:04x})"
     elif raw[16:29] == b"app_area_head":
         enc = enc_scramble(raw)
@@ -84,7 +94,11 @@ def parse_enc_payload(path: str) -> tuple[bytes, str]:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    enc, kind = parse_enc_payload(args.image)
+    try:
+        enc, kind = parse_enc_payload(args.image)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}")
+        return 1
     crc = crc16_jl(enc)
     free_kb = (BANK_A_MAX - (len(enc) + 32)) / 1024.0
     print(f"Image       : {args.image}")
@@ -223,7 +237,34 @@ def find_switch_hidraw_paths(
     return sorted(set(matches))
 
 
+def _cdc_port_exists(port: str) -> bool:
+    if sys.platform == "win32":
+        # Win32 COM device names (e.g. COM5, \\.\COM12) are kernel names, not filesystem paths.
+        return bool(port)
+    return os.path.exists(port)
+
+
 def _send_cdc_uboot(port: str) -> None:
+    try:
+        import serial  # type: ignore
+    except ImportError:
+        serial = None
+
+    if serial is not None:
+        with serial.Serial(port, baudrate=115200, timeout=0.25, write_timeout=1.0) as ser:
+            ser.dtr = True
+            ser.rts = True
+            time.sleep(0.15)
+            ser.write(b"\r\nuboot\r\n")
+            ser.flush()
+            time.sleep(0.25)
+        return
+
+    if sys.platform == "win32" or not hasattr(os, "O_NOCTTY"):
+        raise RuntimeError(
+            "pyserial is required to open CDC serial ports on Windows; install with `pip install pyserial`."
+        )
+
     fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         try:
@@ -253,17 +294,21 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}")
         return 1
 
-    if args.port and (not port or not os.path.exists(port)):
+    if args.port and (not port or not _cdc_port_exists(port)):
         print(f"ERROR: Explicit CDC port not found: {args.port}")
         return 1
 
-    if port and os.path.exists(port):
+    if port and _cdc_port_exists(port):
         print(f"Sending hands-free UBOOT command over verified CDC port {port}...")
-        _send_cdc_uboot(port)
+        try:
+            _send_cdc_uboot(port)
+        except Exception as exc:
+            print(f"ERROR: Failed to send UBOOT command over {port}: {exc}")
+            return 1
         print("OK! Controller is entering BR23UBOOT1.00 (USB ID 4c4a:2342).")
         print(
-            f"Flash Bank A safely with:\n"
-            f'  sudo jluboottool.py --chip BR23 "write 0x{BANK_A_ADDR:04x} <path_to_bankA.bin>" "reset"'
+            "Flash Bank A safely with:\n"
+            "  python3 tools/flash_safe.py flash --backup backup_1m.bin <path_to_bankA.bin>"
         )
         return 0
 
@@ -282,8 +327,8 @@ def cmd_usb_uboot(args: argparse.Namespace) -> int:
                 f.write(pkt)
             print(f"Sent 0x53/10 UBOOT frame over verified hidraw {hidraw}.")
             print(
-                f"Flash Bank A safely with:\n"
-                f'  sudo jluboottool.py --chip BR23 "write 0x{BANK_A_ADDR:04x} <path_to_bankA.bin>" "reset"'
+                "Flash Bank A safely with:\n"
+                "  python3 tools/flash_safe.py flash --backup backup_1m.bin <path_to_bankA.bin>"
             )
             return 0
         except OSError:

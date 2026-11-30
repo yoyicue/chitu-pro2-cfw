@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for tools/chitu_ota.py VID/PID port filtering and usb-uboot safety."""
 import argparse
+import io
 import os
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -121,10 +123,67 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
             found = chitu_ota.find_switch_hidraw_paths(sys_hidraw_root=sys_hid, dev_root=dev_dir)
             self.assertEqual(found, [os.path.join(dev_dir, "hidraw1")])
 
+    def test_inspect_accepts_valid_and_rejects_one_byte_corrupted_bank_a_image(self) -> None:
+        valid_img = os.path.join(REPO_ROOT, "build", "pro2hd", "chitu_pro2_pro2hd_bankA.bin")
+        self.assertTrue(os.path.exists(valid_img), f"Missing built fixture: {valid_img}")
+        self.assertEqual(chitu_ota.cmd_inspect(argparse.Namespace(image=valid_img)), 0)
+
+        with tempfile.TemporaryDirectory(prefix="test_chitu_corrupt_") as tmp:
+            corrupt_path = os.path.join(tmp, "corrupt_bankA.bin")
+            data = bytearray(open(valid_img, "rb").read())
+            data[1024] ^= 0x01
+            open(corrupt_path, "wb").write(data)
+            self.assertNotEqual(chitu_ota.cmd_inspect(argparse.Namespace(image=corrupt_path)), 0)
+
+    def test_usb_uboot_windows_com_port_uses_pyserial_and_hints_flash_safe(self) -> None:
+        writes: list[tuple[str, bytes, bool, bool]] = []
+
+        class FakeSerial:
+            def __init__(self, port: str, baudrate: int = 115200, **_kwargs) -> None:
+                self.port = port
+                self.dtr = False
+                self.rts = False
+                self._buf = bytearray()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc) -> None:
+                writes.append((self.port, bytes(self._buf), self.dtr, self.rts))
+
+            def write(self, data: bytes) -> int:
+                self._buf.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        fake_port = types.SimpleNamespace(device="COM5", vid=0x1209, pid=0x5242)
+        fake_list_ports = types.SimpleNamespace(comports=lambda: [fake_port])
+        fake_serial_tools = types.SimpleNamespace(list_ports=fake_list_ports)
+        fake_serial = types.SimpleNamespace(Serial=FakeSerial, tools=fake_serial_tools)
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.dict(
+                sys.modules,
+                {"serial": fake_serial, "serial.tools": fake_serial_tools, "serial.tools.list_ports": fake_list_ports},
+            ),
+            mock.patch.object(chitu_ota.time, "sleep", lambda _s: None),
+            redirect_stdout(buf),
+        ):
+            rc = chitu_ota.cmd_usb_uboot(argparse.Namespace(port=None))
+        self.assertEqual(rc, 0)
+        self.assertEqual(writes, [("COM5", b"\r\nuboot\r\n", True, True)])
+        out = buf.getvalue()
+        self.assertIn("flash_safe.py flash", out)
+        self.assertNotIn("jluboottool.py", out)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ChituOtaPortSelectionTests)
     res = unittest.TextTestRunner(verbosity=1).run(suite)
     if not res.wasSuccessful():
         sys.exit(1)
-    print(f"[PASS] chitu_ota.py VID/PID CDC & hidraw Port Selection Gates ({res.testsRun}/{res.testsRun})")
+    print(f"[PASS] chitu_ota.py VID/PID, CRC Inspect & Cross-Platform CDC Gates ({res.testsRun}/{res.testsRun})")
