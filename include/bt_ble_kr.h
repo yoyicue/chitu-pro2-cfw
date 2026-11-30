@@ -54,6 +54,7 @@ void bt_ble_kr_set_mac(const uint8_t mac_le[6]);
 void bt_ble_kr_set_battery(uint8_t pct, uint8_t charging);
 void bt_ble_kr_set_sleep_min(uint8_t mins);
 void bt_ble_kr_sync_from_cfg(void);
+void bt_ble_kr_set_shutdown_freeze(uint8_t freeze);
 
 /* Also callable from USB HID `0x05` tunnel or unit tests to process a raw `kr` frame */
 void bt_ble_kr_process_packet(const uint8_t *buf, uint16_t len);

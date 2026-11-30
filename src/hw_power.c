@@ -9,6 +9,7 @@
 #include "asm/power_interface.h"
 #include "board_cfg.h"
 #include "br23_irq.h"
+#include "bt_ble_kr.h"
 #include "bt_core.h"
 #include "cfw_cfg_store.h"
 #include "hw_haptics.h"
@@ -456,8 +457,9 @@ int hw_power_enter_soft_poweroff(hw_sleep_reason_t reason, int force_with_vbus)
     (void)force_with_vbus;
 #endif
 
-    /* Step 0: Drop BT/BLE radios first so no concurrent wireless write can race the final
-     * Flash flush, then drain all pending BT bonds & CFW user config until clean. */
+    /* Step 0: Freeze kr/OTA writes and drop BT/BLE radios first so no concurrent wireless
+     * write can be ACKed or race the final Flash flush, then drain bonds & config until clean. */
+    bt_ble_kr_set_shutdown_freeze(1U);
     bt_core_edr_disconnect();
     bt_core_ble_disconnect();
     bt_core_set_ble_mode(BT_BLE_MODE_OFF);

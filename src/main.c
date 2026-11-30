@@ -171,6 +171,10 @@ static void apply_runtime_cfg(void)
 
 static void flush_all_nv_stores(void)
 {
+    /* Stop accepting new BLE/USB kr/OTA writes BEFORE the final Flash flush so no setting
+     * can be ACKed during any post-flush 20ms..250ms reset/CDC delay window and then lost. */
+    bt_ble_kr_set_shutdown_freeze(1U);
+
     bt_bond_store_stats_t bs;
     bt_sdk_bond_get_stats(&bs);
     if (bs.dirty) {

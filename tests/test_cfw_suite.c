@@ -2491,7 +2491,213 @@ static void test_review_regression_gates(void)
         assert(cfw_cfg_get()->sleep_min == 25U);
     }
 
-    printf("[PASS] Review Regression Gates (19/19: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Shutdown Flush, 122/255-Page Macro Snapshot, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E & 254B 0x6C/11 Budget)\n");
+    /* 20. [P2] Unified `0x3D` + `0x6C/10` 254B budget & legacy >254B shrink allowance */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        for (uint32_t i = 0U; i < CFW_REMAP_SLOTS; i++) {
+            cfg->remap[i].grp_cnt = 0U;
+            memset(cfg->remap[i].grp, 0, sizeof(cfg->remap[i].grp));
+        }
+        /* Build exact 253B table: 14 x 17B (3x3) + 1 x 5B (1x1) + 5 x 2B (empty, incl. M3) = 253B */
+        for (uint32_t i = 0U; i < 14U; i++) {
+            cfg->remap[i].grp_cnt = 3U;
+            for (uint8_t g = 0U; g < 3U; g++) {
+                cfg->remap[i].grp[g].type     = g;
+                cfg->remap[i].grp[g].cnt      = 3U;
+                cfg->remap[i].grp[g].codes[0] = KR_KEY_A;
+                cfg->remap[i].grp[g].codes[1] = KR_KEY_B;
+                cfg->remap[i].grp[g].codes[2] = KR_KEY_X;
+            }
+        }
+        cfg->remap[14].grp_cnt         = 1U;
+        cfg->remap[14].grp[0].type     = 0U;
+        cfg->remap[14].grp[0].cnt      = 1U;
+        cfg->remap[14].grp[0].codes[0] = KR_KEY_Y;
+
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* `0x3D` M3 -> A (+3B -> 256B > 254B) MUST be rejected with status 0x04 without mutating M3 */
+        g_cap_cnt = 0U;
+        uint8_t set3d_over[5] = { 0x05U, 0x3DU, KR_KEY_M3, KR_KEY_A, 0xA1U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set3d_over, sizeof(set3d_over));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x3DU && g_cap_pkts[0].data[2] == 0x04U);
+        assert(cfw_cfg_get_single_remap(KR_KEY_M3) == KR_KEY_NONE);
+
+        /* Legacy oversized 280B config (16 x 17B + 4 x 2B = 280B): MUST allow shrinking/clearing
+         * via `0x6C/10` and `0x3D`, while still rejecting any expanding write above current size */
+        for (uint32_t i = 14U; i < 16U; i++) {
+            cfg->remap[i].grp_cnt = 3U;
+            for (uint8_t g = 0U; g < 3U; g++) {
+                cfg->remap[i].grp[g].type     = g;
+                cfg->remap[i].grp[g].cnt      = 3U;
+                cfg->remap[i].grp[g].codes[0] = KR_KEY_A;
+                cfg->remap[i].grp[g].codes[1] = KR_KEY_B;
+                cfg->remap[i].grp[g].codes[2] = KR_KEY_X;
+            }
+        }
+        /* Clear slot 0 via `0x6C/10` (280B -> 265B, shrinking) -> MUST succeed (0x00) */
+        g_cap_cnt = 0U;
+        uint8_t clr0[7] = { 0x07U, 0x6CU, 0x10U, 0x00U, cfg->remap[0].src_kr, 0x00U, 0xA2U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, clr0, sizeof(clr0));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x6CU && g_cap_pkts[0].data[4] == 0x00U);
+        assert(cfg->remap[0].grp_cnt == 0U);
+
+        /* While still >254B (265B), expanding M3 (265B -> 269B) MUST be rejected (0x04) */
+        g_cap_cnt = 0U;
+        uint8_t exp_m3[11] = { 0x0BU, 0x6CU, 0x10U, 0x00U, KR_KEY_M3, 0x01U, 0x00U, 0x02U, KR_KEY_L, KR_KEY_R, 0xA3U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, exp_m3, sizeof(exp_m3));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x6CU && g_cap_pkts[0].data[4] == 0x04U);
+
+        /* Clear slot 1 via `0x3D` (265B -> 250B <= 254B) -> MUST succeed (0x00) */
+        g_cap_cnt = 0U;
+        uint8_t clr1_3d[5] = { 0x05U, 0x3DU, cfg->remap[1].src_kr, KR_KEY_NONE, 0xA4U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, clr1_3d, sizeof(clr1_3d));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x3DU && g_cap_pkts[0].data[2] == 0x00U);
+        assert(cfg->remap[1].grp_cnt == 0U);
+    }
+
+    /* 21. [P2] USB stalled `0x79/01` NEVER blocks concurrent BLE `0x79/01` or BLE `0x02` GetMode */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        for (uint8_t m = 0U; m < CFW_MACRO_SLOTS; m++) {
+            cfg->macro[m].enabled        = 1U;
+            cfg->macro[m].trigger_method = 1U;
+            cfg->macro[m].cycle_ms       = 500U + m;
+            cfg->macro[m].step_count     = CFW_MACRO_MAX_STEPS;
+            for (uint8_t s = 0U; s < CFW_MACRO_MAX_STEPS; s++) {
+                cfg->macro[m].steps[s].hold_ms  = 25U;
+                cfg->macro[m].steps[s].gap_ms   = 25U;
+                cfg->macro[m].steps[s].key_mask = GP_BTN_A;
+            }
+        }
+        bt_ble_kr_reset_usb_tunnel();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* Start USB 0x79/01 and DO NOT pop USB replies (USB host paused polling!) */
+        uint8_t q79_usb[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0xB1U };
+        bt_ble_kr_process_usb_packet(q79_usb, sizeof(q79_usb));
+
+        /* Immediately issue BLE 0x79/01 + BLE 0x02 GetMode while USB is still stalled */
+        g_cap_cnt = 0U;
+        uint8_t q79_ble[5] = { 0x05U, 0x79U, 0x01U, 0x03U, 0xB2U };
+        uint8_t q02_ble[3] = { 0x03U, 0x02U, 0xB3U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q79_ble, sizeof(q79_ble));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, q02_ble, sizeof(q02_ble));
+        for (uint32_t i = 0U; i < 16U; i++) {
+            bt_ble_kr_run_in_btstack();
+        }
+        /* BLE MUST complete all 122 pages of 0x79/01 AND answer 0x02 while USB is still stalled! */
+        assert(g_cap_cnt == 123U);
+        assert(g_cap_pkts[0].data[1] == 0x79U && g_cap_pkts[0].data[3] == 122U && g_cap_pkts[0].data[4] == 1U);
+        assert(g_cap_pkts[121].data[1] == 0x79U && g_cap_pkts[121].data[4] == 122U);
+        assert(g_cap_pkts[122].data[1] == 0x02U && g_cap_pkts[122].data[3] == 0xB3U);
+
+        /* Now resume USB draining -> USB STILL gets all 122 intact pages from its own snapshot */
+        uint32_t usb_pages = 0U;
+        uint8_t up[20], ulen = 0U;
+        while (bt_ble_kr_pop_usb_reply(up, &ulen)) {
+            assert(up[1] == 0x79U && up[2] == 0x01U && up[3] == 122U);
+            usb_pages++;
+            assert(up[4] == (uint8_t)usb_pages);
+        }
+        assert(usb_pages == 122U);
+        bt_ble_kr_reset_usb_tunnel();
+    }
+
+    /* 22. [P2] Disconnecting BLE (or USB) during macro recording NEVER leaks 0x48/0x49 to other transport */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        bt_ble_kr_reset_usb_tunnel();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* Activate unrelated USB kr client */
+        uint8_t q02_usb[3] = { 0x03U, 0x02U, 0xC1U };
+        bt_ble_kr_process_usb_packet(q02_usb, sizeof(q02_usb));
+        uint8_t up[20], ulen = 0U;
+        while (bt_ble_kr_pop_usb_reply(up, &ulen)) {}
+
+        /* Start BLE macro recording, capture 1 step, then disconnect BLE BEFORE bt_ble_kr_tick() */
+        uint8_t rec_start[4] = { 0x04U, 0x46U, 0x00U, 0xC2U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, rec_start, sizeof(rec_start));
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+        raw_st.buttons = GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 220U);
+        bt_ble_kr_on_disconnect();
+
+        /* Tick kr -> unrelated USB client MUST receive ZERO 0x48 or 0x49 tail packets! */
+        bt_ble_kr_tick(&out_st, &raw_st, 240U);
+        bt_ble_kr_tick(&out_st, &raw_st, 260U);
+        assert(!bt_ble_kr_pop_usb_reply(up, &ulen));
+
+        /* Symmetric: USB starts recording, records 1 step, USB resets -> BLE gets ZERO 0x48/0x49 */
+        bt_ble_kr_on_connect(0x0040U);
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+        bt_ble_kr_process_usb_packet(rec_start, sizeof(rec_start));
+        while (bt_ble_kr_pop_usb_reply(up, &ulen)) {}
+        raw_st.buttons = GP_BTN_B;
+        cfw_input_engine_tick(&raw_st, &out_st, 300U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 420U);
+        bt_ble_kr_reset_usb_tunnel();
+        g_cap_cnt = 0U;
+        bt_ble_kr_tick(&out_st, &raw_st, 440U);
+        bt_ble_kr_run_in_btstack();
+        assert(g_cap_cnt == 0U);
+    }
+
+    /* 23. [P2] Pre-reset shutdown freeze rejects late BLE & USB writes during post-flush delay window */
+    {
+        memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+        assert(cfw_cfg_store_init() == 0);
+        bt_ble_kr_reset_usb_tunnel();
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        /* Normal write before freeze succeeds & persists */
+        uint8_t set15[6] = { 0x06U, 0x33U, 0x01U, 0x00U, 15U, 0xD1U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set15, sizeof(set15));
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].data[1] == 0x33U && g_cap_pkts[0].data[4] == 0x00U);
+
+        /* Freeze + final flush (exact sequence before 20ms/80ms/250ms reboot wait) */
+        bt_ble_kr_set_shutdown_freeze(1U);
+        assert(cfw_cfg_flush_until_clean() == 0);
+
+        /* Late BLE & USB writes during post-flush delay MUST NOT be ACKed or mutate persisted config */
+        uint8_t set25_ble[6] = { 0x06U, 0x33U, 0x01U, 0x00U, 25U, 0xD2U };
+        uint8_t set30_usb[6] = { 0x06U, 0x33U, 0x01U, 0x00U, 30U, 0xD3U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set25_ble, sizeof(set25_ble));
+        bt_ble_kr_process_usb_packet(set30_usb, sizeof(set30_usb));
+        uint8_t up[20], ulen = 0U;
+        assert(g_cap_cnt == 0U);
+        assert(!bt_ble_kr_pop_usb_reply(up, &ulen));
+        assert(cfw_cfg_get()->sleep_min == 15U);
+        cfw_cfg_stats_t cs;
+        cfw_cfg_get_stats(&cs);
+        assert(cs.dirty == 0U);
+
+        /* Simulated reboot reads back 15m cleanly */
+        assert(cfw_cfg_store_init() == 0);
+        assert(cfw_cfg_get()->sleep_min == 15U);
+        bt_ble_kr_set_shutdown_freeze(0U);
+    }
+
+    printf("[PASS] Review Regression Gates (23/23: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec)\n");
 }
 
 int main(int argc, char **argv)
