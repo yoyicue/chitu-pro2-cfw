@@ -259,6 +259,10 @@ pub struct SwitchSession {
 
 impl SwitchSession {
     pub fn open(pref: SwitchTransportPref) -> Result<Self> {
+        Self::open_with_guard(pref, false)
+    }
+
+    pub fn open_with_guard(pref: SwitchTransportPref, require_unique: bool) -> Result<Self> {
         let api = HidApi::new().context("initializing hidapi")?;
         let mut candidates = Vec::new();
         for info in api.device_list() {
@@ -280,6 +284,12 @@ impl SwitchSession {
             !candidates.is_empty(),
             "No Nintendo Switch Pro Controller (057E:2009) found for transport {pref:?}. \
              Switch rear selector to NS (wired or paired over Bluetooth)."
+        );
+        ensure!(
+            !require_unique || candidates.len() == 1,
+            "Found {} Switch Pro (057E:2009) devices while --test-spi-write is enabled; \
+             pass --transport usb|bt or connect only the target controller",
+            candidates.len()
         );
 
         // Prefer USB over BT in Auto mode if both are present.
@@ -551,15 +561,15 @@ pub fn evaluate_sw7_imu_frames(frames: &[SwitchReport30]) -> Result<String> {
         max_g <= 250,
         "rest gyro peak={max_g} LSB (>250 LSB; keep controller still on desk)"
     );
-    // Detect frozen IMU or neutral fault-recovery placeholder (0, 0, 4096, 0, 0, 0):
-    // a live MEMS sensor always exhibits >=1 LSB thermal jitter across a multi-frame capture.
-    let first = frames[0].imu[0];
-    let total_samples = frames.len() * 3;
-    let any_variation = frames.iter().flat_map(|f| f.imu.iter()).any(|s| *s != first);
-    if total_samples >= 6 {
+    // Detect frozen IMU or neutral fault-recovery placeholder (0, 0, 4096, 0, 0, 0)
+    // in the same tail window used for gravity and rest-gyro checks.
+    let first = tail[0].imu[0];
+    let tail_samples = tail.len() * 3;
+    let any_variation = tail.iter().flat_map(|f| f.imu.iter()).any(|s| *s != first);
+    if tail_samples >= 6 {
         ensure!(
             any_variation,
-            "all {total_samples} IMU samples are bit-identical A=({},{},{}) G=({},{},{}) — sensor appears frozen or in fault fallback",
+            "last {tail_samples} IMU samples are bit-identical A=({},{},{}) G=({},{},{}) — sensor appears frozen or in fault fallback",
             first.ax, first.ay, first.az, first.gx, first.gy, first.gz
         );
     }
@@ -590,9 +600,9 @@ where
     w_args[0..4].copy_from_slice(&0x6050u32.to_le_bytes());
     w_args[4] = 3;
     w_args[5..8].copy_from_slice(&probe);
-    let _ = send_subcmd(0x11, &w_args)?;
+    let write_res = send_subcmd(0x11, &w_args);
 
-    let verify_res = (|| -> Result<()> {
+    let verify_res = write_res.and_then(|_| {
         let rb_ack = send_subcmd(0x10, &r_args)?;
         let rb = parse_spi_read_ack(&rb_ack, 0x6050, 13)?;
         ensure!(
@@ -602,9 +612,9 @@ where
             &rb[0..3]
         );
         Ok(())
-    })();
+    });
 
-    // Always restore original 0x6050 body color bytes before returning
+    // Always restore original 0x6050 body color bytes even if probe write ACK timed out
     let mut restore_args = [0u8; 8];
     restore_args[0..4].copy_from_slice(&0x6050u32.to_le_bytes());
     restore_args[4] = 3;
@@ -626,7 +636,7 @@ where
 }
 
 pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
-    let mut sess = SwitchSession::open(opts.transport)?;
+    let mut sess = SwitchSession::open_with_guard(opts.transport, opts.test_spi_write)?;
     let transport_label = sess.transport_label.clone();
     let mut rpt = SuiteReport::new("switch", &transport_label);
 
@@ -1049,6 +1059,15 @@ mod tests {
             "SW7 must reject bit-identical fault placeholder frames!"
         );
 
+        // Stuck nonzero gyro transitioning into a frozen tail fault fallback must also fail
+        let stuck = ImuSample { ax: 0, ay: 0, az: 4096, gx: 0, gy: 0, gz: 500 };
+        let mut mid_freeze = vec![mk_frame(stuck); 15];
+        mid_freeze.extend(vec![mk_frame(fault); 10]);
+        assert!(
+            evaluate_sw7_imu_frames(&mid_freeze).is_err(),
+            "SW7 must reject captures whose tail settled into a frozen fault placeholder!"
+        );
+
         let mut live_frames = frozen_frames.clone();
         live_frames[5].imu[1].az = 4094;
         live_frames[5].imu[1].gz = 2;
@@ -1067,6 +1086,36 @@ mod tests {
             Ok(ack)
         });
         assert!(shadowed.is_err(), "SW4 roundtrip must fail when 0x6050 ignores writes");
+
+        // Dropped ACK on probe write must still attempt restore of original color
+        let mut mem_timeout = [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00];
+        let mut writes = 0usize;
+        let dropped = run_sw4_color_roundtrip(|sub, args| {
+            let mut ack = vec![0u8; 49];
+            ack[0] = 0x21;
+            ack[13] = if sub == 0x10 { 0x90 } else { 0x80 };
+            ack[14] = sub;
+            if sub == 0x10 {
+                ack[15..20].copy_from_slice(&args[0..5]);
+                ack[20..33].copy_from_slice(&mem_timeout);
+                Ok(ack)
+            } else if sub == 0x11 && args.len() >= 8 {
+                mem_timeout[0..3].copy_from_slice(&args[5..8]);
+                writes += 1;
+                if writes == 1 {
+                    anyhow::bail!("simulated dropped 0x11 ACK after device write");
+                }
+                Ok(ack)
+            } else {
+                Ok(ack)
+            }
+        });
+        assert!(dropped.is_err());
+        assert_eq!(
+            &mem_timeout[0..3],
+            &[0xAA, 0xBB, 0xCC],
+            "SW4 must restore original 0x6050 color even when probe write ACK times out"
+        );
 
         let mut mem = [0x32u8; 13];
         let live = run_sw4_color_roundtrip(|sub, args| {
