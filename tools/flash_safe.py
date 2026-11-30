@@ -166,8 +166,11 @@ def _build_uboot_cmd(args: argparse.Namespace, commands: list[str] | None, unbuf
         tool_script = tool[-1] if len(tool) >= 1 else ""
         if tool_script and os.path.exists(tool_script):
             fetch_deps.patch_uboot_tool_win32(os.path.dirname(os.path.abspath(tool_script)))
-    if unbuffered and len(tool) >= 2 and os.path.basename(tool[0]).lower().startswith("python"):
-        tool = [tool[0], "-u"] + tool[1:]
+    if len(tool) >= 2 and os.path.basename(tool[0]).lower().startswith("python"):
+        py_flags = ["-X", "utf8"]
+        if unbuffered:
+            py_flags.append("-u")
+        tool = [tool[0]] + py_flags + tool[1:]
     cmd = ([] if not args.sudo else ["sudo"]) + tool
     if args.device:
         cmd += ["--device", args.device]
@@ -177,10 +180,17 @@ def _build_uboot_cmd(args: argparse.Namespace, commands: list[str] | None, unbuf
     return cmd
 
 
+def _utf8_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def run_uboot(args: argparse.Namespace, commands: list[str]) -> None:
     cmd = _build_uboot_cmd(args, commands, unbuffered=False)
     print("Running:", " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=_utf8_subprocess_env())
 
 
 class UbootSession:
@@ -281,6 +291,7 @@ class UbootSession:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
+            env=_utf8_subprocess_env(),
         )
         t = threading.Thread(target=self._reader_loop, args=(self._proc.stdout,), daemon=True)
         t.start()

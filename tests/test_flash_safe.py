@@ -382,6 +382,39 @@ class FlashSafeTests(unittest.TestCase):
         self.assertEqual(os.path.getsize(out_path), flash_safe.FLASH_SIZE)
         self.assertGreaterEqual(os.path.getsize(cfg_path), 0x370)
 
+    def test_backup_forces_utf8_subprocess_encoding_for_non_ascii_temp_dir(self) -> None:
+        # Simulates Windows Chinese username %TEMP% where parent writes UTF-8 paths to child stdin
+        tmp, args, env_patch, _ = self._setup_fake_uboot(
+            [("/dev/sg0", self.valid_bank, self.km_unit_a)],
+            cmd="backup",
+        )
+        cjk_tmp = os.path.join(tmp, "测试用户_临时目录")
+        os.makedirs(cjk_tmp, exist_ok=True)
+        out_path = os.path.join(cjk_tmp, "备份_1m.bin")
+        args.out = out_path
+
+        # Verify _build_uboot_cmd injects `-X utf8` and _utf8_subprocess_env sets UTF-8 vars
+        with mock.patch.object(sys, "platform", "win32"):
+            cmd = flash_safe._build_uboot_cmd(args, None, unbuffered=True)
+        self.assertIn("-X", cmd)
+        self.assertIn("utf8", cmd)
+        utf8_env = flash_safe._utf8_subprocess_env()
+        self.assertEqual(utf8_env["PYTHONUTF8"], "1")
+        self.assertEqual(utf8_env["PYTHONIOENCODING"], "utf-8")
+
+        # Run full backup under hostile non-UTF-8 ambient env (PYTHONIOENCODING=ascii, PYTHONUTF8=0)
+        # with non-ASCII temp dir and non-ASCII destination path — would raise UnicodeDecodeError
+        # without flash_safe.py's UTF-8 override!
+        env_patch = dict(env_patch, TMPDIR=cjk_tmp, TEMP=cjk_tmp, PYTHONIOENCODING="ascii", PYTHONUTF8="0")
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.dict(os.environ, env_patch),
+            mock.patch.object(tempfile, "tempdir", cjk_tmp),
+        ):
+            rc = flash_safe.cmd_backup(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(os.path.getsize(out_path), flash_safe.FLASH_SIZE)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(FlashSafeTests)
