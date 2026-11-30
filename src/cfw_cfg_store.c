@@ -159,6 +159,7 @@ static void populate_defaults(cfw_cfg_t *c, int keep_cal)
     /* Motion defaults */
     c->motion.sw_6axis   = 1U;
     c->motion.map_sw     = 0U;
+    c->motion.sens       = 20U;
     c->motion.map_model  = 2U;
     c->motion.horiz_axis = 0U;
     c->motion.x_prop     = 50U;

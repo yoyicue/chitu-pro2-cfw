@@ -436,13 +436,13 @@ static void shape_stick_pair(int16_t *io_x, int16_t *io_y, uint32_t s_idx,
     uint32_t in_1000  = (mag >= 32767U) ? 1000U : ((mag * 1000U) / 32767U);
     uint32_t out_1000 = curve_on ? eval_curve3_1000(in_1000, sc->pt_x, sc->pt_y) : in_1000;
 
-    if (sc->dead_comp > 0U && sc->dead_comp < 100U && out_1000 > 0U) {
-        uint32_t dc = (uint32_t)sc->dead_comp * 10U;
+    if (sc->dead_comp > 0U && out_1000 > 0U) {
+        uint32_t dc = ((sc->dead_comp > 100U) ? 100U : (uint32_t)sc->dead_comp) * 10U;
         out_1000 = dc + ((out_1000 * (1000U - dc)) / 1000U);
     }
-    if (sc->dead_back_comp > 0U && sc->dead_back_comp < 50U && out_1000 > 0U) {
-        uint32_t bc = (uint32_t)sc->dead_back_comp * 10U;
-        if (out_1000 > (1000U - bc)) {
+    if (sc->dead_back_comp > 0U && out_1000 > 0U) {
+        uint32_t bc = ((sc->dead_back_comp > 100U) ? 100U : (uint32_t)sc->dead_back_comp) * 10U;
+        if (bc >= 1000U || out_1000 >= (1000U - bc)) {
             out_1000 = 1000U;
         } else {
             out_1000 = (out_1000 * 1000U) / (1000U - bc);
@@ -937,6 +937,14 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
     *out = *raw_in;
     const cfw_cfg_t *cfg = cfw_cfg_get();
 
+    /* Uniformly mask native 6-axis IMU output before any early-return branch
+     * (stick calibration, on-controller macro record, CFG modifier hold) */
+    if (cfg->motion.sw_6axis == 2U) {
+        for (uint32_t s = 0U; s < 3U; s++) {
+            out->imu_ring[s] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
+        }
+    }
+
     /* 0. Suppress gameplay output while Hall stick calibration is sampling */
     if (hw_input_stick_cal_is_active()) {
         out->buttons = 0U;
@@ -1297,13 +1305,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         rx = dst_rx; ry = dst_ry;
     }
 
-    /* 8. Optional 6-Axis Gyro -> Stick Aim Assist (`0x5B` / `0x6A`) & Native 6-Axis Switch */
-    if (cfg->motion.sw_6axis == 2U) {
-        for (uint32_t s = 0U; s < 3U; s++) {
-            out->imu_ring[s] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
-        }
-    }
-
+    /* 8. Optional 6-Axis Gyro -> Stick Aim Assist (`0x5B` / `0x6A`) */
     int motion_on = 0;
     if (cfg->motion.map_sw == 1U) {
         if (cfg->motion.method == 0U) {
@@ -1325,7 +1327,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
     }
 
     if (motion_on) {
-        uint16_t sens = cfg->motion.sens ? cfg->motion.sens : 20U;
+        uint16_t sens = cfg->motion.sens;
         if (cfg->motion.sec_sw == 1U) {
             int sk = raw_kr_is_pressed(cfg->motion.sec_key, raw_btns, raw_udlr);
             int sec_on = 0;
@@ -1338,7 +1340,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
                 g_prev_motion_sec_key = (uint8_t)sk;
                 sec_on = g_motion_sec_latched ? 1 : 0;
             }
-            if (sec_on && cfg->motion.sec_sens > 0U) {
+            if (sec_on) {
                 sens = cfg->motion.sec_sens;
             }
         }
@@ -1484,7 +1486,8 @@ int cfw_input_needs_imu_sample(int wired_xbox, int imu_cal_active)
     if (!wired_xbox || imu_cal_active) {
         return 1;
     }
-    return (cfg->motion.sw_6axis == 1U || cfg->motion.map_sw == 1U) ? 1 : 0;
+    /* Wired Xbox USB carries no native Switch 6-axis IMU; only sample for gyro aim-assist */
+    return (cfg->motion.map_sw == 1U) ? 1 : 0;
 }
 
 void cfw_input_get_status(cfw_input_status_t *out)

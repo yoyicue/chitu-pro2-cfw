@@ -3841,7 +3841,119 @@ static void test_review_regression_gates(void)
         assert(hw_input_normalize_axis(2048U, &short_cal, 0, 0U, 5U, 95U) == 0);
     }
 
-    printf("[PASS] Review Regression Gates (45/45: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation)\n");
+    /* 46. Disabling native 6-axis (`sw_6axis == 2`) masks IMU across CFG, stick cal & on-ctrl macro rec */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_mut()->motion.sw_6axis = 2U;
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+        for (uint32_t s = 0U; s < 3U; s++) {
+            raw_st.imu_ring[s] = (gp_imu_sample_t){ 100, -200, 4096, 500, -600, 1200 };
+        }
+
+        /* 46a. Normal gameplay path */
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        assert(out_st.imu_ring[2].gx == 0 && out_st.imu_ring[2].gy == 0 && out_st.imu_ring[2].gz == 0);
+
+        /* 46b. Holding CFG modifier */
+        raw_st.buttons = GP_BTN_CFG;
+        cfw_input_engine_tick(&raw_st, &out_st, 105U);
+        assert(out_st.imu_ring[2].gx == 0 && out_st.imu_ring[2].gy == 0 && out_st.imu_ring[2].gz == 0);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 110U);
+
+        /* 46c. Active Hall stick calibration */
+        hw_input_stick_cal_start();
+        cfw_input_engine_tick(&raw_st, &out_st, 115U);
+        assert(out_st.imu_ring[2].gx == 0 && out_st.imu_ring[2].gy == 0 && out_st.imu_ring[2].gz == 0);
+        hw_input_stick_cal_cancel();
+
+        /* 46d. Active on-controller macro recording (hold M3 for 3000 ms) */
+        raw_st.buttons = GP_BTN_M3;
+        cfw_input_engine_tick(&raw_st, &out_st, 200U);
+        cfw_input_engine_tick(&raw_st, &out_st, 3300U);
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 3350U);
+        cfw_input_status_t st_rec;
+        cfw_input_get_status(&st_rec);
+        assert(st_rec.macro_recording == (uint8_t)CFW_MACRO_REC_ON_CTRL);
+        assert(out_st.imu_ring[2].gx == 0 && out_st.imu_ring[2].gy == 0 && out_st.imu_ring[2].gz == 0);
+        cfw_input_engine_reset_state();
+    }
+
+    /* 47. Wired Xbox default config (`sw_6axis=1, map_sw=0`) skips 5ms IMU polling unless aim-assist/cal active */
+    {
+        cfw_cfg_reset_defaults(1);
+        assert(cfw_cfg_get()->motion.sw_6axis == 1U && cfw_cfg_get()->motion.map_sw == 0U);
+        assert(cfw_input_needs_imu_sample(1, 0) == 0);
+        assert(cfw_input_needs_imu_sample(1, 1) == 1);
+        assert(cfw_input_needs_imu_sample(0, 0) == 1);
+        cfw_cfg_mut()->motion.map_sw = 1U;
+        assert(cfw_input_needs_imu_sample(1, 0) == 1);
+    }
+
+    /* 48. Motion sensitivity 0/1/20 & stick dead_comp(99->100) / dead_back_comp(49->50->100) are monotonic */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        assert(cfg->motion.sens == 20U);
+        cfg->motion.map_sw     = 1U;
+        cfg->motion.method     = 0U;
+        cfg->motion.map_model  = 2U;
+        cfg->motion.horiz_axis = 0U;
+        cfg->motion.deadzone   = 0U;
+        cfg->motion.x_prop     = 50U;
+        cfg->motion.y_prop     = 50U;
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, -500 };
+
+        cfg->motion.sens = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        int16_t rx_s0 = out_st.rx;
+        cfg->motion.sens = 1U;
+        cfw_input_engine_tick(&raw_st, &out_st, 105U);
+        int16_t rx_s1 = out_st.rx;
+        cfg->motion.sens = 20U;
+        cfw_input_engine_tick(&raw_st, &out_st, 110U);
+        int16_t rx_s20 = out_st.rx;
+        assert(rx_s0 == 0 && rx_s1 == 156 && rx_s20 == 3125);
+
+        /* Stick dead_comp 99 -> 100 and dead_back_comp 49 -> 50 -> 100 MUST never drop */
+        cfg->motion.map_sw = 0U;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+        raw_st.lx   = 8192; /* quarter deflection */
+
+        cfg->stick[0].dead_comp      = 99U;
+        cfg->stick[0].dead_back_comp = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 200U);
+        int16_t lx_dc99 = out_st.lx;
+        cfg->stick[0].dead_comp = 100U;
+        cfw_input_engine_tick(&raw_st, &out_st, 205U);
+        int16_t lx_dc100 = out_st.lx;
+        assert(lx_dc99 >= 32400 && lx_dc100 == 32767 && lx_dc100 >= lx_dc99);
+
+        cfg->stick[0].dead_comp      = 0U;
+        cfg->stick[0].dead_back_comp = 49U;
+        cfw_input_engine_tick(&raw_st, &out_st, 210U);
+        int16_t lx_bc49 = out_st.lx;
+        cfg->stick[0].dead_back_comp = 50U;
+        cfw_input_engine_tick(&raw_st, &out_st, 215U);
+        int16_t lx_bc50 = out_st.lx;
+        cfg->stick[0].dead_back_comp = 100U;
+        cfw_input_engine_tick(&raw_st, &out_st, 220U);
+        int16_t lx_bc100 = out_st.lx;
+        assert(lx_bc49 > 15000 && lx_bc50 >= lx_bc49 && lx_bc100 == 32767);
+    }
+
+    printf("[PASS] Review Regression Gates (48/48: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp)\n");
 }
 
 int main(int argc, char **argv)
