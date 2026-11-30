@@ -3953,7 +3953,61 @@ static void test_review_regression_gates(void)
         assert(lx_bc49 > 15000 && lx_bc50 >= lx_bc49 && lx_bc100 == 32767);
     }
 
-    printf("[PASS] Review Regression Gates (48/48: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp)\n");
+    /* 49. Stale IMU DRDY zeroes gyro after 100 ms & calibration ALWAYS times out at 15 s */
+    {
+        uint8_t stale_cnt = 0U;
+        gp_imu_sample_t smp = { 0, 0, 4096, 0, 0, -500 };
+        /* Brief 1-tick miss holds sample smoothly without micro-stutter */
+        hw_imu_apply_stale_guard(&stale_cnt, 0, &smp);
+        assert(stale_cnt == 1U && smp.gz == -500);
+        /* Fresh sample resets counter */
+        hw_imu_apply_stale_guard(&stale_cnt, 1, &smp);
+        assert(stale_cnt == 0U && smp.gz == -500);
+        /* 20 consecutive misses (100 ms) neutralizes stuck angular velocity */
+        for (uint32_t k = 0U; k < HW_IMU_STALE_LIMIT; k++) {
+            hw_imu_apply_stale_guard(&stale_cnt, 0, &smp);
+        }
+        assert(stale_cnt == HW_IMU_STALE_LIMIT && smp.gx == 0 && smp.gy == 0 && smp.gz == 0 && smp.az == 4096);
+
+        /* IMU calibration timeout MUST fire at 15000 ms even when no fresh samples arrive */
+        g_mock_ms = 50000U;
+        hw_imu_cal_start(g_mock_ms);
+        assert(hw_imu_cal_is_active() == 1U);
+        int16_t off_out[6];
+        int cal_ok = -1;
+        g_mock_ms = 64999U;
+        assert(hw_imu_cal_consume_result(off_out, &cal_ok) == 0);
+        assert(hw_imu_cal_is_active() == 1U);
+        g_mock_ms = 65000U;
+        assert(hw_imu_cal_consume_result(off_out, &cal_ok) == 1 && cal_ok == 0);
+        assert(hw_imu_cal_is_active() == 0U);
+    }
+
+    /* 50. Wireless Switch gyro-only motion keeps idle sleep timer awake while desk noise still sleeps */
+    {
+        hw_power_sleep_fsm_t fsm;
+        uint8_t st_out = 0U;
+        uint32_t idle_out = 0U, to_out = 0U;
+        hw_power_sleep_fsm_init(&fsm, 1000U, 0U);
+
+        /* Desk resting noise (<=250 LSB) is NOT activity */
+        assert(hw_power_input_is_active(0U, 8U, 0, 0, 0, 0, 1U, 120, -180, 240) == 0U);
+        /* Real gyro aiming motion (>400 LSB) IS activity when gyro is enabled, NOT when disabled */
+        assert(hw_power_input_is_active(0U, 8U, 0, 0, 0, 0, 1U, 0, 0, 600) == 1U);
+        assert(hw_power_input_is_active(0U, 8U, 0, 0, 0, 0, 0U, 0, 0, 600) == 0U);
+
+        /* Simulate 90s continuous gyro-only aiming with sleep_min = 1 -> stays awake! */
+        for (uint32_t t = 5000U; t <= 90000U; t += 5000U) {
+            if (hw_power_input_is_active(0U, 8U, 0, 0, 0, 0, 1U, 0, 0, 700)) {
+                hw_power_sleep_fsm_note_activity(&fsm, t);
+            }
+            assert(hw_power_sleep_fsm_eval(&fsm, t, 0U, 0U, 1U, 0U, 1U, &st_out, &idle_out, &to_out) == HW_SLEEP_NONE);
+        }
+        /* Stop moving (desk noise only) -> sleeps after 60 s */
+        assert(hw_power_sleep_fsm_eval(&fsm, 150000U, 0U, 0U, 1U, 0U, 1U, &st_out, &idle_out, &to_out) == HW_SLEEP_IDLE_TIMEOUT);
+    }
+
+    printf("[PASS] Review Regression Gates (50/50: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake)\n");
 }
 
 int main(int argc, char **argv)

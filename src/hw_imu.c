@@ -22,6 +22,7 @@ static hw_imu_info_t g_imu;
 #if defined(BOARD_PRO2HD)
 static uint32_t      g_imu_last_reprobe_ms;
 static uint8_t       g_imu_consec_err;
+static uint8_t       g_imu_drdy_miss;
 #endif
 
 static uint8_t  g_cal_done;
@@ -173,8 +174,19 @@ uint8_t hw_imu_cal_is_active(void)
     return g_imu.calibrating;
 }
 
+static void imu_check_cal_timeout(uint32_t now)
+{
+    if (g_imu.calibrating && (uint32_t)(now - g_cal_start_ms) >= IMU_CAL_TIMEOUT_MS) {
+        g_imu.calibrating   = 0U;
+        g_imu.cal_still_cnt = 0U;
+        g_cal_ok            = 0;
+        g_cal_done          = 1U;
+    }
+}
+
 int hw_imu_cal_consume_result(int16_t out_off6[6], int *ok_out)
 {
+    imu_check_cal_timeout(br23_millis());
     if (!g_cal_done) {
         return 0;
     }
@@ -648,6 +660,8 @@ int hw_imu_init(void)
         g_imu.who_reg       = d->who_reg;
         g_imu.who_val       = who;
         g_imu.name          = d->name;
+        g_imu_consec_err    = 0U;
+        g_imu_drdy_miss     = 0U;
         i2c_bus_release();
         return 1;
     }
@@ -665,19 +679,16 @@ static int16_t decode_s16(const uint8_t *p, uint8_t is_le)
 
 int hw_imu_read(gp_imu_sample_t *out_sample)
 {
+    uint32_t now = br23_millis();
+    imu_check_cal_timeout(now);
+
     if (!g_imu.detected || g_imu.table_idx >= IMU_TABLE_LEN) {
-        /* Auto-retry IMU probe every 250 ms (matches stock 0.22 state 0) so cold-boot
-         * PB11 3.3V ramp / sensor POR never permanently disables 6-axis motion! */
-        uint32_t now = br23_millis();
+        /* Auto-retry IMU probe every 250 ms so cold-boot PB11 3.3V ramp / sensor POR
+         * never permanently disables 6-axis motion. */
         if ((uint32_t)(now - g_imu_last_reprobe_ms) >= 250U) {
             (void)hw_imu_init();
         }
         if (!g_imu.detected || g_imu.table_idx >= IMU_TABLE_LEN) {
-            if (g_imu.calibrating && (uint32_t)(now - g_cal_start_ms) >= IMU_CAL_TIMEOUT_MS) {
-                g_imu.calibrating = 0U;
-                g_cal_ok          = 0;
-                g_cal_done        = 1U;
-            }
             return 0;
         }
     }
@@ -698,14 +709,23 @@ int hw_imu_read(gp_imu_sample_t *out_sample)
             if (++g_imu_consec_err >= 20U) {
                 g_imu_consec_err      = 0U;
                 g_imu.detected        = 0U;
-                g_imu_last_reprobe_ms = br23_millis();
+                g_imu_last_reprobe_ms = now;
             }
             return 0;
         }
         if ((drdy & 0x01U) == 0U) {
             i2c_bus_release();
+            if (++g_imu_drdy_miss >= HW_IMU_STALE_LIMIT) {
+                g_imu_drdy_miss       = 0U;
+                g_imu.raw_gx          = 0;
+                g_imu.raw_gy          = 0;
+                g_imu.raw_gz          = 0;
+                g_imu.detected        = 0U;
+                g_imu_last_reprobe_ms = now;
+            }
             return 0;
         }
+        g_imu_drdy_miss = 0U;
     }
     int ok1 = i2c_read_burst_locked(d->addr8_w, d->acc_reg, &buf[0], 6U);
     int ok2 = i2c_read_burst_locked(gyr_addr,   d->gyr_reg, &buf[6], 6U);

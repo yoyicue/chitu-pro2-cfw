@@ -97,6 +97,28 @@ const char *hw_power_reason_str(hw_sleep_reason_t r);
 /* Disconnected wireless idle timeout (30 s) & OFF-switch slide debounce (700 ms) */
 #define HW_POWER_DISCONN_SLEEP_MS      30000U
 #define HW_POWER_OFF_SW_SLEEP_DELAY_MS 700U
+#define HW_POWER_STICK_ACT_THRESH      4900
+#define HW_POWER_GYRO_ACT_THRESH       400 /* ~28 deg/s, safely above <=250 LSB desk noise */
+
+static inline uint8_t hw_power_input_is_active(uint32_t raw_buttons, uint8_t raw_dpad,
+                                               int16_t lx, int16_t ly, int16_t rx, int16_t ry,
+                                               uint8_t gyro_en,
+                                               int16_t gx, int16_t gy, int16_t gz)
+{
+    if (raw_buttons != 0U || raw_dpad != 8U ||
+        lx > HW_POWER_STICK_ACT_THRESH || lx < -HW_POWER_STICK_ACT_THRESH ||
+        ly > HW_POWER_STICK_ACT_THRESH || ly < -HW_POWER_STICK_ACT_THRESH ||
+        rx > HW_POWER_STICK_ACT_THRESH || rx < -HW_POWER_STICK_ACT_THRESH ||
+        ry > HW_POWER_STICK_ACT_THRESH || ry < -HW_POWER_STICK_ACT_THRESH) {
+        return 1U;
+    }
+    if (gyro_en && (gx > HW_POWER_GYRO_ACT_THRESH || gx < -HW_POWER_GYRO_ACT_THRESH ||
+                    gy > HW_POWER_GYRO_ACT_THRESH || gy < -HW_POWER_GYRO_ACT_THRESH ||
+                    gz > HW_POWER_GYRO_ACT_THRESH || gz < -HW_POWER_GYRO_ACT_THRESH)) {
+        return 1U;
+    }
+    return 0U;
+}
 
 /* Pure host-testable auto-sleep timer FSM (used directly by hw_power.c) */
 typedef struct {

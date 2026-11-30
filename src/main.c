@@ -1898,6 +1898,7 @@ void cfw_main(void)
     uint32_t last_btn_ms      = now0;
     uint32_t last_hap_ms      = now0;
     uint32_t last_imu_ms      = now0;
+    uint8_t  imu_stale_cnt    = 0U;
     uint32_t last_edr_ms      = now0;
     uint32_t last_ns_ms       = now0;
     uint32_t last_bat_ms      = now0;
@@ -2167,11 +2168,14 @@ void cfw_main(void)
                 }
             }
 
-            if (g_raw_state.buttons != 0U || g_raw_state.dpad != 8U ||
-                g_state.lx > 4900 || g_state.lx < -4900 ||
-                g_state.ly > 4900 || g_state.ly < -4900 ||
-                g_state.rx > 4900 || g_state.rx < -4900 ||
-                g_state.ry > 4900 || g_state.ry < -4900) {
+            const cfw_cfg_t *act_cfg = cfw_cfg_get();
+            uint8_t gyro_act_en = (act_cfg->motion.sw_6axis != 2U || act_cfg->motion.map_sw == 1U) ? 1U : 0U;
+            if (hw_power_input_is_active(g_raw_state.buttons, g_raw_state.dpad,
+                                         g_state.lx, g_state.ly, g_state.rx, g_state.ry,
+                                         gyro_act_en,
+                                         g_raw_state.imu_ring[2].gx,
+                                         g_raw_state.imu_ring[2].gy,
+                                         g_raw_state.imu_ring[2].gz)) {
                 hw_power_note_activity(now);
             }
         }
@@ -2196,7 +2200,8 @@ void cfw_main(void)
             g_state.imu_seq = g_raw_state.imu_seq;
             if (need_imu) {
                 gp_imu_sample_t smp = g_raw_state.imu_ring[2];
-                (void)hw_imu_read(&smp);
+                int imu_ok = hw_imu_read(&smp);
+                hw_imu_apply_stale_guard(&imu_stale_cnt, imu_ok, &smp);
                 g_raw_state.imu_ring[0] = g_raw_state.imu_ring[1];
                 g_raw_state.imu_ring[1] = g_raw_state.imu_ring[2];
                 g_raw_state.imu_ring[2] = smp;
@@ -2206,6 +2211,7 @@ void cfw_main(void)
                     g_state.imu_ring[2] = g_raw_state.imu_ring[2];
                 }
             } else {
+                imu_stale_cnt = 0U;
                 for (uint32_t s = 0U; s < 3U; s++) {
                     g_raw_state.imu_ring[s] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
                 }

@@ -49,6 +49,23 @@ int16_t hw_imu_scale_gyro(uint8_t chip_id, int16_t val);
 /* Poll one 6-axis sample into out_sample (and updates internal hw_imu_info_t). Returns 1 on OK. */
 int  hw_imu_read(gp_imu_sample_t *out_sample);
 
+/* Consecutive failed/non-DRDY 5 ms polls (~100 ms) before zeroing stale gyro velocity */
+#define HW_IMU_STALE_LIMIT 20U
+
+static inline void hw_imu_apply_stale_guard(uint8_t *stale_cnt, int read_ok, gp_imu_sample_t *smp)
+{
+    if (read_ok) {
+        *stale_cnt = 0U;
+        return;
+    }
+    if (*stale_cnt < HW_IMU_STALE_LIMIT) {
+        (*stale_cnt)++;
+    }
+    if (*stale_cnt >= HW_IMU_STALE_LIMIT && smp != 0) {
+        *smp = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, 0 };
+    }
+}
+
 /* Non-blocking 6-axis static self-calibration (+/-256 LSB stillness window for ~2.0 s):
  *   - hw_imu_cal_start() begins sampling;
  *   - hw_imu_cal_consume_result() returns 1 when finished (*ok_out=1 on success, 0 on timeout). */
