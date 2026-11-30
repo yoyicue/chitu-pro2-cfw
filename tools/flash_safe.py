@@ -90,10 +90,7 @@ def validate_bank_b_bytes(bank_b_raw: bytes) -> dict:
     }
 
 
-def validate_backup_1m(path: str) -> dict:
-    if not os.path.exists(path):
-        raise ValueError(f"Backup file not found: {path}")
-    raw = open(path, "rb").read()
+def validate_backup_1m_bytes(raw: bytes) -> dict:
     if len(raw) != FLASH_SIZE:
         raise ValueError(f"Backup size {len(raw)} B != expected 1 MiB ({FLASH_SIZE} B)")
 
@@ -104,6 +101,53 @@ def validate_backup_1m(path: str) -> dict:
 
     # 2. Verify Bank B (0x07C000) recovery image header & CRC-16
     return validate_bank_b_bytes(raw[BANK_B_ADDR:BANK_B_END_LIMIT])
+
+
+def validate_backup_1m(path: str) -> dict:
+    if not os.path.exists(path):
+        raise ValueError(f"Backup file not found: {path}")
+    with open(path, "rb") as f:
+        raw = f.read()
+    return validate_backup_1m_bytes(raw)
+
+
+def _atomic_write_bytes(dst_path: str, data: bytes) -> None:
+    """Write `data` to a same-directory temp file, fsync, and atomically replace `dst_path`."""
+    dst_abs = os.path.abspath(dst_path)
+    dst_dir = os.path.dirname(dst_abs) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst_dir,
+            prefix=f".{os.path.basename(dst_abs)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dst_abs)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _paths_collide(path_a: str, path_b: str) -> bool:
+    if os.path.realpath(path_a) == os.path.realpath(path_b):
+        return True
+    if os.path.exists(path_a) and os.path.exists(path_b):
+        try:
+            return os.path.samefile(path_a, path_b)
+        except OSError:
+            return False
+    return False
 
 
 def _build_uboot_cmd(args: argparse.Namespace, commands: list[str] | None, unbuffered: bool = False) -> list[str]:
@@ -283,16 +327,34 @@ class UbootSession:
 
 def cmd_backup(args: argparse.Namespace) -> int:
     out = os.path.abspath(args.out)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    run_uboot(args, [f"read 0x0 0x100000 {out}"])
-    info = validate_backup_1m(out)
-    print(f"[PASS] Full 1 MiB Flash backup verified: {out}")
-    print(f"       Bank B Stock image: seq={info['bank_b_seq']}, size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}")
+    if os.path.isdir(out):
+        raise ValueError(f"Backup output path is a directory: {out}")
+
+    cfg_path: str | None = None
     if args.extract_cfg:
-        cfg = pack_chitu.extract_cfg_tool(out)
         cfg_path = os.path.abspath(args.extract_cfg)
-        open(cfg_path, "wb").write(cfg)
-        print(f"[PASS] Extracted {len(cfg)} B cfg_tool.bin -> {cfg_path}")
+        if os.path.isdir(cfg_path):
+            raise ValueError(f"Config extract path is a directory: {cfg_path}")
+        if _paths_collide(out, cfg_path):
+            raise ValueError("--extract-cfg and --out must not resolve to the same file!")
+
+    with tempfile.TemporaryDirectory(prefix="chitu_backup_") as tmpdir:
+        stage_path = os.path.join(tmpdir, "backup_1m.bin")
+        with UbootSession(args) as sess:
+            sess.run_cmd(f"read 0x0 0x{FLASH_SIZE:x} {stage_path}", timeout=180.0)
+        if not os.path.exists(stage_path):
+            raise RuntimeError("UBOOT session did not produce 1 MiB backup file!")
+        with open(stage_path, "rb") as f:
+            raw = f.read()
+        info = validate_backup_1m_bytes(raw)
+        cfg_bytes = pack_chitu.extract_cfg_tool(stage_path) if cfg_path is not None else None
+
+    _atomic_write_bytes(out, raw)
+    print(f"[PASS] Full 1 MiB Flash backup verified: {out}")
+    print(f"       Bank B recovery image: seq={info['bank_b_seq']}, size={info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x}")
+    if cfg_path is not None and cfg_bytes is not None:
+        _atomic_write_bytes(cfg_path, cfg_bytes)
+        print(f"[PASS] Extracted {len(cfg_bytes)} B cfg_tool.bin -> {cfg_path}")
     return 0
 
 
@@ -321,40 +383,67 @@ def _verify_live_bank_b_in_session(sess: UbootSession, tmpdir: str) -> dict:
 
 def cmd_flash(args: argparse.Namespace) -> int:
     print("Step 1/4: Verifying mandatory 1 MiB backup & Bank B recovery image...")
-    info = validate_backup_1m(args.backup)
-    backup_key_mac = open(args.backup, "rb").read()[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
+    if not os.path.exists(args.backup):
+        raise ValueError(f"Backup file not found: {args.backup}")
+    with open(args.backup, "rb") as f:
+        backup_raw = f.read()
+    info = validate_backup_1m_bytes(backup_raw)
+    backup_key_mac = backup_raw[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
     print(f"  [OK] Backup valid (Bank B seq={info['bank_b_seq']}, {info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x})")
 
-    print("Step 2/4: Verifying target Bank-A CFW image...")
-    img = os.path.abspath(args.image)
-    if not pack_chitu.verify_image(img):
-        raise ValueError(f"CFW image verification FAILED: {img}")
-    raw = open(img, "rb").read()
-    hdr = pack_chitu.xor32_fixed_ffff(raw[:32])
-    _, flag, _, _, _ = struct.unpack("<HHHHI", hdr[:12])
-    if flag != pack_chitu.DUAL_BANK_FLAG:
-        raise ValueError("Refusing to flash: image must be a Dual-Bank `_bankA.bin` (with 32B 0xFE7F header)!")
-    if len(raw) > pack_chitu.BANK_MAX_SIZE:
-        raise ValueError(f"Refusing to flash: image {len(raw)} B exceeds Bank A limit {pack_chitu.BANK_MAX_SIZE} B!")
+    print("Step 2/4: Snapshotting & verifying target Bank-A CFW image...")
+    img_src = os.path.abspath(args.image)
+    if not os.path.exists(img_src):
+        raise ValueError(f"CFW image not found: {img_src}")
+    with open(img_src, "rb") as f:
+        img_raw = f.read()
 
-    print("Step 3/4: Opening single-device UBOOT session to verify live key_mac ownership & live Bank B...")
-    with tempfile.TemporaryDirectory(prefix="chitu_flash_") as tmpdir, UbootSession(args) as sess:
-        km_path = os.path.join(tmpdir, "live_key_mac.bin")
-        sess.run_cmd(f"read 0x{KEY_MAC_ADDR:x} 0x1000 {km_path}")
-        if not os.path.exists(km_path):
-            raise RuntimeError("UBOOT session did not produce live key_mac dump!")
-        live_key_mac = open(km_path, "rb").read()
-        if len(live_key_mac) != 0x1000 or live_key_mac != backup_key_mac:
-            raise ValueError(
-                "Connected controller key_mac (0x0FF000) does not match --backup; "
-                "refusing to flash with another controller's backup!"
-            )
-        print("  [OK] Live controller key_mac (0x0FF000) matches supplied --backup!")
-        _verify_live_bank_b_in_session(sess, tmpdir)
+    with tempfile.TemporaryDirectory(prefix="chitu_flash_") as tmpdir:
+        snap_img = os.path.join(tmpdir, "bankA_verified_snapshot.bin")
+        with open(snap_img, "wb") as f:
+            f.write(img_raw)
+            f.flush()
+            os.fsync(f.fileno())
 
-        print("Step 4/4: Flashing ONLY Bank A (0x003000) on the SAME verified device — Bank B & key_mac UNTOUCHED...")
-        sess.run_cmd(f"write 0x{BANK_A_ADDR:x} {img}")
-        sess.finish_with_reset()
+        if not pack_chitu.verify_image(snap_img):
+            raise ValueError(f"CFW image verification FAILED: {img_src}")
+        if len(img_raw) < 32:
+            raise ValueError("Refusing to flash: image too short for 32B dual-bank header!")
+        hdr = pack_chitu.xor32_fixed_ffff(img_raw[:32])
+        hcrc, flag, _, bank_a_seq, sz = struct.unpack("<HHHHI", hdr[:12])
+        if (
+            flag != pack_chitu.DUAL_BANK_FLAG
+            or hcrc != pack_chitu.crc16_jl(hdr[2:32])
+            or sz != len(img_raw) - 32
+        ):
+            raise ValueError("Refusing to flash: image must be a Dual-Bank `_bankA.bin` (with valid 32B 0xFE7F header)!")
+        if len(img_raw) > pack_chitu.BANK_MAX_SIZE:
+            raise ValueError(f"Refusing to flash: image {len(img_raw)} B exceeds Bank A limit {pack_chitu.BANK_MAX_SIZE} B!")
+
+        print("Step 3/4: Opening single-device UBOOT session to verify live key_mac ownership & live Bank B...")
+        with UbootSession(args) as sess:
+            km_path = os.path.join(tmpdir, "live_key_mac.bin")
+            sess.run_cmd(f"read 0x{KEY_MAC_ADDR:x} 0x1000 {km_path}")
+            if not os.path.exists(km_path):
+                raise RuntimeError("UBOOT session did not produce live key_mac dump!")
+            live_key_mac = open(km_path, "rb").read()
+            if len(live_key_mac) != 0x1000 or live_key_mac != backup_key_mac:
+                raise ValueError(
+                    "Connected controller key_mac (0x0FF000) does not match --backup; "
+                    "refusing to flash with another controller's backup!"
+                )
+            print("  [OK] Live controller key_mac (0x0FF000) matches supplied --backup!")
+            live_b = _verify_live_bank_b_in_session(sess, tmpdir)
+            if bank_a_seq <= live_b["bank_b_seq"]:
+                raise ValueError(
+                    f"Refusing to flash: Bank-A image seq={bank_a_seq} must be strictly higher than "
+                    f"live Bank-B seq={live_b['bank_b_seq']} so the bootloader selects Bank A; "
+                    f"repack with BANK_SEQ={live_b['bank_b_seq'] + 1} (or --seq {live_b['bank_b_seq'] + 1})!"
+                )
+
+            print("Step 4/4: Flashing ONLY Bank A (0x003000) from verified snapshot — Bank B & key_mac UNTOUCHED...")
+            sess.run_cmd(f"write 0x{BANK_A_ADDR:x} {snap_img}")
+            sess.finish_with_reset()
 
     print("[DONE] Bank A flashed & controller reset!")
     return 0

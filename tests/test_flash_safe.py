@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for tools/flash_safe.py single-device live Bank-B flash & rollback gates."""
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -13,9 +14,10 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
 
 import flash_safe  # noqa: E402
+import pack_chitu  # noqa: E402
 
 FAKE_UBOOT_SCRIPT = r'''
-import json, os, sys
+import hashlib, json, os, sys
 
 cfg_path = os.environ["FAKE_UBOOT_CFG"]
 log_path = os.environ["FAKE_UBOOT_LOG"]
@@ -44,6 +46,11 @@ dev = devices[min(sess_idx, len(devices) - 1)]
 dev_id = dev["id"]
 bank_b_bytes = open(dev["bank_b_path"], "rb").read()
 key_mac_bytes = open(dev["key_mac_path"], "rb").read()
+full_1m_path = dev.get("full_1m_path")
+full_1m_bytes = open(full_1m_path, "rb").read() if full_1m_path else b""
+mutate_on_bank_b = cfg.get("mutate_path_on_bank_b_read")
+abort_backup_bytes = cfg.get("abort_backup_after_bytes")
+
 state["events"].append({"session": sess_idx, "device": dev_id, "cmd": "__OPEN__"})
 json.dump(state, open(log_path, "w", encoding="utf-8"))
 
@@ -56,15 +63,25 @@ while True:
     cmd = line.strip()
     if not cmd:
         continue
-    state["events"].append({"session": sess_idx, "device": dev_id, "cmd": cmd})
-    json.dump(state, open(log_path, "w", encoding="utf-8"))
+    ev = {"session": sess_idx, "device": dev_id, "cmd": cmd}
     parts = cmd.split()
     op = parts[0]
     if op == "read":
         addr = int(parts[1], 0)
         length = int(parts[2], 0)
         out_path = parts[3]
-        if addr == 0x07C000:
+        if addr == 0x0 and length == 0x100000:
+            if abort_backup_bytes is not None:
+                open(out_path, "wb").write(full_1m_bytes[:abort_backup_bytes])
+                state["events"].append(ev)
+                json.dump(state, open(log_path, "w", encoding="utf-8"))
+                print("SCSIException: USB disconnected mid-read", flush=True)
+                sys.exit(1)
+            src = full_1m_bytes
+        elif addr == 0x07C000:
+            if mutate_on_bank_b:
+                # Simulate parallel build overwriting the caller's image path mid-flight!
+                open(mutate_on_bank_b, "wb").write(b"MUTATED_PARALLEL_BUILD_PAYLOAD" * 1024)
             src = bank_b_bytes
         elif addr == 0x0FF000:
             src = key_mac_bytes
@@ -74,14 +91,25 @@ while True:
         if len(data) < length:
             data = data + b"\xFF" * (length - len(data))
         open(out_path, "wb").write(data)
-    elif op in ("erase", "write"):
+    elif op == "write":
+        wpath = parts[2]
+        wbytes = open(wpath, "rb").read()
+        ev["written_sha256"] = hashlib.sha256(wbytes).hexdigest()
+        ev["written_len"] = len(wbytes)
+    elif op == "erase":
         pass
     elif op == "reset":
+        state["events"].append(ev)
+        json.dump(state, open(log_path, "w", encoding="utf-8"))
         print("<!> Exiting.. reset ok", flush=True)
         break
     elif op == "exit":
+        state["events"].append(ev)
+        json.dump(state, open(log_path, "w", encoding="utf-8"))
         print("Bye!", flush=True)
         break
+    state["events"].append(ev)
+    json.dump(state, open(log_path, "w", encoding="utf-8"))
 '''
 
 
@@ -96,7 +124,10 @@ class FlashSafeTests(unittest.TestCase):
         if not os.path.exists(img_path):
             raise FileNotFoundError(f"Built Bank-A image not found for test fixture: {img_path}")
         cls.img_path = os.path.abspath(img_path)
-        cls.valid_bank = open(cls.img_path, "rb").read()
+        cls.valid_bank_a = open(cls.img_path, "rb").read()
+        # Real devices ship Bank B with a lower seq (e.g. seq=2) than Bank A (default seq=3)
+        cls.valid_bank = pack_chitu.make_bank_header(cls.valid_bank_a[32:], 2) + cls.valid_bank_a[32:]
+        cls.valid_bank_seq3 = cls.valid_bank_a
         cls.km_unit_a = (b"\x11\x22\x33\x44\x55\x66" + b"\xAA" * (0x1000 - 6))
         cls.km_unit_b = (b"\x66\x55\x44\x33\x22\x11" + b"\xBB" * (0x1000 - 6))
 
@@ -114,6 +145,9 @@ class FlashSafeTests(unittest.TestCase):
         multi_dev_prompt: bool = False,
         cmd: str = "rollback",
         backup_path: str | None = None,
+        extra_cfg: dict | None = None,
+        out_path: str | None = None,
+        extract_cfg: str | None = None,
     ):
         tmp = tempfile.TemporaryDirectory(prefix="test_flash_safe_")
         self.addCleanup(tmp.cleanup)
@@ -125,13 +159,18 @@ class FlashSafeTests(unittest.TestCase):
             kpath = os.path.join(tmp.name, f"dev{idx}_km.bin")
             open(bpath, "wb").write(bank_b)
             open(kpath, "wb").write(km)
-            cfg_devs.append({"id": dev_id, "bank_b_path": bpath, "key_mac_path": kpath})
+            full_path = os.path.join(tmp.name, f"dev{idx}_full1m.bin")
+            buf1m = bytearray(b"\xFF" * flash_safe.FLASH_SIZE)
+            buf1m[flash_safe.BANK_B_ADDR : flash_safe.BANK_B_ADDR + len(bank_b)] = bank_b
+            buf1m[flash_safe.KEY_MAC_ADDR : flash_safe.KEY_MAC_ADDR + 0x1000] = km
+            open(full_path, "wb").write(buf1m)
+            cfg_devs.append({"id": dev_id, "bank_b_path": bpath, "key_mac_path": kpath, "full_1m_path": full_path})
         cfg_path = os.path.join(tmp.name, "cfg.json")
         log_path = os.path.join(tmp.name, "log.json")
-        json.dump(
-            {"devices": cfg_devs, "multi_dev_prompt": multi_dev_prompt},
-            open(cfg_path, "w", encoding="utf-8"),
-        )
+        cfg_obj = {"devices": cfg_devs, "multi_dev_prompt": multi_dev_prompt}
+        if extra_cfg:
+            cfg_obj.update(extra_cfg)
+        json.dump(cfg_obj, open(cfg_path, "w", encoding="utf-8"))
         args = argparse.Namespace(
             device=None,
             uboot_tool=tool_path,
@@ -139,6 +178,8 @@ class FlashSafeTests(unittest.TestCase):
             cmd=cmd,
             backup=backup_path,
             image=self.img_path,
+            out=out_path,
+            extract_cfg=extract_cfg,
         )
         env_patch = {"FAKE_UBOOT_CFG": cfg_path, "FAKE_UBOOT_LOG": log_path}
         return tmp.name, args, env_patch, log_path
@@ -239,8 +280,107 @@ class FlashSafeTests(unittest.TestCase):
         cmds = [e["cmd"] for e in log["events"]]
         self.assertTrue(any(c.startswith("read 0xff000 0x1000 ") for c in cmds))
         self.assertTrue(any(c.startswith("read 0x7c000 0x1000 ") for c in cmds))
-        self.assertTrue(any(c.startswith(f"write 0x3000 {self.img_path}") for c in cmds))
+        write_evs = [e for e in log["events"] if e["cmd"].startswith("write 0x3000 ")]
+        self.assertEqual(len(write_evs), 1)
+        self.assertEqual(write_evs[0]["written_sha256"], hashlib.sha256(self.valid_bank_a).hexdigest())
         self.assertIn("reset", cmds)
+
+    def test_flash_writes_verified_snapshot_even_if_source_image_mutates_mid_flight(self) -> None:
+        # Simulate parallel build overwriting args.image while Step 3 reads live Bank B!
+        tmp = tempfile.TemporaryDirectory(prefix="test_flash_toctou_")
+        self.addCleanup(tmp.cleanup)
+        mutable_img = os.path.join(tmp.name, "mutable_bankA.bin")
+        open(mutable_img, "wb").write(self.valid_bank_a)
+        expected_sha = hashlib.sha256(self.valid_bank_a).hexdigest()
+
+        tdir, args, env_patch, log_path = self._setup_fake_uboot(
+            [("/dev/sg0", self.valid_bank, self.km_unit_a)],
+            cmd="flash",
+            extra_cfg={"mutate_path_on_bank_b_read": mutable_img},
+        )
+        args.backup = self._make_backup_1m(tdir, self.valid_bank, self.km_unit_a)
+        args.image = mutable_img
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            rc = flash_safe.cmd_flash(args)
+        self.assertEqual(rc, 0)
+        # Confirm caller's file was indeed mutated mid-flight, yet UBOOT wrote the verified snapshot!
+        self.assertNotEqual(hashlib.sha256(open(mutable_img, "rb").read()).hexdigest(), expected_sha)
+        log = json.load(open(log_path, "r", encoding="utf-8"))
+        write_evs = [e for e in log["events"] if e["cmd"].startswith("write 0x3000 ")]
+        self.assertEqual(len(write_evs), 1)
+        self.assertEqual(write_evs[0]["written_sha256"], expected_sha)
+
+    def test_flash_refuses_bank_a_seq_not_higher_than_live_bank_b_seq(self) -> None:
+        # Live Bank B has seq=3; BOTH seq=1 (<3) and seq=3 (==3) must be refused!
+        tmp = tempfile.TemporaryDirectory(prefix="test_flash_seq_")
+        self.addCleanup(tmp.cleanup)
+        enc_payload = self.valid_bank_a[32:]
+        low_seq_img = os.path.join(tmp.name, "seq1_bankA.bin")
+        open(low_seq_img, "wb").write(pack_chitu.make_bank_header(enc_payload, 1) + enc_payload)
+
+        for cand_img, expect_str in ((low_seq_img, "seq=1"), (self.img_path, "seq=3")):
+            tdir, args, env_patch, log_path = self._setup_fake_uboot(
+                [("/dev/sg0", self.valid_bank_seq3, self.km_unit_a)],
+                cmd="flash",
+            )
+            args.backup = self._make_backup_1m(tdir, self.valid_bank_seq3, self.km_unit_a)
+            args.image = cand_img
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+                with self.assertRaises(ValueError) as ctx:
+                    flash_safe.cmd_flash(args)
+            self.assertIn(expect_str, str(ctx.exception))
+            log = json.load(open(log_path, "r", encoding="utf-8"))
+            for ev in log["events"]:
+                self.assertFalse(ev["cmd"].startswith("write"))
+
+    def test_backup_disconnect_preserves_existing_valid_backup_atomically(self) -> None:
+        # Pre-populate existing verified 1 MiB backup at `out`; simulate USB disconnect after 4 KiB
+        tmp, args, env_patch, _ = self._setup_fake_uboot(
+            [("/dev/sg0", self.valid_bank, self.km_unit_a)],
+            cmd="backup",
+            extra_cfg={"abort_backup_after_bytes": 4096},
+        )
+        existing = self._make_backup_1m(tmp, self.valid_bank, self.km_unit_a)
+        orig_sha = hashlib.sha256(open(existing, "rb").read()).hexdigest()
+        args.out = existing
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            with self.assertRaises(RuntimeError):
+                flash_safe.cmd_backup(args)
+        # Existing 1 MiB verified backup MUST remain 100% intact!
+        self.assertEqual(os.path.getsize(existing), flash_safe.FLASH_SIZE)
+        self.assertEqual(hashlib.sha256(open(existing, "rb").read()).hexdigest(), orig_sha)
+
+    def test_backup_refuses_extract_cfg_colliding_with_out_path(self) -> None:
+        tmp, args, env_patch, log_path = self._setup_fake_uboot(
+            [("/dev/sg0", self.valid_bank, self.km_unit_a)],
+            cmd="backup",
+        )
+        out_path = os.path.join(tmp, "same.bin")
+        link_path = os.path.join(tmp, "same_link.bin")
+        os.symlink(out_path, link_path)
+        args.out = out_path
+        args.extract_cfg = link_path
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            with self.assertRaises(ValueError) as ctx:
+                flash_safe.cmd_backup(args)
+        self.assertIn("same file", str(ctx.exception))
+        # Must fail BEFORE spawning UBOOT at all!
+        self.assertFalse(os.path.exists(log_path))
+
+    def test_backup_atomic_writes_verified_1m_and_extracts_cfg_tool(self) -> None:
+        tmp, args, env_patch, _ = self._setup_fake_uboot(
+            [("/dev/sg0", self.valid_bank, self.km_unit_a)],
+            cmd="backup",
+        )
+        out_path = os.path.join(tmp, "fresh_backup.bin")
+        cfg_path = os.path.join(tmp, "cfg_tool.bin")
+        args.out = out_path
+        args.extract_cfg = cfg_path
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            rc = flash_safe.cmd_backup(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(os.path.getsize(out_path), flash_safe.FLASH_SIZE)
+        self.assertGreaterEqual(os.path.getsize(cfg_path), 0x370)
 
 
 if __name__ == "__main__":
@@ -248,4 +388,4 @@ if __name__ == "__main__":
     res = unittest.TextTestRunner(verbosity=1).run(suite)
     if not res.wasSuccessful():
         sys.exit(1)
-    print("[PASS] flash_safe.py Single-Device Live Bank-B & key_mac Flash/Rollback Gates (7/7)")
+    print(f"[PASS] flash_safe.py Single-Device Live Bank-B, key_mac, Snapshot & Atomic Backup Gates ({res.testsRun}/{res.testsRun})")
