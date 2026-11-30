@@ -15,9 +15,9 @@
 
 #define SWITCH1_REPORT30_LEN    49U
 #define SWITCH1_REPORT31_LEN    362U
-#define SWITCH1_HID_DESC_LEN    233U
+#define SWITCH1_HID_DESC_LEN    330U
 
-/* 233-byte (0xE9) Switch Pro USB HID Report Descriptor (all IN reports 64B + 0x11 MCU + 0x04/0x05 kr) */
+/* 330-byte (0x014A) Switch Pro USB HID Report Descriptor (all IN reports 64B: 0x30/0x3F/0x21/0x81/0x04 + OUT 0x01/0x10/0x11/0x05/0x80/0x82) */
 extern const uint8_t g_switch1_hid_report_desc[SWITCH1_HID_DESC_LEN];
 
 typedef enum {

@@ -4283,7 +4283,57 @@ static void test_review_regression_gates(void)
         assert(raw[3] == 127 && raw[4] == 128 && raw[5] == -4096);
     }
 
-    printf("[PASS] Review Regression Gates (57/57: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 BE Decode)\n");
+    /* 58. Switch USB HID Report Descriptor declares 64B Report 0x3F (and all IN/OUT IDs) with matching 16-bit wDescriptorLength */
+    {
+        const usb_profile_t *swp = usb_switch1_profile();
+        uint16_t hid_wlen = (uint16_t)swp->cfg_desc[25] | ((uint16_t)swp->cfg_desc[26] << 8);
+        assert(hid_wlen == SWITCH1_HID_DESC_LEN);
+        assert(swp->hid_report_desc_len == SWITCH1_HID_DESC_LEN);
+
+        /* Parse HID short items and accumulate exact bit lengths per Input & Output Report ID */
+        uint32_t in_bits[256]  = { 0 };
+        uint32_t out_bits[256] = { 0 };
+        uint8_t  cur_rid = 0U;
+        uint32_t rsize = 0U, rcnt = 0U;
+        uint32_t pos = 0U;
+        int      depth = 0;
+        const uint8_t *d = swp->hid_report_desc;
+        while (pos < swp->hid_report_desc_len) {
+            uint8_t b = d[pos++];
+            assert(b != 0xFEU); /* No long items */
+            uint8_t sz_code = b & 0x03U;
+            uint8_t dlen = (sz_code == 3U) ? 4U : sz_code;
+            assert(pos + dlen <= swp->hid_report_desc_len);
+            uint32_t val = 0U;
+            for (uint8_t k = 0U; k < dlen; k++) {
+                val |= ((uint32_t)d[pos + k] << (8U * k));
+            }
+            pos += dlen;
+            uint8_t tag_type = b & 0xFCU;
+            if (tag_type == 0x84U)      cur_rid = (uint8_t)val;  /* Report ID */
+            else if (tag_type == 0x74U) rsize   = val;           /* Report Size */
+            else if (tag_type == 0x94U) rcnt    = val;           /* Report Count */
+            else if (tag_type == 0x80U) in_bits[cur_rid]  += rsize * rcnt; /* Input */
+            else if (tag_type == 0x90U) out_bits[cur_rid] += rsize * rcnt; /* Output */
+            else if (tag_type == 0xA0U) depth++;                 /* Collection */
+            else if (tag_type == 0xC0U) depth--;                 /* End Collection */
+        }
+        assert(depth == 0);
+        /* Every USB IN report (0x30, 0x3F, 0x21, 0x81, 0x04) & OUT report (0x01, 0x10, 0x11, 0x05, 0x80, 0x82) = 63B payload (64B w/ ID) */
+        assert(in_bits[0x30]  == 63U * 8U);
+        assert(in_bits[0x3F]  == 63U * 8U);
+        assert(in_bits[0x21]  == 63U * 8U);
+        assert(in_bits[0x81]  == 63U * 8U);
+        assert(in_bits[0x04]  == 63U * 8U);
+        assert(out_bits[0x01] == 63U * 8U);
+        assert(out_bits[0x10] == 63U * 8U);
+        assert(out_bits[0x11] == 63U * 8U);
+        assert(out_bits[0x05] == 63U * 8U);
+        assert(out_bits[0x80] == 63U * 8U);
+        assert(out_bits[0x82] == 63U * 8U);
+    }
+
+    printf("[PASS] Review Regression Gates (58/58: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 BE Decode, Switch USB 0x3F Descriptor)\n");
 }
 
 int main(int argc, char **argv)

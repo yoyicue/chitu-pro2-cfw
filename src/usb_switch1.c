@@ -39,12 +39,13 @@ static const uint8_t g_ns_desc_device[18] = {
     1
 };
 
-/* Switch Pro Configuration Descriptor (41B) with wDescriptorLength = 224 (0x00E0) */
+/* Switch Pro Configuration Descriptor (41B) with 16-bit LE wDescriptorLength = SWITCH1_HID_DESC_LEN */
 static const uint8_t g_ns_desc_config[41] = {
     9, 0x02, 41, 0,
     1, 1, 0, 0xA0, 250,
     9, 0x04, 0, 0, 2, 0x03, 0x00, 0x00, 0,
-    9, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, SWITCH1_HID_DESC_LEN, 0x00,
+    9, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22,
+    (uint8_t)(SWITCH1_HID_DESC_LEN & 0xFFU), (uint8_t)(SWITCH1_HID_DESC_LEN >> 8),
     7, 0x05, 0x81, 0x03, 64, 0, 8,
     7, 0x05, 0x01, 0x03, 64, 0, 8
 };
