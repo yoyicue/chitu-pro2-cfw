@@ -2043,7 +2043,7 @@ void cfw_main(void)
             if (g_usb_mode == CFW_USB_XBOX360) {
                 uint8_t rl = 0U, rr = 0U;
                 if (usb_xbox360_consume_rumble(&rl, &rr)) {
-                    hw_haptics_set_xbox(rl, rr, 0U, 0U, 0U, now);
+                    hw_haptics_set_xbox(rl, rr, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, now);
                 }
                 usb_xbox360_tick(&g_state);
             } else if (g_usb_mode == CFW_USB_XBOX_GIP) {
@@ -2277,6 +2277,7 @@ void cfw_main(void)
                     switch_usb_mode(CFW_USB_OFF_CHARGE, 0);
                 } else {
                     /* Power down USB PHY & reset configured/active flags immediately on unplug */
+                    hw_haptics_stop();
                     usb_core_stop();
                     /* Re-initialize IMU non-blockingly after 5V-to-VBAT power-path switchover */
                     hw_imu_request_reinit();

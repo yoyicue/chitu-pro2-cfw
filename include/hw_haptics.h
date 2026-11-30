@@ -72,7 +72,10 @@ void hw_haptics_set_master_level(uint8_t level_pct);
 /* Feed native Nintendo Switch 8-byte HD Rumble packet (4B Left + 4B Right) */
 void hw_haptics_set_switch_raw(const uint8_t rumble8[8], uint32_t now_ms);
 
-/* Feed Xbox 360 / Xbox Series GIP motor levels (0..255 each) with optional duration_ms (0=hold) */
+/* Sentinel duration_ms for wired Xbox 360 XInput continuous motor state (until host sends 0 or USB resets/unplugs) */
+#define HW_HAPTICS_DUR_CONTINUOUS  0xFFFFFFFFU
+
+/* Feed Xbox 360 / Xbox Series GIP motor levels (0..255 each) with duration_ms (0=5s watchdog, HW_HAPTICS_DUR_CONTINUOUS=hold) */
 void hw_haptics_set_xbox(uint8_t left_big, uint8_t right_small,
                          uint8_t lt_imp, uint8_t rt_imp,
                          uint32_t duration_ms, uint32_t now_ms);

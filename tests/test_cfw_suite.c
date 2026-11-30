@@ -4623,7 +4623,83 @@ static void test_review_regression_gates(void)
         assert(rep[20] == 0xFFU && rep[31] == 0xFFU);
     }
 
-    printf("[PASS] Review Regression Gates (62/62: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026)\n");
+    /* 63. Legacy 2647B Flash config migration preserves user data; Xbox 360 continuous rumble survives >5s until host stops */
+    {
+        /* 63a. Build two valid legacy 2647B v1 records (Slot 0 gen=7, Slot 1 gen=8) and verify seamless migration */
+        memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+        cfw_cfg_reset_defaults(0);
+        cfw_cfg_t leg0 = *cfw_cfg_get();
+        leg0.sleep_min          = 25U;
+        leg0.imu_cal_valid      = 1U;
+        leg0.imu_off[2]         = -222;
+        leg0.macro[2].step_count = 7U;
+
+        cfw_cfg_t leg1 = leg0;
+        leg1.sleep_min          = 42U;
+        leg1.imu_off[2]         = -333;
+        leg1.macro[2].step_count = 12U;
+
+        const uint32_t leg_len = 2647U;
+        uint8_t raw_rec[16U + 2647U + 4U];
+        for (uint32_t slot = 0U; slot < 2U; slot++) {
+            uint32_t gen = (slot == 0U) ? 7U : 8U;
+            const cfw_cfg_t *src = (slot == 0U) ? &leg0 : &leg1;
+            memset(raw_rec, 0, sizeof(raw_rec));
+            raw_rec[0] = 'C'; raw_rec[1] = 'F'; raw_rec[2] = 'W'; raw_rec[3] = 'C';
+            raw_rec[4] = 1U;  raw_rec[5] = 0U;
+            raw_rec[6] = (uint8_t)(leg_len & 0xFFU);
+            raw_rec[7] = (uint8_t)(leg_len >> 8);
+            raw_rec[8] = (uint8_t)gen;
+            memcpy(&raw_rec[16], src, leg_len);
+            uint16_t crc = chip_crc16(raw_rec, 16U + leg_len);
+            uint16_t inv = (uint16_t)(~crc);
+            raw_rec[16U + leg_len + 0U] = (uint8_t)(crc & 0xFFU);
+            raw_rec[16U + leg_len + 1U] = (uint8_t)(crc >> 8);
+            raw_rec[16U + leg_len + 2U] = (uint8_t)(inv & 0xFFU);
+            raw_rec[16U + leg_len + 3U] = (uint8_t)(inv >> 8);
+            uint32_t addr = (slot == 0U) ? CFW_CFG_SLOT0_ADDR : CFW_CFG_SLOT1_ADDR;
+            memcpy(&g_mock_flash[addr], raw_rec, sizeof(raw_rec));
+        }
+
+        assert(cfw_cfg_store_init() == 0);
+        cfw_cfg_stats_t cs;
+        cfw_cfg_get_stats(&cs);
+        assert(cs.loaded_from_flash == 1U && cs.active_slot == 1U && cs.generation == 8U);
+        assert(cfw_cfg_get()->sleep_min == 42U);
+        assert(cfw_cfg_get()->imu_cal_valid == 1U && cfw_cfg_get()->imu_off[2] == -333);
+        assert(cfw_cfg_get()->macro[2].step_count == 12U);
+        for (uint32_t i = 0U; i < 22U; i++) assert(cfw_cfg_get()->spi_stick_user[i] == 0xFFU);
+        for (uint32_t i = 0U; i < 26U; i++) assert(cfw_cfg_get()->spi_imu_user[i] == 0xFFU);
+
+        /* Saving after migration promotes cleanly to gen=9 new-format record and reloads intact */
+        assert(cfw_cfg_flush_now() == 0);
+        assert(cfw_cfg_store_init() == 0);
+        cfw_cfg_get_stats(&cs);
+        assert(cs.loaded_from_flash == 1U && cs.active_slot == 0U && cs.generation == 9U);
+        assert(cfw_cfg_get()->sleep_min == 42U && cfw_cfg_get()->macro[2].step_count == 12U);
+
+        /* 63b. Wired Xbox 360 continuous XInput rumble holds past 5s (to 8s) until host sends (0,0) */
+        hw_haptics_init(0, 0);
+        hw_haptics_set_master_level(100U);
+        hw_haptics_set_xbox(200U, 180U, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, 1000U);
+        hw_haptics_tick(1004U);
+        hw_haptics_tick(6500U); /* > 5000 ms: MUST still be active! */
+        hw_haptics_tick(9000U); /* 8000 ms elapsed: MUST still be active! */
+        hw_haptics_info_t hi;
+        hw_haptics_get_info(&hi);
+        assert(hi.amp_l_lo > 0U && hi.amp_r_lo > 0U);
+        hw_haptics_set_xbox(0U, 0U, 0U, 0U, HW_HAPTICS_DUR_CONTINUOUS, 9004U);
+        hw_haptics_get_info(&hi);
+        assert(hi.amp_l_lo == 0U && hi.amp_r_lo == 0U);
+
+        /* Finite/fallback duration_ms=0 (GIP/BLE) STILL auto-stops after 5000 ms watchdog */
+        hw_haptics_set_xbox(200U, 180U, 0U, 0U, 0U, 10000U);
+        hw_haptics_tick(15100U);
+        hw_haptics_get_info(&hi);
+        assert(hi.amp_l_lo == 0U && hi.amp_r_lo == 0U);
+    }
+
+    printf("[PASS] Review Regression Gates (63/63: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026, Legacy 2647B Cfg Migration & X360 Continuous Rumble)\n");
 }
 
 int main(int argc, char **argv)

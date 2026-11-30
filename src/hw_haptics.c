@@ -514,10 +514,14 @@ void hw_haptics_set_xbox(uint8_t left_big, uint8_t right_small,
     g_ch[1].tgt_amp_hi = (uint16_t)((r_hi > 10000U) ? 10000U : r_hi);
 
     g_source = 2U;
-    uint32_t dur = (duration_ms == 0U || duration_ms > XBOX_MAX_HOLD_MS)
-                   ? XBOX_MAX_HOLD_MS : duration_ms;
-    g_expire_ms  = now_ms + dur;
-    g_has_expire = 1U;
+    if (duration_ms == HW_HAPTICS_DUR_CONTINUOUS) {
+        g_has_expire = 0U;
+    } else {
+        uint32_t dur = (duration_ms == 0U || duration_ms > XBOX_MAX_HOLD_MS)
+                       ? XBOX_MAX_HOLD_MS : duration_ms;
+        g_expire_ms  = now_ms + dur;
+        g_has_expire = 1U;
+    }
 }
 
 void hw_haptics_test_pulse(uint8_t ch_mask, uint16_t freq_hz, uint8_t amp_pct,

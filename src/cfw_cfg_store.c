@@ -26,6 +26,7 @@ extern int   memcmp(const void *s1, const void *s2, size_t n);
 
 #define CFW_CFG_MAGIC          0x43574643U /* "CFWC" */
 #define CFW_CFG_VERSION        1U
+#define CFW_CFG_V1_LEGACY_LEN  2647U
 #define CFW_CFG_FLUSH_DELAY_MS 3000U
 
 typedef struct __attribute__((packed)) {
@@ -41,6 +42,8 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(cfw_cfg_record_t) <= CFW_CFG_SECTOR_SIZE,
                "cfw_cfg_record_t must fit inside a single 4 KB Flash sector");
+_Static_assert(offsetof(cfw_cfg_t, spi_stick_user) == CFW_CFG_V1_LEGACY_LEN,
+               "legacy v1 cfw_cfg_t prefix layout must remain invariant for migration");
 
 /* Exact 20-key order required by Mobapad `kr` 0x77/08 (verified against live Pro2-HD capture) */
 const uint8_t g_cfw_turbo_key_order[CFW_TURBO_SLOTS] = {
@@ -88,19 +91,45 @@ static int addr_is_permitted(uint32_t addr, uint32_t len)
     return 1;
 }
 
-static int record_is_valid(const cfw_cfg_record_t *rec)
+static uint16_t read_u16_le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static int record_load_valid(const cfw_cfg_record_t *rec, cfw_cfg_t *out_cfg, uint32_t *gen_out)
 {
     if (rec->magic != CFW_CFG_MAGIC || rec->version != CFW_CFG_VERSION) {
         return 0;
     }
-    if (rec->payload_len != (uint16_t)sizeof(cfw_cfg_t)) {
+    uint16_t plen = rec->payload_len;
+    if (plen != (uint16_t)sizeof(cfw_cfg_t) && plen != CFW_CFG_V1_LEGACY_LEN) {
         return 0;
     }
-    if ((uint16_t)(~rec->crc16) != rec->crc16_inv) {
+    const uint8_t *raw     = (const uint8_t *)rec;
+    uint32_t       crc_off = (uint32_t)offsetof(cfw_cfg_record_t, cfg) + (uint32_t)plen;
+    uint16_t       crc     = read_u16_le(&raw[crc_off]);
+    uint16_t       crc_inv = read_u16_le(&raw[crc_off + 2U]);
+    if ((uint16_t)(~crc) != crc_inv) {
         return 0;
     }
-    uint16_t calc = chip_crc16(rec, (uint32_t)offsetof(cfw_cfg_record_t, crc16));
-    return (calc == rec->crc16) ? 1 : 0;
+    if (chip_crc16(raw, crc_off) != crc) {
+        return 0;
+    }
+    if (out_cfg != NULL) {
+        if (plen == (uint16_t)sizeof(cfw_cfg_t)) {
+            *out_cfg = rec->cfg;
+        } else {
+            /* Migrate legacy 2647B v1 record in place: preserve all existing settings
+             * and initialize appended Switch SPI user calibration blocks to 0xFF. */
+            memcpy(out_cfg, &rec->cfg, CFW_CFG_V1_LEGACY_LEN);
+            memset(out_cfg->spi_stick_user, 0xFF, sizeof(out_cfg->spi_stick_user));
+            memset(out_cfg->spi_imu_user,   0xFF, sizeof(out_cfg->spi_imu_user));
+        }
+    }
+    if (gen_out != NULL) {
+        *gen_out = rec->generation;
+    }
+    return 1;
 }
 
 static void populate_defaults(cfw_cfg_t *c, int keep_cal)
@@ -281,23 +310,16 @@ int cfw_cfg_store_init(void)
     memset(&g_io_rec, 0xFF, sizeof(g_io_rec));
     (void)norflash_origin_read((uint8_t *)&g_io_rec, CFW_CFG_SLOT0_ADDR,
                                (uint32_t)sizeof(cfw_cfg_record_t));
-    if (record_is_valid(&g_io_rec)) {
-        v0   = 1;
-        gen0 = g_io_rec.generation;
-        g_cfg = g_io_rec.cfg;
-    }
+    v0 = record_load_valid(&g_io_rec, &g_cfg, &gen0);
 
     memset(&g_io_rec, 0xFF, sizeof(g_io_rec));
     (void)norflash_origin_read((uint8_t *)&g_io_rec, CFW_CFG_SLOT1_ADDR,
                                (uint32_t)sizeof(cfw_cfg_record_t));
-    if (record_is_valid(&g_io_rec)) {
-        v1   = 1;
-        gen1 = g_io_rec.generation;
-    }
+    v1 = record_load_valid(&g_io_rec, v0 ? NULL : &g_cfg, &gen1);
 
     if (v0 && v1) {
         if ((int32_t)(gen1 - gen0) > 0) {
-            g_cfg                     = g_io_rec.cfg;
+            (void)record_load_valid(&g_io_rec, &g_cfg, NULL);
             g_stats.active_slot       = 1U;
             g_stats.generation        = gen1;
         } else {
@@ -310,7 +332,6 @@ int cfw_cfg_store_init(void)
         g_stats.generation        = gen0;
         g_stats.loaded_from_flash = 1U;
     } else if (v1) {
-        g_cfg                     = g_io_rec.cfg;
         g_stats.active_slot       = 1U;
         g_stats.generation        = gen1;
         g_stats.loaded_from_flash = 1U;
