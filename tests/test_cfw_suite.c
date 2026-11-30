@@ -31,6 +31,7 @@
 #include "cfw_cfg_store.h"
 #include "cfw_input_engine.h"
 #include "cfw_ota.h"
+#include "bt_ble_hogp.h"
 #include "bt_ble_kr.h"
 #include "hw_dock.h"
 #include "hw_haptics.h"
@@ -198,11 +199,17 @@ void     att_ccc_config_init(void) { memset(g_ccc_map, 0, sizeof(g_ccc_map)); }
 void     att_set_ccc_config(uint16_t h, uint16_t v) { if (h < 128U) g_ccc_map[h] = v; }
 uint16_t att_get_ccc_config(uint16_t h) { return (h < 128U) ? g_ccc_map[h] : 0U; }
 static int g_mock_att_remain = 512;
+static int g_mock_att_fail_next;
 int      ble_op_att_get_remain(int *rem) { *rem = g_mock_att_remain; return 0; }
+int      ble_op_conn_param_request(uint16_t handle, void *param) { (void)handle; (void)param; return 0; }
 
 int ble_op_att_send_data(uint16_t hdl, uint8_t *data, uint16_t len, uint8_t op)
 {
     (void)op;
+    if (g_mock_att_fail_next) {
+        g_mock_att_fail_next = 0;
+        return -1;
+    }
     if (g_cap_cnt < CAP_PKTS_MAX) {
         g_cap_pkts[g_cap_cnt].handle = hdl;
         g_cap_pkts[g_cap_cnt].len    = (uint8_t)len;
@@ -3176,7 +3183,71 @@ static void test_review_regression_gates(void)
                                        &st_out, &idle_out, &lim_out) == HW_SLEEP_DISCONN_TIMEOUT);
     }
 
-    printf("[PASS] Review Regression Gates (32/32: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace)\n");
+    /* 33. Xbox BLE HOGP retries dropped/deferred key-release on next 4 ms tick (never stalls 250 ms) */
+    {
+        bt_ble_hogp_on_disconnect();
+        bt_ble_hogp_on_connect(0x0041U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_hogp_att_write_cb(0x0041U, 0x003BU, 0U, 0U, ccc_on, 2U); /* HOGP_H_RPT1_CCC */
+
+        gp_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.dpad = 8U;
+        g_mock_att_remain    = 512;
+        g_mock_att_fail_next = 0;
+        g_cap_cnt            = 0U;
+
+        /* 33a. Press Xbox B (GP_BTN_A -> bit1 in byte 13) -> delivered immediately */
+        st.buttons = GP_BTN_A;
+        g_mock_ms  = 5000U;
+        bt_ble_hogp_tick(&st, g_mock_ms);
+        bt_ble_hogp_run_in_btstack();
+        assert(g_cap_cnt == 1U && g_cap_pkts[0].handle == 0x003AU
+               && (g_cap_pkts[0].data[13] & 0x02U) != 0U);
+
+        /* Release A while ATT TX buffer is temporarily full (remain=0) -> deferred */
+        st.buttons        = 0U;
+        g_mock_att_remain = 0;
+        g_mock_ms         = 5004U;
+        bt_ble_hogp_tick(&st, g_mock_ms);
+        bt_ble_hogp_run_in_btstack();
+        assert(g_cap_cnt == 1U);
+
+        /* 4 ms later (5008 ms, NOT 5250 ms!), buffer frees -> tick wakes btstack & delivers release! */
+        g_mock_att_remain = 512;
+        g_mock_ms         = 5008U;
+        uint32_t wakes_before = g_run_loop_resumes;
+        bt_ble_hogp_tick(&st, g_mock_ms);
+        assert(g_run_loop_resumes > wakes_before);
+        bt_ble_hogp_run_in_btstack();
+        assert(g_cap_cnt == 2U && g_cap_pkts[1].handle == 0x003AU
+               && g_cap_pkts[1].data[13] == 0x00U);
+
+        /* 33b. Transient ble_op_att_send_data failure on release ALSO retries in 4 ms (not 250 ms)! */
+        st.buttons = GP_BTN_A;
+        g_mock_ms  = 5020U;
+        bt_ble_hogp_tick(&st, g_mock_ms);
+        bt_ble_hogp_run_in_btstack();
+        assert(g_cap_cnt == 3U && (g_cap_pkts[2].data[13] & 0x02U) != 0U);
+
+        st.buttons           = 0U;
+        g_mock_att_fail_next = 1;
+        g_mock_ms            = 5024U;
+        bt_ble_hogp_tick(&st, g_mock_ms);
+        bt_ble_hogp_run_in_btstack();
+        assert(g_cap_cnt == 3U);
+
+        g_mock_ms = 5028U;
+        wakes_before = g_run_loop_resumes;
+        bt_ble_hogp_tick(&st, g_mock_ms);
+        assert(g_run_loop_resumes > wakes_before);
+        bt_ble_hogp_run_in_btstack();
+        assert(g_cap_cnt == 4U && g_cap_pkts[3].data[13] == 0x00U);
+
+        bt_ble_hogp_on_disconnect();
+    }
+
+    printf("[PASS] Review Regression Gates (33/33: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry)\n");
 }
 
 int main(int argc, char **argv)

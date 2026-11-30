@@ -189,7 +189,7 @@ verify: $(TARGET)_bankA.bin
 HOST_CC      ?= cc
 HOST_TEST_SRCS := tests/test_cfw_suite.c src/bt_bond_store.c src/bt_edr_xbox.c \
                   src/cfw_cfg_store.c src/cfw_input_engine.c src/cfw_ota.c \
-                  src/bt_ble_kr.c src/switch1_proto.c src/usb_switch1.c \
+                  src/bt_ble_hogp.c src/bt_ble_kr.c src/switch1_proto.c src/usb_switch1.c \
                   src/hw_haptics.c src/hw_led.c src/hw_dock.c src/hw_imu.c src/hw_input.c src/hw_nfc.c
 
 test: editions

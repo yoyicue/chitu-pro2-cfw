@@ -229,8 +229,9 @@ static const struct conn_update_param_t g_hogp_conn_params[3] = {
 /* ---- Runtime State ---- */
 static bt_ble_hogp_stats_t g_hogp;
 static uint8_t  g_last_rpt1[16];
-static uint8_t  g_last_rpt1_valid;
-static uint32_t g_last_rpt1_tx_ms;
+static uint8_t  g_last_sent_rpt1[16];
+static volatile uint8_t  g_last_rpt1_valid;
+static volatile uint32_t g_last_rpt1_tx_ms;
 static uint8_t  g_tx_rpt1_buf[16];
 static volatile uint8_t  g_tx_rpt1_pending;
 static uint8_t  g_last_bat_sent;
@@ -514,7 +515,9 @@ void bt_ble_hogp_on_connect(uint16_t con_handle)
     g_hogp.ccc_rpt2      = 0U;
     g_hogp.ccc_rpt4      = 0U;
     g_hogp.ccc_bat       = 0U;
+    memset(g_last_sent_rpt1, 0, sizeof(g_last_sent_rpt1));
     g_last_rpt1_valid    = 0U;
+    g_last_rpt1_tx_ms    = 0U;
     g_tx_rpt1_pending    = 0U;
     g_conn_interval      = 0U;
     g_encrypted          = 0U;
@@ -536,7 +539,9 @@ void bt_ble_hogp_on_disconnect(void)
     g_hogp.ccc_rpt2      = 0U;
     g_hogp.ccc_rpt4      = 0U;
     g_hogp.ccc_bat       = 0U;
+    memset(g_last_sent_rpt1, 0, sizeof(g_last_sent_rpt1));
     g_last_rpt1_valid    = 0U;
+    g_last_rpt1_tx_ms    = 0U;
     g_tx_rpt1_pending    = 0U;
     g_conn_interval      = 0U;
     g_encrypted          = 0U;
@@ -677,23 +682,20 @@ void bt_ble_hogp_tick(const gp_state_t *st, uint32_t now_ms)
     pack_xbox_ble_report1(st, rpt1);
 
     int wake = 0;
+    local_irq_disable();
+    memcpy(g_last_rpt1, rpt1, sizeof(rpt1));
     if (g_hogp.ccc_rpt1 & 0x01U) {
-        int changed = (!g_last_rpt1_valid || memcmp(rpt1, g_last_rpt1, sizeof(rpt1)) != 0);
+        int changed   = (!g_last_rpt1_valid
+                         || memcmp(rpt1, g_last_sent_rpt1, sizeof(rpt1)) != 0);
         int keepalive = ((uint32_t)(now_ms - g_last_rpt1_tx_ms) >= 250U);
 
-        if (changed || keepalive) {
-            local_irq_disable();
+        if (changed || keepalive || g_tx_rpt1_pending) {
             memcpy(g_tx_rpt1_buf, rpt1, sizeof(rpt1));
             g_tx_rpt1_pending = 1U;
-            local_irq_enable();
-            memcpy(g_last_rpt1, rpt1, sizeof(rpt1));
-            g_last_rpt1_valid = 1U;
-            g_last_rpt1_tx_ms = now_ms;
             wake = 1;
         }
-    } else {
-        memcpy(g_last_rpt1, rpt1, sizeof(rpt1));
     }
+    local_irq_enable();
 
     if (g_bat_dirty && ((g_hogp.ccc_bat & 0x01U) || (g_hogp.ccc_rpt4 & 0x01U))) {
         wake = 1;
@@ -737,8 +739,22 @@ void bt_ble_hogp_run_in_btstack(void)
                                                      ATT_OP_AUTO_READ_CCC);
             if (ret == BLE_CMD_RET_SUCESS) {
                 g_hogp.tx_ok_cnt++;
+                local_irq_disable();
+                memcpy(g_last_sent_rpt1, rpt1, sizeof(rpt1));
+                g_last_rpt1_valid = 1U;
+                g_last_rpt1_tx_ms = br23_millis();
+                if (memcmp(g_last_rpt1, g_last_sent_rpt1, sizeof(rpt1)) != 0) {
+                    memcpy(g_tx_rpt1_buf, g_last_rpt1, sizeof(rpt1));
+                    g_tx_rpt1_pending = 1U;
+                }
+                local_irq_enable();
             } else {
+                /* Re-arm immediately with freshest state so a dropped key release never stalls 250 ms */
                 g_hogp.tx_drop_cnt++;
+                local_irq_disable();
+                memcpy(g_tx_rpt1_buf, g_last_rpt1, sizeof(rpt1));
+                g_tx_rpt1_pending = 1U;
+                local_irq_enable();
             }
         } else {
             g_hogp.tx_drop_cnt++;
