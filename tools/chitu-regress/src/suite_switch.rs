@@ -455,6 +455,79 @@ pub fn evaluate_sw9_nfc(
     }
 }
 
+/// Runs the SW9 NFC/MCU probe while GUARANTEEING `0x22 [0x00]` (MCU suspend) and `0x03 [0x30]`
+/// restore commands execute even if `0x03->0x31`, `0x22->0x01`, `0x21`, or report polling fails.
+pub fn run_sw9_nfc_check<FSub, FRead>(
+    is_usb: bool,
+    mut send_subcmd: FSub,
+    mut read_report: FRead,
+    poll_timeout: Duration,
+) -> Sw9Verdict
+where
+    FSub: FnMut(u8, &[u8]) -> Result<Vec<u8>>,
+    FRead: FnMut(i32) -> Result<Option<Vec<u8>>>,
+{
+    let body_res: Result<(bool, bool, bool)> = (|| {
+        let a31 = send_subcmd(0x03, &[0x31])?;
+        ensure!(
+            a31.len() >= 14 && a31[13] == 0x80,
+            "Subcmd 0x03->0x31 ACK byte != 0x80"
+        );
+        let a22 = send_subcmd(0x22, &[0x01])?;
+        ensure!(
+            a22.len() >= 14 && a22[13] == 0x80,
+            "Subcmd 0x22->0x01 ACK byte != 0x80"
+        );
+        // MCU config -> NFC mode (0x21 0x00 0x04)
+        let mcu_ack = send_subcmd(0x21, &[0x21, 0x00, 0x04])?;
+        let crc_ok = mcu_ack.len() >= 49
+            && mcu_ack[13] == 0xA0
+            && mcu_ack[48] == crc8_smbus(&mcu_ack[15..48]);
+
+        let mut got_31 = false;
+        let mut r31_crc_ok = false;
+        let deadline = Instant::now() + poll_timeout;
+        while Instant::now() < deadline {
+            if let Some(raw) = read_report(40)? {
+                if raw.len() >= 362 && raw[0] == 0x31 {
+                    got_31 = true;
+                    r31_crc_ok = raw[361] == crc8_smbus(&raw[49..361]);
+                    break;
+                }
+            }
+        }
+        Ok((crc_ok, got_31, r31_crc_ok))
+    })();
+
+    // Unconditional cleanup: ALWAYS restore MCU suspend + standard 0x30 mode!
+    let restore_22_ok = send_subcmd(0x22, &[0x00])
+        .map(|a| a.len() >= 14 && a[13] == 0x80)
+        .unwrap_or(false);
+    let restore_03_ok = send_subcmd(0x03, &[0x30])
+        .map(|a| a.len() >= 14 && a[13] == 0x80)
+        .unwrap_or(false);
+
+    match body_res {
+        Ok((crc_ok, got_31, r31_crc_ok)) => evaluate_sw9_nfc(
+            is_usb,
+            crc_ok,
+            got_31,
+            r31_crc_ok,
+            restore_22_ok,
+            restore_03_ok,
+        ),
+        Err(err) => {
+            if !restore_22_ok || !restore_03_ok {
+                Sw9Verdict::Fail(format!(
+                    "{err:#} (AND restore cleanup failed: 0x22_suspend_ok={restore_22_ok}, 0x03_mode30_ok={restore_03_ok})"
+                ))
+            } else {
+                Sw9Verdict::Fail(format!("{err:#} (restored MCU suspend & 0x30 mode)"))
+            }
+        }
+    }
+}
+
 pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
     let mut sess = SwitchSession::open(opts.transport)?;
     let transport_label = sess.transport_label.clone();
@@ -682,70 +755,27 @@ pub fn run_switch_suite(opts: &SwitchOptions) -> Result<SuiteReport> {
         });
     }
 
-    // SW9: Optional 0x31 NFC/MCU check (BT/USB 362B report + verified 0x30 restore)
+    // SW9: Optional 0x31 NFC/MCU check (BT/USB 362B report + guaranteed 0x30 restore)
     if opts.test_nfc {
         let t0 = Instant::now();
-        let sw9_res: Result<Sw9Verdict> = (|| {
-            let a31 = sess.send_subcmd(0x03, &[0x31])?;
-            ensure!(a31[13] == 0x80, "Subcmd 0x03->0x31 ACK byte != 0x80");
-            let a22 = sess.send_subcmd(0x22, &[0x01])?;
-            ensure!(a22[13] == 0x80, "Subcmd 0x22->0x01 ACK byte != 0x80");
-            // MCU config -> NFC mode (0x21 0x00 0x04)
-            let mcu_ack = sess.send_subcmd(0x21, &[0x21, 0x00, 0x04])?;
-            let crc_ok = mcu_ack.len() >= 49
-                && mcu_ack[13] == 0xA0
-                && mcu_ack[48] == crc8_smbus(&mcu_ack[15..48]);
-
-            let mut got_31 = false;
-            let mut r31_crc_ok = false;
-            let deadline = Instant::now() + Duration::from_millis(800);
-            while Instant::now() < deadline {
-                if let Some(raw) = sess.read_report(40)? {
-                    if raw[0] == 0x31 && raw.len() >= 362 {
-                        got_31 = true;
-                        r31_crc_ok = raw[361] == crc8_smbus(&raw[49..361]);
-                        break;
-                    }
-                }
-            }
-
-            // Always restore MCU suspend + standard 0x30 mode AND check both ACKs!
-            let restore_22_ok = sess
-                .send_subcmd(0x22, &[0x00])
-                .map(|a| a.len() >= 14 && a[13] == 0x80)
-                .unwrap_or(false);
-            let restore_03_ok = sess
-                .send_subcmd(0x03, &[0x30])
-                .map(|a| a.len() >= 14 && a[13] == 0x80)
-                .unwrap_or(false);
-
-            Ok(evaluate_sw9_nfc(
-                sess.is_usb,
-                crc_ok,
-                got_31,
-                r31_crc_ok,
-                restore_22_ok,
-                restore_03_ok,
-            ))
-        })();
+        let is_usb = sess.is_usb;
+        let sess_cell = std::cell::RefCell::new(&mut sess);
+        let verdict = run_sw9_nfc_check(
+            is_usb,
+            |sub, args| sess_cell.borrow_mut().send_subcmd(sub, args),
+            |ms| sess_cell.borrow_mut().read_report(ms),
+            Duration::from_millis(800),
+        );
         let dur_ms = t0.elapsed().as_millis() as u64;
-        match sw9_res {
-            Ok(Sw9Verdict::Pass(msg)) => {
+        match verdict {
+            Sw9Verdict::Pass(msg) => {
                 rpt.record_pass("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", msg, dur_ms);
             }
-            Ok(Sw9Verdict::Skip(msg)) => {
+            Sw9Verdict::Skip(msg) => {
                 rpt.record_skip("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", msg);
             }
-            Ok(Sw9Verdict::Fail(msg)) => {
+            Sw9Verdict::Fail(msg) => {
                 rpt.record_fail("SW9", "NFC/MCU Report 0x31 & CRC8-SMBUS", msg, dur_ms);
-            }
-            Err(err) => {
-                rpt.record_fail(
-                    "SW9",
-                    "NFC/MCU Report 0x31 & CRC8-SMBUS",
-                    format!("{err:#}"),
-                    dur_ms,
-                );
             }
         }
     } else {
@@ -864,5 +894,44 @@ mod tests {
             evaluate_sw9_nfc(false, true, false, false, true, true),
             Sw9Verdict::Fail(_)
         ));
+
+        // Mid-flow 0x21 timeout MUST STILL send 0x22 [0x00] and 0x03 [0x30] to restore controller state!
+        let mut mode: u8 = 0x30;
+        let mut mcu_on = false;
+        let mut log_cmds: Vec<(u8, Vec<u8>)> = Vec::new();
+        let v = run_sw9_nfc_check(
+            false,
+            |sub, args| {
+                log_cmds.push((sub, args.to_vec()));
+                if sub == 0x21 {
+                    anyhow::bail!("simulated 0x21 timeout");
+                }
+                if sub == 0x03 && !args.is_empty() {
+                    mode = args[0];
+                } else if sub == 0x22 && !args.is_empty() {
+                    mcu_on = args[0] != 0;
+                }
+                let mut ack = vec![0u8; 49];
+                ack[0] = 0x21;
+                ack[13] = 0x80;
+                ack[14] = sub;
+                Ok(ack)
+            },
+            |_ms| Ok(None),
+            Duration::from_millis(20),
+        );
+        assert!(matches!(v, Sw9Verdict::Fail(_)));
+        assert_eq!(mode, 0x30, "controller left stuck in 0x31 after mid-flow 0x21 timeout!");
+        assert!(!mcu_on, "MCU left enabled after mid-flow 0x21 timeout!");
+        assert_eq!(
+            log_cmds,
+            vec![
+                (0x03, vec![0x31]),
+                (0x22, vec![0x01]),
+                (0x21, vec![0x21, 0x00, 0x04]),
+                (0x22, vec![0x00]),
+                (0x03, vec![0x30]),
+            ]
+        );
     }
 }
