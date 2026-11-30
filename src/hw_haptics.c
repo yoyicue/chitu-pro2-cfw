@@ -645,10 +645,16 @@ void hw_haptics_tick(uint32_t now_ms)
 
 uint8_t hw_haptics_is_active(void)
 {
-    return (g_ch[0].cur_amp_lo || g_ch[0].cur_amp_hi ||
-            g_ch[1].cur_amp_lo || g_ch[1].cur_amp_hi ||
-            g_ch[0].tgt_amp_lo || g_ch[0].tgt_amp_hi ||
-            g_ch[1].tgt_amp_lo || g_ch[1].tgt_amp_hi) ? 1U : 0U;
+    if (!g_inited) {
+        return 0U;
+    }
+    uint8_t l_act = (g_gain_l != 0U
+                     && (g_ch[0].cur_amp_lo || g_ch[0].cur_amp_hi
+                         || g_ch[0].tgt_amp_lo || g_ch[0].tgt_amp_hi)) ? 1U : 0U;
+    uint8_t r_act = (g_gain_r != 0U
+                     && (g_ch[1].cur_amp_lo || g_ch[1].cur_amp_hi
+                         || g_ch[1].tgt_amp_lo || g_ch[1].tgt_amp_hi)) ? 1U : 0U;
+    return (l_act || r_act) ? 1U : 0U;
 }
 
 void hw_haptics_shutdown(void)

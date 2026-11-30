@@ -3300,7 +3300,32 @@ static void test_review_regression_gates(void)
         assert(out_st.buttons == 0U && out_st.dpad == 8U && out_st.lx == 0);
     }
 
-    printf("[PASS] Review Regression Gates (34/34: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo)\n");
+    /* 35. Muted haptics channels (`gain == 0`) report inactive so low-battery protection still runs */
+    {
+        hw_haptics_init(0, 0);
+        hw_haptics_set_lr_level(0U, 0U);
+        hw_haptics_set_xbox(255U, 255U, 0U, 0U, 500U, 1000U);
+        assert(hw_haptics_is_active() == 0U);
+
+        /* Left=0%, Right=100%: left-only rumble is inactive, right rumble is active */
+        hw_haptics_set_lr_level(0U, 100U);
+        hw_haptics_set_xbox(255U, 0U, 0U, 0U, 500U, 1100U);
+        assert(hw_haptics_is_active() == 0U);
+        hw_haptics_set_xbox(0U, 255U, 0U, 0U, 500U, 1200U);
+        assert(hw_haptics_is_active() == 1U);
+
+        /* Left=100%, Right=0%: right-only rumble is inactive, left rumble is active */
+        hw_haptics_set_lr_level(100U, 0U);
+        hw_haptics_set_xbox(0U, 255U, 0U, 0U, 500U, 1300U);
+        assert(hw_haptics_is_active() == 0U);
+        hw_haptics_set_xbox(255U, 0U, 0U, 0U, 500U, 1400U);
+        assert(hw_haptics_is_active() == 1U);
+
+        hw_haptics_stop();
+        assert(hw_haptics_is_active() == 0U);
+    }
+
+    printf("[PASS] Review Regression Gates (35/35: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate)\n");
 }
 
 int main(int argc, char **argv)
