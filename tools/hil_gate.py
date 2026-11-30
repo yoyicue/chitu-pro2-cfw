@@ -192,6 +192,47 @@ def find_int(pattern: str, text: str, base: int = 10) -> int:
     return int(m.group(1), base)
 
 
+def parse_edr_tx_drop(bt_text: str) -> int:
+    """Parse Classic EDR TX drop counter strictly from the EDR line (never HOGP BLE)."""
+    return find_int(r"sub=\d+\s+tx=\d+\s+drop=(\d+)", bt_text)
+
+
+def eval_g2_cfg_text(info1: str, cfg: str) -> str:
+    assert "VM37=OK VM38=OK VM92=OK" in info1, "Factory VM37/38/92 missing"
+    assert "MAC=INVALID" not in info1, "Factory MAC invalid"
+    assert find_int(r"rdy=(\d+)", cfg) == 1, "CfgStore not ready"
+    assert find_int(r"err=(\d+)", cfg) == 0, "CfgStore has flash write errors"
+    assert "RemapStd  : identity" in cfg, f"Non-identity standard remap in Flash:\n{cfg}"
+    assert "turbo_en=0" in cfg, f"Stale Turbo enabled in Flash:\n{cfg}"
+    assert "macro_steps=(0,0,5)" in cfg or "macro_steps=(0,0,0)" in cfg, (
+        f"Unexpected Macro steps in Flash (expected factory (0,0,5) or cleared (0,0,0)):\n{cfg}"
+    )
+    return "MAC+VM37/38/92=OK, CfgStore=clean, RemapStd=identity, turbo=0, macro=default"
+
+
+def eval_g8_bt_text(bt0: str, bt1: str | None, require_edr_conn: bool) -> tuple[str, bool]:
+    """Validate Dual-Mode BT + Classic EDR health; returns (summary, should_arm_edr)."""
+    assert find_int(r"started=(\d+)", bt0) == 1 and find_int(r"init_ok=(\d+)", bt0) == 1
+    assert find_int(r"BondFlash\s*:\s*rdy=(\d+)", bt0) == 1
+    drop0 = parse_edr_tx_drop(bt0)
+    conn0 = find_int(r"EDR HID\s*:\s*prof=\w+\s+conn=(\d+)", bt0)
+    if require_edr_conn and conn0 != 1:
+        raise AssertionError("EDR not connected while --require-edr-conn specified")
+    if conn0 == 1:
+        tx0 = find_int(r"sub=\d+\s+tx=(\d+)", bt0)
+        assert bt1 is not None, "missing second bt sample for 2.5s Sniff soak"
+        conn1 = find_int(r"EDR HID\s*:\s*prof=\w+\s+conn=(\d+)", bt1)
+        tx1 = find_int(r"sub=\d+\s+tx=(\d+)", bt1)
+        drop1 = parse_edr_tx_drop(bt1)
+        assert conn1 == 1 and drop1 == drop0, (
+            f"Link dropped or TX drops increased ({drop0}->{drop1}) during 2.5s Sniff soak"
+        )
+        assert tx1 - tx0 >= 100, f"TX stalled during Sniff soak ({tx0} -> {tx1})"
+        return f"EDR conn=1 T=8 Sniff soak PASS (tx {tx0}->{tx1} in 2.5s, drop_delta=0)", False
+    assert drop0 == 0, f"EDR TX drop={drop0} while idle"
+    return "BT Dual-Mode init_ok=1, BondFlash=OK, drop=0, armed CONNECTABLE", True
+
+
 def run_gate(port: str, require_edr_conn: bool = False) -> int:
     failures = []
 
@@ -225,14 +266,7 @@ def run_gate(port: str, require_edr_conn: bool = False) -> int:
 
         def g2():
             cfg = cdc.cmd("cfg", 0.45)
-            assert "VM37=OK VM38=OK VM92=OK" in info1, "Factory VM37/38/92 missing"
-            assert "MAC=INVALID" not in info1, "Factory MAC invalid"
-            assert find_int(r"rdy=(\d+)", cfg) == 1, "CfgStore not ready"
-            assert find_int(r"err=(\d+)", cfg) == 0, "CfgStore has flash write errors"
-            assert "RemapStd  : identity" in cfg, f"Non-identity standard remap in Flash:\n{cfg}"
-            assert "turbo_en=0" in cfg, f"Stale Turbo enabled in Flash:\n{cfg}"
-            assert "macro_steps=(0,0,0)" in cfg, f"Stale Macro enabled in Flash:\n{cfg}"
-            return "MAC+VM37/38/92=OK, CfgStore=clean, RemapStd=identity, turbo=0"
+            return eval_g2_cfg_text(info1, cfg)
 
         def g3():
             pa7_us = find_int(r"pa7=(\d+)us", info1)
@@ -305,27 +339,15 @@ def run_gate(port: str, require_edr_conn: bool = False) -> int:
 
         def g8():
             bt0 = cdc.cmd("bt", 0.45)
-            assert find_int(r"started=(\d+)", bt0) == 1 and find_int(r"init_ok=(\d+)", bt0) == 1
-            assert find_int(r"BondFlash\s*:\s*rdy=(\d+)", bt0) == 1
-            drop0 = find_int(r"drop=(\d+)", bt0)
             conn0 = find_int(r"EDR HID\s*:\s*prof=\w+\s+conn=(\d+)", bt0)
-            if require_edr_conn and conn0 != 1:
-                raise AssertionError("EDR not connected while --require-edr-conn specified")
+            bt1 = None
             if conn0 == 1:
-                tx0 = find_int(r"sub=\d+\s+tx=(\d+)", bt0)
                 time.sleep(2.5)
                 bt1 = cdc.cmd("bt", 0.45)
-                conn1 = find_int(r"EDR HID\s*:\s*prof=\w+\s+conn=(\d+)", bt1)
-                tx1 = find_int(r"sub=\d+\s+tx=(\d+)", bt1)
-                drop1 = find_int(r"drop=(\d+)", bt1)
-                assert conn1 == 1 and drop1 == drop0, (
-                    f"Link dropped or TX drops increased ({drop0}->{drop1}) during 2.5s Sniff soak"
-                )
-                assert tx1 - tx0 >= 100, f"TX stalled during Sniff soak ({tx0} -> {tx1})"
-                return f"EDR conn=1 T=8 Sniff soak PASS (tx {tx0}->{tx1} in 2.5s, drop_delta=0)"
-            assert drop0 == 0, f"EDR TX drop={drop0} while idle"
-            cdc.cmd("bt edr conn", 0.35)
-            return "BT Dual-Mode init_ok=1, BondFlash=OK, drop=0, armed CONNECTABLE"
+            summary, should_arm = eval_g8_bt_text(bt0, bt1, require_edr_conn)
+            if should_arm:
+                cdc.cmd("bt edr conn", 0.35)
+            return summary
 
         check("G1", "Clock & Timer0 1000Hz", g1)
         check("G2", "Factory NVRAM & Clean Config", g2)

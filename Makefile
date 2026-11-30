@@ -201,6 +201,7 @@ test: editions
 	./build/host/test_cfw_suite build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble.enc.bin build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble_bankA.bin
 	python3 tests/test_flash_safe.py build/pro2hd/chitu_pro2_pro2hd_bankA.bin
 	python3 tests/test_chitu_ota.py
+	python3 tests/test_hil_gate.py
 	python3 tools/elf_audit.py --objdump $(OBJDUMP) build/pro2hd/chitu_pro2_pro2hd.elf build/pro2hd_xbox_ble/chitu_pro2_pro2hd_xbox_ble.elf
 
 regress-test:

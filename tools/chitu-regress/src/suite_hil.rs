@@ -127,10 +127,10 @@ pub fn eval_g2_nvram_cfg(snap: &HilSnapshot) -> Result<String> {
         "Stale Turbo enabled in Flash (turbo_en != 0)"
     );
     ensure!(
-        snap.cfg.contains("macro_steps=(0,0,0)"),
-        "Stale Macro steps enabled in Flash"
+        snap.cfg.contains("macro_steps=(0,0,5)") || snap.cfg.contains("macro_steps=(0,0,0)"),
+        "Unexpected Macro steps in Flash (expected factory default (0,0,5) or cleared (0,0,0))"
     );
-    Ok("MAC+VM37/38/92=OK, CfgStore=clean, RemapStd=identity, turbo=0".into())
+    Ok("MAC+VM37/38/92=OK, CfgStore=clean, RemapStd=identity, turbo=0, macro=default".into())
 }
 
 pub fn eval_g3_led_timing(snap: &HilSnapshot) -> Result<String> {
@@ -311,8 +311,7 @@ pub fn eval_g8_bt(snap: &HilSnapshot) -> Result<String> {
         find_u64(r"BondFlash\s*:\s*rdy=(\d+)", &snap.bt0, 10)? == 1,
         "BondFlash store not ready"
     );
-    let drop0 = find_u64(r"sub=\d+\s+tx=\d+\s+drop=(\d+)", &snap.bt0, 10)
-        .or_else(|_| find_u64(r"drop=(\d+)", &snap.bt0, 10))?;
+    let drop0 = find_u64(r"sub=\d+\s+tx=\d+\s+drop=(\d+)", &snap.bt0, 10)?;
     let conn0 = find_u64(r"EDR HID\s*:\s*prof=\w+\s+conn=(\d+)", &snap.bt0, 10)?;
 
     if snap.require_edr_conn && conn0 != 1 {
@@ -327,8 +326,7 @@ pub fn eval_g8_bt(snap: &HilSnapshot) -> Result<String> {
             .ok_or_else(|| anyhow!("missing second `bt` sample for 2.5s Sniff soak"))?;
         let conn1 = find_u64(r"EDR HID\s*:\s*prof=\w+\s+conn=(\d+)", bt1, 10)?;
         let tx1 = find_u64(r"sub=\d+\s+tx=(\d+)", bt1, 10)?;
-        let drop1 = find_u64(r"sub=\d+\s+tx=\d+\s+drop=(\d+)", bt1, 10)
-            .or_else(|_| find_u64(r"drop=(\d+)", bt1, 10))?;
+        let drop1 = find_u64(r"sub=\d+\s+tx=\d+\s+drop=(\d+)", bt1, 10)?;
         ensure!(
             conn1 == 1 && drop1 == drop0,
             "EDR link dropped (conn={conn1}) or TX drops increased ({drop0} -> {drop1})"
@@ -451,7 +449,7 @@ IMU       : SC7I22 ok=2201 err=0
         let cfg = "\
 CfgStore  : rdy=1 slot=0 gen=3 err=0
 RemapStd  : identity
-Features  : turbo_en=0 macro_steps=(0,0,0)
+Features  : turbo_en=0 macro_steps=(0,0,5)
 "
         .to_string();
         // PA7=OUT HIGH (out bit7=1, dir bit7=0), PA8=OUT LOW (out bit8=0, dir bit8=0),
@@ -521,5 +519,30 @@ BondFlash : rdy=1 load=1 slot=0 gen=2 used=1 dirty=0 ns=none xb=none
         snap.bt0 = snap.bt0.replace("conn=0", "conn=1").replace("tx=0", "tx=100");
         snap.bt1 = Some(snap.bt0.replace("tx=100", "tx=250").replace("drop=0", "drop=1"));
         assert!(eval_g8_bt(&snap).is_err());
+
+        // Xbox-BLE edition prints HOGP `drop=0` BEFORE Classic EDR `sub=... tx=... drop=9`:
+        // G8 MUST parse EDR's drop counter and catch the 0 -> 9 increase!
+        let mut xble = nominal_snapshot();
+        xble.bt0 = "\
+BT Stack  : started=1 init_ok=1 (at 320ms) ev=12 ble_pkt=0
+HOGP BLE  : h=0x0040 ccc(r1=1 r2=1 r4=1 bat=1) tx=50 drop=0 rd=2 wr=4
+EDR HID   : prof=ns conn=1 cid=0x0041 imu=1 rmb=1 led=0x1 rx=10
+EDR EIR   : fec=1 en=1 len=40 pkt=0 ptr=0x00000000 scan=0x00/00 sub=4 tx=100 drop=0 rec=0
+BondFlash : rdy=1 load=1 slot=0 gen=2 used=1 dirty=0 ns=none xb=none
+"
+        .to_string();
+        xble.bt1 = Some(
+            xble.bt0
+                .replace("sub=4 tx=100 drop=0", "sub=4 tx=280 drop=9"),
+        );
+        assert!(eval_g8_bt(&xble).is_err());
+
+        // Factory (0,0,5) and cleared (0,0,0) pass G2; non-default (1,0,5) fails G2
+        let mut g2_s = nominal_snapshot();
+        assert!(eval_g2_nvram_cfg(&g2_s).is_ok());
+        g2_s.cfg = g2_s.cfg.replace("(0,0,5)", "(0,0,0)");
+        assert!(eval_g2_nvram_cfg(&g2_s).is_ok());
+        g2_s.cfg = g2_s.cfg.replace("(0,0,0)", "(1,0,5)");
+        assert!(eval_g2_nvram_cfg(&g2_s).is_err());
     }
 }
