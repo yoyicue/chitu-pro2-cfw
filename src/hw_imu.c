@@ -86,11 +86,13 @@ void hw_imu_normalize_axes(uint8_t chip_id, int16_t raw[6])
 }
 
 /* Single source of truth for per-chip 16-bit register byte order:
- *   1 = little-endian (LSM330TR, BMI160, LSM6DS* family)
- *   0 = big-endian    (ICM/MPU, ICM426xx, QMI8658 with CTRL1=0x60 BE=1, SC7I22) */
+ *   1 = little-endian (LSM330TR, BMI160, QMI8658 AX_L@0x35/AX_H@0x36, LSM6DS* family)
+ *   0 = big-endian    (ICM/MPU, ICM426xx, SC7I22)
+ * Note: QMI8658 CTRL1=0x60 enables ADDR_AI (bit 6) and MSB-first serial bit order (bit 5);
+ * its 16-bit axis registers 0x35..0x40 (AX_L..GZ_H) remain little-endian (low byte first). */
 uint8_t hw_imu_chip_is_le(uint8_t chip_id)
 {
-    if (chip_id == 1U || chip_id == 13U || (chip_id >= 15U && chip_id <= 21U)) {
+    if (chip_id == 1U || chip_id == 13U || (chip_id >= 14U && chip_id <= 21U)) {
         return 1U;
     }
     return 0U;
