@@ -2831,7 +2831,77 @@ static void test_review_regression_gates(void)
         assert(hi.gain_l == hi.gain_r && hi.gain_l > 0U && hi.gain_l < 13107U);
     }
 
-    printf("[PASS] Review Regression Gates (26/26: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain)\n");
+    /* 27. Hold-to-Loop (`method == 2`) survives other buttons/D-Pad while held; Loop-Toggle (`method == 0`) cancels on button or D-Pad */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        cfg->macro[0].enabled        = 1U;
+        cfg->macro[0].trigger_method = 2U; /* Hold-to-Loop on GL (M1) */
+        cfg->macro[0].cycle_ms       = 20U;
+        cfg->macro[0].step_count     = 1U;
+        cfg->macro[0].steps[0]       = (cfw_macro_step_t){ GP_BTN_X, 30U, 20U };
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* 1. Hold GL -> starts looping X (30ms hold, 20ms gap) */
+        raw_st.buttons = GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+
+        /* 2. Tap A & D-Pad UP while still holding GL -> MUST NOT cancel Hold-to-Loop! */
+        raw_st.buttons = GP_BTN_M1 | GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 110U);
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+
+        raw_st.buttons = GP_BTN_M1;
+        raw_st.dpad    = 0U; /* D-Pad UP */
+        cfw_input_engine_tick(&raw_st, &out_st, 120U);
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+
+        /* Advance through gap (130..149ms) into 2nd loop cycle (>=150ms) */
+        raw_st.dpad = 8U;
+        cfw_input_engine_tick(&raw_st, &out_st, 135U); /* In gap */
+        assert((out_st.buttons & GP_BTN_X) == 0U);
+        cfw_input_engine_tick(&raw_st, &out_st, 160U); /* Advances to next cycle */
+        cfw_input_engine_tick(&raw_st, &out_st, 165U); /* Active in 2nd cycle hold phase */
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+
+        /* 3. Release GL -> Hold-to-Loop stops immediately */
+        raw_st.buttons = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 170U);
+        assert((out_st.buttons & GP_BTN_X) == 0U);
+
+        /* 4. Loop-Toggle (`method == 0`): D-Pad UP MUST cancel active loop; LS click MUST NOT */
+        cfg->macro[0].trigger_method = 0U;
+        raw_st.buttons = GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 200U);
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+
+        /* Release GL & click LS -> Loop-Toggle stays active */
+        raw_st.buttons = GP_BTN_LS;
+        cfw_input_engine_tick(&raw_st, &out_st, 208U);
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+
+        /* Press D-Pad UP -> Loop-Toggle cancels immediately */
+        raw_st.buttons = 0U;
+        raw_st.dpad    = 0U;
+        cfw_input_engine_tick(&raw_st, &out_st, 215U);
+        assert((out_st.buttons & GP_BTN_X) == 0U);
+
+        /* Restart Loop-Toggle, then press A -> Loop-Toggle cancels immediately */
+        raw_st.dpad    = 8U;
+        raw_st.buttons = GP_BTN_M1;
+        cfw_input_engine_tick(&raw_st, &out_st, 300U);
+        assert((out_st.buttons & GP_BTN_X) != 0U);
+        raw_st.buttons = GP_BTN_A;
+        cfw_input_engine_tick(&raw_st, &out_st, 310U);
+        assert((out_st.buttons & GP_BTN_X) == 0U);
+    }
+
+    printf("[PASS] Review Regression Gates (27/27: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules)\n");
 }
 
 int main(int argc, char **argv)

@@ -1002,16 +1002,14 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         int m_rise = (m_down && !g_macro_prev_key[m]) ? 1 : 0;
         g_macro_prev_key[m] = (uint8_t)m_down;
 
-        /* Official safety rule: any non-stick button cancels an active Loop-Toggle macro */
-        if (rt->looping && non_macro_rise != 0U) {
-            rt->active  = 0U;
-            rt->looping = 0U;
-        }
-
         if (ms->trigger_method == 0U) {
             /* Loop-Toggle: M1/M2 trigger immediately on press; M3 triggers on short-press
-             * release (<800ms) so holding M3 3s/6s for macro record/clear never starts the loop. */
-            if (m == 2U) {
+             * release (<800ms) so holding M3 3s/6s for macro record/clear never starts the loop.
+             * Any non-stick button or D-Pad press cancels an active Loop-Toggle macro. */
+            if (rt->looping && (non_macro_rise != 0U || rise_udlr != 0U)) {
+                rt->active  = 0U;
+                rt->looping = 0U;
+            } else if (m == 2U) {
                 if (m_rise && rt->active) {
                     rt->active           = 0U;
                     rt->looping          = 0U;
