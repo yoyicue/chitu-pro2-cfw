@@ -761,6 +761,29 @@ static void handle_cfg_combos(const gp_state_t *raw_in, uint32_t raw_btns, uint8
     if (rise_udlr & 0x08U) { toggle_turbo_key(KR_KEY_RIGHT, now_ms); return; }
 }
 
+static void collect_remap_targets(const cfw_remap_slot_t *slot,
+                                  uint32_t *btns_out, uint8_t *dp_out,
+                                  uint8_t *ls_out, uint8_t *rs_out)
+{
+    for (uint8_t g = 0U; g < slot->grp_cnt && g < CFW_REMAP_GROUPS; g++) {
+        if (slot->grp[g].type != 0U) {
+            continue;
+        }
+        for (uint8_t k = 0U; k < slot->grp[g].cnt && k < CFW_REMAP_MAX_TARGETS; k++) {
+            uint8_t dst = slot->grp[g].codes[k];
+            if (dst >= 0xE1U && dst <= 0xE8U) {
+                *ls_out |= kr_dir_to_udlr((uint8_t)(dst - 0xE0U));
+            } else if (dst >= 0xF1U && dst <= 0xF8U) {
+                *rs_out |= kr_dir_to_udlr((uint8_t)(dst - 0xF0U));
+            } else {
+                uint8_t dst_d = 0U;
+                *btns_out |= cfw_kr_to_gp_btn(dst, &dst_d);
+                *dp_out   |= dst_d;
+            }
+        }
+    }
+}
+
 void cfw_input_engine_init(void)
 {
     cfw_input_engine_reset_state();
@@ -893,23 +916,7 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         if (!raw_kr_is_pressed(src_kr, raw_btns, raw_udlr) || cfg->remap[i].grp_cnt == 0U) {
             continue;
         }
-        for (uint8_t g = 0U; g < cfg->remap[i].grp_cnt && g < CFW_REMAP_GROUPS; g++) {
-            if (cfg->remap[i].grp[g].type != 0U) {
-                continue;
-            }
-            for (uint8_t k = 0U; k < cfg->remap[i].grp[g].cnt && k < CFW_REMAP_MAX_TARGETS; k++) {
-                uint8_t dst = cfg->remap[i].grp[g].codes[k];
-                if (dst >= 0xE1U && dst <= 0xE8U) {
-                    mapped_ls |= kr_dir_to_udlr((uint8_t)(dst - 0xE0U));
-                } else if (dst >= 0xF1U && dst <= 0xF8U) {
-                    mapped_rs |= kr_dir_to_udlr((uint8_t)(dst - 0xF0U));
-                } else {
-                    uint8_t dst_d = 0U;
-                    mapped_btns |= cfw_kr_to_gp_btn(dst, &dst_d);
-                    mapped_dp   |= dst_d;
-                }
-            }
-        }
+        collect_remap_targets(&cfg->remap[i], &mapped_btns, &mapped_dp, &mapped_ls, &mapped_rs);
     }
 
     /* 5. 20-Key Semi-Auto & Full-Auto Turbo Engine */
@@ -923,6 +930,8 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         }
         uint8_t  kr_k = cfg->turbo[i].kr_key;
         uint8_t  t_dp = 0U;
+        uint8_t  t_ls = 0U;
+        uint8_t  t_rs = 0U;
         uint32_t t_bt = cfw_kr_to_gp_btn(kr_k, &t_dp);
 
         int is_down = 0;
@@ -957,6 +966,20 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
             continue;
         }
 
+        /* If turbo is configured directly on M1/M2/M3, apply pulse to ALL mapped target(s) */
+        if (kr_k >= KR_KEY_M1 && kr_k <= KR_KEY_M3) {
+            t_bt = 0U;
+            t_dp = 0U;
+            uint32_t m_idx = (uint32_t)(kr_k - KR_KEY_M1);
+            int r_idx = cfw_cfg_find_remap_idx(kr_k);
+            if (r_idx >= 0 && !(cfg->macro[m_idx].enabled && cfg->macro[m_idx].step_count > 0U)) {
+                collect_remap_targets(&cfg->remap[r_idx], &t_bt, &t_dp, &t_ls, &t_rs);
+            }
+            if (t_bt == 0U && t_dp == 0U && t_ls == 0U && t_rs == 0U) {
+                continue;
+            }
+        }
+
         uint8_t  hz     = (cfg->turbo[i].rate_hz >= 1U && cfg->turbo[i].rate_hz <= 25U)
                         ? cfg->turbo[i].rate_hz : 8U;
         uint32_t period = 1000U / (uint32_t)hz;
@@ -968,18 +991,16 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         g_turbo_firing_now = 1U;
         g_turbo_rate_now   = hz;
 
-        /* If turbo is configured directly on M1/M2/M3, apply pulse to its mapped target(s) */
-        if (kr_k >= KR_KEY_M1 && kr_k <= KR_KEY_M3) {
-            uint8_t dst = cfw_cfg_get_single_remap(kr_k);
-            t_bt = cfw_kr_to_gp_btn(dst, &t_dp);
-        }
-
         if (pulse) {
             mapped_btns |= t_bt;
             mapped_dp   |= t_dp;
+            mapped_ls   |= t_ls;
+            mapped_rs   |= t_rs;
         } else {
             mapped_btns &= ~t_bt;
             mapped_dp   &= (uint8_t)(~t_dp);
+            mapped_ls   &= (uint8_t)(~t_ls);
+            mapped_rs   &= (uint8_t)(~t_rs);
         }
     }
 
