@@ -3086,7 +3086,57 @@ static void test_review_regression_gates(void)
         g_mock_usb_configured = 1U;
     }
 
-    printf("[PASS] Review Regression Gates (30/30: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit)\n");
+    /* 31. App motion axial exchange (`0x6A/0x29`) swaps horizontal & vertical aim-assist stick axes */
+    {
+        cfw_cfg_reset_defaults(1);
+        cfw_input_engine_init();
+        cfw_cfg_t *cfg = cfw_cfg_mut();
+        cfg->motion.map_sw     = 1U;
+        cfg->motion.method     = 0U; /* Always active */
+        cfg->motion.map_model  = 2U; /* Right stick */
+        cfg->motion.horiz_axis = 0U; /* Yaw (gz) */
+        cfg->motion.sens       = 45U;
+        cfg->motion.deadzone   = 0U;
+        cfg->motion.x_prop     = 50U;
+        cfg->motion.y_prop     = 50U;
+
+        bt_ble_kr_on_connect(0x0040U);
+        uint8_t ccc_on[2] = { 0x01U, 0x00U };
+        bt_ble_kr_att_write_cb(0x0040U, 0x0035U, 0U, 0U, ccc_on, 2U);
+
+        gp_state_t raw_st, out_st;
+        memset(&raw_st, 0, sizeof(raw_st));
+        raw_st.dpad = 8U;
+
+        /* OFF: pure horizontal yaw (gz=-400) -> (+X, 0); pure pitch (gx=+400) -> (0, +Y) */
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, -400 };
+        cfw_input_engine_tick(&raw_st, &out_st, 100U);
+        assert(out_st.rx == 5625 && out_st.ry == 0);
+
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 400, 0, 0 };
+        cfw_input_engine_tick(&raw_st, &out_st, 105U);
+        assert(out_st.rx == 0 && out_st.ry == 5625);
+
+        /* Enable axial exchange via BLE `0x6A/0x29` -> query `0x6A/0x2A` reads back 1 */
+        uint8_t set_ax[6] = { 0x06U, 0x6AU, 0x29U, 0x00U, 0x01U, 0x91U };
+        uint8_t qry_ax[5] = { 0x05U, 0x6AU, 0x2AU, 0x00U, 0x92U };
+        g_cap_cnt = 0U;
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, set_ax, sizeof(set_ax));
+        bt_ble_kr_att_write_cb(0x0040U, 0x0032U, 0U, 0U, qry_ax, sizeof(qry_ax));
+        assert(g_cap_cnt == 2U && g_cap_pkts[1].data[1] == 0x6AU
+               && g_cap_pkts[1].data[2] == 0x2AU && g_cap_pkts[1].data[4] == 0x01U);
+
+        /* ON: same horizontal yaw (gz=-400) MUST map to (0, +Y); same pitch (gx=+400) -> (+X, 0)! */
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 0, 0, -400 };
+        cfw_input_engine_tick(&raw_st, &out_st, 110U);
+        assert(out_st.rx == 0 && out_st.ry == 5625);
+
+        raw_st.imu_ring[2] = (gp_imu_sample_t){ 0, 0, 4096, 400, 0, 0 };
+        cfw_input_engine_tick(&raw_st, &out_st, 115U);
+        assert(out_st.rx == 5625 && out_st.ry == 0);
+    }
+
+    printf("[PASS] Review Regression Gates (31/31: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange)\n");
 }
 
 int main(int argc, char **argv)

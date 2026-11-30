@@ -1218,6 +1218,11 @@ void cfw_input_engine_tick(const gp_state_t *raw_in, gp_state_t *out, uint32_t n
         int32_t dz = (int32_t)cfg->motion.deadzone * 12;
         if (gh > -dz && gh < dz) gh = 0;
         if (gv > -dz && gv < dz) gv = 0;
+        if (cfg->motion_axial_exchange != 0U) {
+            int32_t tmp = gh;
+            gh = gv;
+            gv = tmp;
+        }
 
         int32_t xp = cfg->motion.x_prop ? (int32_t)cfg->motion.x_prop : 20;
         int32_t yp = cfg->motion.y_prop ? (int32_t)cfg->motion.y_prop : 20;
