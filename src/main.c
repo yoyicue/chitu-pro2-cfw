@@ -505,11 +505,14 @@ static void cdc_cmd_info(void)
     usb_cdc_puts("Sticks    : valid="); cdc_put_u32(g_raw.stick_valid);
     usb_cdc_puts(" ok="); cdc_put_u32(g_raw.stick_ok_cnt);
     usb_cdc_puts(" err="); cdc_put_u32(g_raw.stick_err_cnt);
+    usb_cdc_puts(" maxe="); cdc_put_u32(g_raw.stick_max_consec_err);
+    usb_cdc_puts(" rsyn="); cdc_put_u32(g_raw.stick_resync_cnt);
     usb_cdc_puts(" sw="); usb_cdc_puts(mode_switch_name(g_raw.mode_switch));
     usb_cdc_puts(" pc_sub="); usb_cdc_puts(g_pc_use_x360 ? "gip" : "x360");
     usb_cdc_puts(" vbus="); cdc_put_u32(g_raw.vbus_present);
     usb_cdc_puts(" pa7="); cdc_put_u32(g_raw.scan_pa7_low_us);
-    usb_cdc_puts("us irq="); cdc_put_u32(g_raw.scan_irq_off_us); usb_cdc_puts("us\r\n");
+    usb_cdc_puts("us irq="); cdc_put_u32(g_raw.scan_irq_off_us);
+    usb_cdc_puts("us stk="); cdc_put_u32(g_raw.stick_irq_off_us); usb_cdc_puts("us\r\n");
 
     usb_cdc_puts("USB       : addr="); cdc_put_u32(st.dev_addr);
     usb_cdc_puts(" cfg="); cdc_put_u32(st.configured);
@@ -847,6 +850,14 @@ static void cdc_cmd_input(void)
         cdc_put_hex(g_raw.stick_frame[i], 2U);
     }
     usb_cdc_puts("\r\n");
+    if (g_raw.stick_err_cnt > 0U) {
+        usb_cdc_puts("LastErr13B:");
+        for (uint32_t i = 0; i < 13U; i++) {
+            usb_cdc_putc(' ');
+            cdc_put_hex(g_raw.stick_err_frame[i], 2U);
+        }
+        usb_cdc_puts("\r\n");
+    }
 }
 
 static void cdc_cmd_imu(void)

@@ -49,9 +49,14 @@ typedef struct {
     uint16_t raw_rx;
     uint16_t raw_ry;
     uint8_t  stick_frame[13];
+    uint8_t  stick_err_frame[13];
     uint8_t  stick_valid;
+    uint16_t stick_irq_off_us;
     uint32_t stick_ok_cnt;
     uint32_t stick_err_cnt;
+    uint32_t stick_consec_err;
+    uint32_t stick_max_consec_err;
+    uint32_t stick_resync_cnt;
 } hw_input_raw_t;
 
 void    hw_input_init(void);
@@ -78,6 +83,21 @@ void    hw_input_scan_buttons(gp_state_t *st, hw_input_raw_t *raw);
 
 /* Read one 13-byte frame from external 12-bit stick ADC and update st->{lx,ly,rx,ry} */
 int     hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw);
+
+/* Validate and unpack one 13-byte stick ADC frame into 4x 12-bit channels (RX, RY, LX, LY) */
+int     hw_input_parse_stick_frame(const uint8_t buf[13], uint16_t ch4_out[4]);
+
+/* Return 1 when consecutive stick frame error streak should trigger a bus resync window */
+int     hw_input_stick_err_should_resync(uint32_t consec_err);
+
+/* Return 1 when sustained stick bus fault should auto-center outputs to neutral (0) */
+int     hw_input_stick_err_should_center(uint32_t consec_err);
+
+/* Return 1 when the external stick co-processor needs a cold-wake settle after an idle gap */
+int     hw_input_stick_needs_cold_wake(uint8_t ever_read, uint32_t last_ms, uint32_t now_ms);
+
+/* Return 1 while a non-blocking bus-silent stick resync window is still in progress */
+int     hw_input_stick_resync_active(uint8_t active, uint32_t until_ms, uint32_t now_ms);
 
 /* Normalize one 12-bit stick ADC sample with endpoint saturation & deadzone scaling */
 int16_t hw_input_normalize_axis(uint16_t raw, const hw_axis_cal_t *c,

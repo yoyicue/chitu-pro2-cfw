@@ -4749,7 +4749,79 @@ static void test_review_regression_gates(void)
         assert(sw_r8[4] == 0x00U && sw_r8[5] == 0x01U && sw_r8[6] == 0x40U && sw_r8[7] == 0x40U);
     }
 
-    printf("[PASS] Review Regression Gates (64/64: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026, Legacy 2647B Cfg Migration & X360 Continuous Rumble, USB Suspend/Deconfig Rumble Stop)\n");
+    /* Gate 65: External 12-bit stick 13B frame validation & consecutive error resync policy */
+    {
+        /* Live hardware frame: RX=0x796 (1942), RY=0x8B5 (2229), LX=0x7A7 (1959), LY=0x790 (1936), sum=0x9F */
+        const uint8_t ok_frame[13] = {
+            0x96U, 0x07U, 0xB5U, 0x08U, 0xA7U, 0x07U, 0x90U, 0x07U,
+            0x00U, 0x00U, 0x00U, 0x00U, 0x9FU
+        };
+        uint16_t ch[4] = {0};
+        assert(hw_input_parse_stick_frame(ok_frame, ch) == 1);
+        assert(ch[0] == 0x796U && ch[1] == 0x8B5U && ch[2] == 0x7A7U && ch[3] == 0x790U);
+
+        /* All-zero frame (disconnected/unpowered co-processor) MUST be rejected despite sum==0 */
+        const uint8_t zero_frame[13] = {0};
+        assert(hw_input_parse_stick_frame(zero_frame, ch) == 0);
+
+        /* Single-bit checksum corruption (e.g. interrupted SPI frame) MUST be rejected */
+        uint8_t bad_frame[13];
+        memcpy(bad_frame, ok_frame, sizeof(bad_frame));
+        bad_frame[12] ^= 0x01U;
+        assert(hw_input_parse_stick_frame(bad_frame, ch) == 0);
+
+        /* Floating-line noise edge (all-zero axes with non-zero tail matching 8-bit sum) MUST be rejected */
+        const uint8_t float_glitch[13] = {
+            0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x00U, 0xFFU, 0xFFU
+        };
+        assert(hw_input_parse_stick_frame(float_glitch, ch) == 0);
+
+        /* Non-zero reserved tail [8..11] or high nibble > 0x0F MUST be rejected even with matching sum */
+        memcpy(bad_frame, ok_frame, sizeof(bad_frame));
+        bad_frame[8] = 0x01U;
+        bad_frame[12] = (uint8_t)(bad_frame[12] + 0x01U);
+        assert(hw_input_parse_stick_frame(bad_frame, ch) == 0);
+
+        memcpy(bad_frame, ok_frame, sizeof(bad_frame));
+        bad_frame[1] |= 0x10U;
+        bad_frame[12] = (uint8_t)(bad_frame[12] + 0x10U);
+        assert(hw_input_parse_stick_frame(bad_frame, ch) == 0);
+
+        /* Resync window triggers on 8th, 24th, 40th consecutive errors and never on transient 1..7 */
+        for (uint32_t e = 0U; e < 8U; e++) {
+            assert(hw_input_stick_err_should_resync(e) == 0);
+        }
+        assert(hw_input_stick_err_should_resync(8U) == 1);
+        assert(hw_input_stick_err_should_resync(9U) == 0);
+        assert(hw_input_stick_err_should_resync(23U) == 0);
+        assert(hw_input_stick_err_should_resync(24U) == 1);
+        assert(hw_input_stick_err_should_resync(40U) == 1);
+
+        /* Sustained fault auto-center triggers only at >=32 consecutive errors */
+        assert(hw_input_stick_err_should_center(0U) == 0);
+        assert(hw_input_stick_err_should_center(31U) == 0);
+        assert(hw_input_stick_err_should_center(32U) == 1);
+        assert(hw_input_stick_err_should_center(1000U) == 1);
+
+        /* Cold-wake settle triggers on first read or any >=10 ms polling gap (incl. u32 wrap) */
+        assert(hw_input_stick_needs_cold_wake(0U, 0U, 0U) == 1);
+        assert(hw_input_stick_needs_cold_wake(1U, 100U, 103U) == 0);
+        assert(hw_input_stick_needs_cold_wake(1U, 100U, 109U) == 0);
+        assert(hw_input_stick_needs_cold_wake(1U, 100U, 110U) == 1);
+        assert(hw_input_stick_needs_cold_wake(1U, 0xFFFFFFFAU, 0x00000003U) == 0); /* 9 ms wrap */
+        assert(hw_input_stick_needs_cold_wake(1U, 0xFFFFFFFAU, 0x00000004U) == 1); /* 10 ms wrap */
+
+        /* Non-blocking 30 ms resync window stays active until deadline (incl. u32 wrap) */
+        assert(hw_input_stick_resync_active(0U, 130U, 100U) == 0);
+        assert(hw_input_stick_resync_active(1U, 130U, 100U) == 1);
+        assert(hw_input_stick_resync_active(1U, 130U, 129U) == 1);
+        assert(hw_input_stick_resync_active(1U, 130U, 130U) == 0);
+        assert(hw_input_stick_resync_active(1U, 10U, 0xFFFFFFF0U) == 1);
+        assert(hw_input_stick_resync_active(1U, 10U, 10U) == 0);
+    }
+
+    printf("[PASS] Review Regression Gates (65/65: Fair Arb, M3 Guards, BLE/USB Preempt & Owner, Stack Bounds, Dirty-Seq & Freeze Flush, 122/255-Page Independent Snapshots, 32B Defer, 31-Slot ACK, 0x53/13 Caps, Atomic 0x2E, 0x3D/0x6C Budget & Shrink, Zero-Leak Macro Rec, Wired Xbox Aim-Assist IMU, Centered Stick Curve Toggle, Independent L/R Haptics Gain, Macro Loop Stop Rules, Switch 0x3F Stick Change, Fast-Scan A/Home Edge Latch, NFC RF Off on 0x31 Exit, Motion Axial Exchange, Disconnect Sleep Grace, Xbox BLE Release Retry, Back-Paddle Combo Turbo, Muted Haptics Active Gate, Additive Paddle Turbo, CFG Combo Turbo Latch, M3 Turbo vs Macro Clear, Physical Key Turbo Remap, Gamepad-Only Mapper Caps, Motion 3-Pt Curve & Outer DZ, Diagonal Gyro Angle, Zero Motion Axis Ratio, Xbox USB Reset Re-Enum, Short-Travel Stick Saturation, Uniform 6-Axis Mask, Wired Xbox IMU Gate, Monotonic Motion Sens & Stick Comp, Stale IMU Guard & Cal Timeout, Gyro-Only Sleep Wake, Switch USB 0x3F, Switch 0x10 Rumble Gate, Xbox BLE AC Home, Macro Reset Owner, Player LED Bright 0, CDC 2KB Burst, QMI8658 LE Decode, Switch USB 0x3F Descriptor, Non-Blocking IMU Reprobe, IMU Health Watchdog & Dock-Wake Reinit, CFG Pair Inhibit & CFG+Down Turbo, Frozen IMU Latch & Switch SPI 0x6050/0x8010/0x8026, Legacy 2647B Cfg Migration & X360 Continuous Rumble, USB Suspend/Deconfig Rumble Stop, Atomic Stick SPI Frame & Resync Guard)\n");
 }
 
 int main(int argc, char **argv)

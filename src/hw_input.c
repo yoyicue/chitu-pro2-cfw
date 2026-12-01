@@ -44,6 +44,74 @@ static uint16_t g_scal_cen[4];
 
 static uint16_t g_prev_raw[4] = { 2048U, 2048U, 2048U, 2048U };
 static uint8_t  g_prev_valid  = 0U;
+static uint32_t g_stick_consec_err;
+static uint32_t g_stick_max_consec_err;
+static uint32_t g_stick_resync_cnt;
+static uint8_t  g_stick_err_frame[13];
+static uint8_t  g_stick_ever_read;
+static uint32_t g_stick_last_ms;
+static uint8_t  g_stick_resync_active;
+static uint32_t g_stick_resync_until_ms;
+
+int hw_input_parse_stick_frame(const uint8_t buf[13], uint16_t ch4_out[4])
+{
+    if (buf == 0) {
+        return 0;
+    }
+    /* Reserved tail bytes [8..11] are always 0x00 and 12-bit channel high nibbles are 0x0;
+     * enforcing both prevents floating-line noise edges from passing the 8-bit sum check. */
+    if ((buf[8] | buf[9] | buf[10] | buf[11]) != 0U) {
+        return 0;
+    }
+    if (((buf[1] | buf[3] | buf[5] | buf[7]) & 0xF0U) != 0U) {
+        return 0;
+    }
+    uint8_t sum     = 0U;
+    uint8_t or_axes = 0U;
+    for (uint32_t i = 0U; i < 8U; i++) {
+        sum     = (uint8_t)(sum + buf[i]);
+        or_axes |= buf[i];
+    }
+    if (or_axes == 0U || sum != buf[12]) {
+        return 0;
+    }
+    if (ch4_out != 0) {
+        for (uint32_t c = 0U; c < 4U; c++) {
+            ch4_out[c] = (uint16_t)buf[c * 2U]
+                       | (uint16_t)((buf[c * 2U + 1U] & 0x0FU) << 8);
+        }
+    }
+    return 1;
+}
+
+int hw_input_stick_err_should_resync(uint32_t consec_err)
+{
+    if (consec_err < 8U) {
+        return 0;
+    }
+    return (((consec_err - 8U) % 16U) == 0U) ? 1 : 0;
+}
+
+int hw_input_stick_err_should_center(uint32_t consec_err)
+{
+    return (consec_err >= 32U) ? 1 : 0;
+}
+
+int hw_input_stick_needs_cold_wake(uint8_t ever_read, uint32_t last_ms, uint32_t now_ms)
+{
+    if (!ever_read) {
+        return 1;
+    }
+    return ((uint32_t)(now_ms - last_ms) >= 10U) ? 1 : 0;
+}
+
+int hw_input_stick_resync_active(uint8_t active, uint32_t until_ms, uint32_t now_ms)
+{
+    if (!active) {
+        return 0;
+    }
+    return ((int32_t)(now_ms - until_ms) < 0) ? 1 : 0;
+}
 
 static __attribute__((noinline)) void short_delay(volatile uint32_t loops)
 {
@@ -372,10 +440,10 @@ void hw_input_init(void)
     JL_PORTA->PU  &= ~(1U << 0);
     JL_PORTA->PD  &= ~(1U << 0);
 
-    /* External 12-bit stick ADC SPI Mode 0 pins (PB8=CS_N active-LOW, PA6=CLK, PA5=MISO) */
+    /* External 12-bit stick ADC SPI Mode 0 pins (PB8=CS_N active-LOW, PA6=CLK, PA5=DAT) */
     JL_PORTB->DIE |=  (1U << PIN_STICK_CS_BIT);
     JL_PORTB->DIR &= ~(1U << PIN_STICK_CS_BIT);
-    JL_PORTB->OUT |=  (1U << PIN_STICK_CS_BIT);
+    JL_PORTB->OUT &= ~(1U << PIN_STICK_CS_BIT);
 
     JL_PORTA->DIE |=  (1U << PIN_STICK_CLK_BIT);
     JL_PORTA->DIR &= ~(1U << PIN_STICK_CLK_BIT);
@@ -386,6 +454,14 @@ void hw_input_init(void)
     JL_PORTA->PU  &= ~(1U << PIN_STICK_DAT_BIT);
     JL_PORTA->PD  &= ~(1U << PIN_STICK_DAT_BIT);
 
+    g_stick_consec_err      = 0U;
+    g_stick_max_consec_err  = 0U;
+    g_stick_resync_cnt      = 0U;
+    g_stick_ever_read       = 0U;
+    g_stick_last_ms         = 0U;
+    g_stick_resync_active   = 0U;
+    g_stick_resync_until_ms = 0U;
+
     gpio_init_output(PIN_NFC_CS_PORT, PIN_NFC_CS_BIT, 1);
 }
 
@@ -394,6 +470,9 @@ void hw_input_auto_center_boot(void)
     uint32_t sum[4] = { 0U, 0U, 0U, 0U };
     uint32_t got    = 0U;
     hw_input_raw_t tmp;
+    for (uint32_t i = 0U; i < sizeof(tmp); i++) {
+        ((uint8_t *)&tmp)[i] = 0U;
+    }
 
     for (uint32_t attempt = 0U; attempt < 20U && got < 8U; attempt++) {
         br23_delay_ms(2U);
@@ -571,74 +650,147 @@ void hw_input_scan_buttons(gp_state_t *st, hw_input_raw_t *raw)
     }
 }
 
-static __attribute__((noinline)) void stick_clk_high(void)
+static inline void stick_clk_pulse_high(uint32_t clk_m)
 {
-    JL_PORTA->OUT |= (1U << PIN_STICK_CLK_BIT);
-    short_delay(3U);
+    JL_PORTA->OUT |= clk_m;
+    JL_PORTA->OUT |= clk_m;
+    JL_PORTA->OUT |= clk_m;
 }
 
-static __attribute__((noinline)) void stick_clk_low(void)
+static inline void stick_clk_pulse_low(uint32_t clk_m)
 {
-    JL_PORTA->OUT &= ~(1U << PIN_STICK_CLK_BIT);
-    short_delay(3U);
+    JL_PORTA->OUT &= ~clk_m;
+    JL_PORTA->OUT &= ~clk_m;
+    JL_PORTA->OUT &= ~clk_m;
+}
+
+static uint16_t stick_xfer_13b_atomic(uint8_t buf[13])
+{
+    uint32_t cs_m  = 1U << PIN_STICK_CS_BIT;
+    uint32_t clk_m = 1U << PIN_STICK_CLK_BIT;
+    uint32_t dat_m = 1U << PIN_STICK_DAT_BIT;
+
+    /* Keep PB8=LOW (active), PA6=LOW (CLK idle), PA5=IN (DAT) */
+    JL_PORTB->DIE |=  cs_m;
+    JL_PORTA->DIE |=  clk_m | dat_m;
+    JL_PORTB->DIR &= ~cs_m;
+    JL_PORTA->DIR &= ~clk_m;
+    JL_PORTA->DIR |=  dat_m;
+    JL_PORTA->OUT &= ~clk_m;
+    if ((JL_PORTB->OUT & cs_m) != 0U) {
+        JL_PORTB->OUT &= ~cs_m;
+        br23_delay_us(15U);
+    }
+
+    /* Clock all 13 bytes atomically (~117 us IRQ-off) with generous inter-byte
+     * CLK=LOW margin so BT/USB interrupts can never stretch PA6 mid-frame. */
+    uint32_t t0 = br23_timer0_cnt();
+    local_irq_disable();
+    JL_PORTB->OUT &= ~cs_m;
+    JL_PORTA->OUT &= ~clk_m;
+
+    for (uint32_t i = 0; i < 13U; i++) {
+        uint8_t val = 0U;
+        stick_clk_pulse_low(clk_m);
+        stick_clk_pulse_low(clk_m);
+        for (uint32_t b = 0; b < 8U; b++) {
+            stick_clk_pulse_high(clk_m);
+            uint32_t bit = (JL_PORTA->IN >> PIN_STICK_DAT_BIT) & 1U;
+            val = (uint8_t)((val << 1) | bit);
+            stick_clk_pulse_low(clk_m);
+        }
+        buf[i] = val;
+    }
+    uint32_t t1 = br23_timer0_cnt();
+    local_irq_enable();
+
+    return (uint16_t)br23_timer0_span_us(t0, t1);
 }
 
 int hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw)
 {
     uint8_t  buf[13];
-    uint32_t cs_m  = 1U << PIN_STICK_CS_BIT;
-    uint32_t clk_m = 1U << PIN_STICK_CLK_BIT;
+    uint16_t ch[4];
+    uint32_t cs_m   = 1U << PIN_STICK_CS_BIT;
+    uint32_t clk_m  = 1U << PIN_STICK_CLK_BIT;
+    uint32_t now_ms = br23_millis();
 
-    /* Run synchronous SPI Mode 0 Master bit-bang with interrupts enabled
-     * so ~120 us stick reads never mask Bluetooth Sniff IRQs! */
-    JL_PORTB->DIE |=  cs_m;
-    JL_PORTA->DIE |=  clk_m | (1U << PIN_STICK_DAT_BIT);
-    JL_PORTB->DIR &= ~cs_m;
-    JL_PORTA->DIR &= ~clk_m;
-    JL_PORTA->DIR |=  (1U << PIN_STICK_DAT_BIT);
-    JL_PORTA->OUT &= ~clk_m;
-    JL_PORTB->OUT &= ~cs_m;
-    short_delay(80U);
-
-    for (uint32_t i = 0; i < 13U; i++) {
-        uint8_t val = 0U;
-        stick_clk_low();
-        for (uint32_t b = 0; b < 8U; b++) {
-            stick_clk_high();
-            uint32_t bit = (JL_PORTA->IN >> PIN_STICK_DAT_BIT) & 1U;
-            val = (uint8_t)((val << 1) | bit);
-            stick_clk_low();
+    /* Non-blocking 30 ms bus-silent resync window after a consecutive error streak:
+     * hold PB8=HIGH & PA6=LOW with zero CPU/IRQ stall so the slave co-processor's
+     * idle timeout resets its SPI state machine cleanly back to byte 0. */
+    if (g_stick_resync_active) {
+        if (hw_input_stick_resync_active(g_stick_resync_active, g_stick_resync_until_ms, now_ms)) {
+            JL_PORTA->OUT &= ~clk_m;
+            JL_PORTB->OUT |=  cs_m;
+            return 0;
         }
-        buf[i] = val;
+        g_stick_resync_active = 0U;
+        g_stick_ever_read     = 0U;
     }
 
-    short_delay(20U);
-    JL_PORTB->OUT |= cs_m;
+    int cold_wake   = hw_input_stick_needs_cold_wake(g_stick_ever_read, g_stick_last_ms, now_ms);
+    uint16_t irq_us = stick_xfer_13b_atomic(buf);
+    int parsed      = hw_input_parse_stick_frame(buf, ch);
 
-    uint8_t sum = 0U;
-    uint8_t or_all = 0U;
-    for (uint32_t i = 0; i < 12U; i++) {
-        sum = (uint8_t)(sum + buf[i]);
-        or_all |= buf[i];
+    /* After any >=10 ms polling gap (boot, USB mode switch, NFC scan, post-resync),
+     * the external stick co-processor's idle-reset state machine can emit a single
+     * priming frame with byte 1 duplicated at byte 2; wait 1.2 ms with IRQs enabled
+     * and perform one follow-up read so callers receive a clean frame immediately. */
+    if (!parsed && cold_wake) {
+        br23_delay_us(1200U);
+        irq_us = stick_xfer_13b_atomic(buf);
+        parsed = hw_input_parse_stick_frame(buf, ch);
     }
+
+    g_stick_ever_read = 1U;
+    g_stick_last_ms   = br23_millis();
 
     if (raw != 0) {
         for (uint32_t i = 0; i < 13U; i++) {
             raw->stick_frame[i] = buf[i];
         }
+        raw->stick_irq_off_us = irq_us;
     }
 
-    if (or_all == 0U || sum != buf[12]) {
+    if (!parsed) {
+        g_stick_consec_err++;
+        if (g_stick_consec_err > g_stick_max_consec_err) {
+            g_stick_max_consec_err = g_stick_consec_err;
+        }
+        for (uint32_t i = 0; i < 13U; i++) {
+            g_stick_err_frame[i] = buf[i];
+        }
+        if (hw_input_stick_err_should_resync(g_stick_consec_err)) {
+            /* Enter non-blocking 30 ms bus-silent resync window (PB8=HIGH, PA6=LOW) */
+            JL_PORTA->OUT &= ~clk_m;
+            JL_PORTB->OUT |=  cs_m;
+            g_stick_resync_active   = 1U;
+            g_stick_resync_until_ms = now_ms + 30U;
+            g_stick_resync_cnt++;
+        }
+        if (st != 0 && hw_input_stick_err_should_center(g_stick_consec_err)) {
+            /* Sustained bus fault: neutralize sticks so a disconnected ADC never locks full tilt */
+            st->lx = 0;
+            st->ly = 0;
+            st->rx = 0;
+            st->ry = 0;
+        }
         if (raw != 0) {
-            raw->stick_valid = 0U;
+            raw->stick_valid          = 0U;
             raw->stick_err_cnt++;
+            raw->stick_consec_err     = g_stick_consec_err;
+            raw->stick_max_consec_err = g_stick_max_consec_err;
+            raw->stick_resync_cnt     = g_stick_resync_cnt;
+            for (uint32_t i = 0; i < 13U; i++) {
+                raw->stick_err_frame[i] = g_stick_err_frame[i];
+            }
         }
         return 0;
     }
 
-    uint16_t ch[4];
+    g_stick_consec_err = 0U;
     for (uint32_t c = 0; c < 4U; c++) {
-        uint16_t v = (uint16_t)buf[c * 2U] | (uint16_t)((buf[c * 2U + 1U] & 0x0FU) << 8);
+        uint16_t v = ch[c];
         if (g_prev_valid) {
             uint16_t diff = (v > g_prev_raw[c]) ? (uint16_t)(v - g_prev_raw[c])
                                                 : (uint16_t)(g_prev_raw[c] - v);
@@ -661,12 +813,15 @@ int hw_input_read_sticks(gp_state_t *st, hw_input_raw_t *raw)
     }
 
     if (raw != 0) {
-        raw->raw_lx = lx;
-        raw->raw_ly = ly;
-        raw->raw_rx = rx;
-        raw->raw_ry = ry;
-        raw->stick_valid = 1U;
+        raw->raw_lx               = lx;
+        raw->raw_ly               = ly;
+        raw->raw_rx               = rx;
+        raw->raw_ry               = ry;
+        raw->stick_valid          = 1U;
         raw->stick_ok_cnt++;
+        raw->stick_consec_err     = 0U;
+        raw->stick_max_consec_err = g_stick_max_consec_err;
+        raw->stick_resync_cnt     = g_stick_resync_cnt;
     }
 
     if (st != 0) {
@@ -688,6 +843,14 @@ void hw_input_init(void)
     (void)stick_cal_feed;
     (void)g_prev_raw;
     (void)g_prev_valid;
+    (void)g_stick_consec_err;
+    (void)g_stick_max_consec_err;
+    (void)g_stick_resync_cnt;
+    (void)g_stick_err_frame;
+    (void)g_stick_ever_read;
+    (void)g_stick_last_ms;
+    (void)g_stick_resync_active;
+    (void)g_stick_resync_until_ms;
 }
 
 void hw_input_auto_center_boot(void)
