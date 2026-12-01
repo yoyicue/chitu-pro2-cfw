@@ -10,9 +10,9 @@
 
 > [!IMPORTANT]
 > **刷前先看这 3 件事**
-> 1. **不用买 `USB_KEY` 烧录器**：原厂 `0.22` 插一根普通 USB-C 数据线，用电脑发一条蓝牙指令就能进入刷机模式。刷入本固件后，插线按住 **`X + Y + Home` 两秒** 随时可进刷机模式。
-> 2. **双区防变砖，随时退回原厂**：本固件只写进 A 区，B 区原封不动保留原厂 `0.22`，原厂校准和出厂 MAC 也完全只读不碰，随时 10 秒无损退回原厂。
-> 3. **第一次刷机必须先备份**：自带的刷机脚本会强制先导出 1 MB 完整闪存备份并校验 B 区健康状态，没备份不让刷。请勿用外部工具乱擦引导区和出厂参数区。
+> 1. **不用买 `USB_KEY` 烧录器**：首次从原厂 `0.22` 可直接走纯软件无线 BLE OTA 引导上车，重启进入 CFW 后立刻解锁免拆进刷机模式——插一根普通 USB-C 数据线按住 **`X + Y + Home` 两秒** 随时可进 `BR23UBOOT1.00`。
+> 2. **双区防变砖，随时退回原厂**：归位后本固件固定运行在 A 区，B 区原封不动保留原厂 `0.22`，原厂校准和出厂 MAC 全程只读不碰，随时 10 秒无损退回原厂。
+> 3. **首次引导后立即备份并归位双区**：一条 `flash_safe.py normalize` 命令会自动导出 1 MB 完整备份、锁定原厂 `0.22` 到 B 区并把 CFW 刷入 A 区；后续升级脚本强制校验备份与 B 区健康状态。请勿用外部工具乱擦引导区和出厂参数区。
 
 ---
 
@@ -42,7 +42,7 @@
   - **不能直连 Xbox Series 或 Xbox One 主机**：微软主机强制要求专用硬件加密芯片，第三方固件无法绕过。
   - **暂不支持模拟 Switch 2 Pro 手柄原生协议**：Switch 2 主机本身向下兼容 Switch 1 Pro 手柄，可以按 Switch 1 Pro 模式连接游玩，但暂不支持 Switch 2 Pro 手柄的独占协议特性，如无线唤醒 Switch 2 主机、C 键与私有 BLE 或 WinUSB 协议；代码架构已预留扩展位，详见 [Switch 2 Pro 协议进展笔记](docs/protocol-switch2-notes.md)。
   - **Mac 不能直接刷机**：macOS 系统内核会锁死刷机磁盘，备份和刷机请用 Windows、Linux，或者 Mac 里的 Linux 虚拟机。
-  - **待真机最后验收的 3 项**：原装充电底座实测，源码已按原厂 `0.22` 逻辑写齐，等实体底座到货逐项核验放座休眠、离座回连和灯带观感；Switch 游戏内 Amiibo 写入；苹果设备下的 Xbox 低延迟蓝牙模式。
+  - **待真机最后验收的少量边角项**：Switch 游戏内实体 Amiibo 写入；原装充电底座离座唤醒与体感瞄准已实机跑通，满电灭灯与全部灯带细节待长测核验；苹果设备下的 Xbox 低延迟蓝牙模式。
 
 ---
 
@@ -69,9 +69,9 @@
 
 ## 3 步完成备份、刷机和退回原厂
 
-### 为什么不用手机 App 无线升级？
+### 为什么首次用无线引导，后续升级推荐插 USB 走 UBOOT？
 
-原厂无线升级会在 A、B 两个区来回覆盖，没法提前留整机备份，连升两次就会把旧固件冲掉。本固件故意锁死**只写 A 区**，运行期间主动拒绝无线覆盖 B 区，换来的是**B 区原厂 `0.22` 永远安全**、随时 10 秒无损回退。以后升级新版固件同样只要插 USB 线，3 秒刷完，个人改键、宏与校准全部保留；如涉及首次刷入、两版互刷或固件蓝牙栈变更，在主机端删除旧蓝牙记录重新配对即可。
+原厂 `0.22` 的隐藏软进刷机模式接口存在固件缺陷，无法直接拉起 `BR23UBOOT1.00`，但原厂自带的蓝牙 OTA 可以安全把本固件写入**非活动槽**，另一槽原厂 `0.22` 毫发无损。因此首次无硬件上车只需借一次蓝牙 OTA 引导进入 CFW，立刻就解锁了 CFW 修复好的免拆 UBOOT 入口；随后执行一次 `normalize` 导出 1 MB 备份并把原厂 `0.22` 永久锁在 B 区。此后日常升级和双版互刷一律插 USB 线 3 秒仅写 A 区，个人改键、宏与校准全部保留，且随时可 10 秒无损退回 B 区原厂 `0.22`。
 
 ### 准备工作
 
@@ -84,25 +84,29 @@ pip install -r third_party/jl-uboot-tool/requirements.txt bleak pyserial
 
 > Linux 发行版若禁止全局 `pip install`，可先执行 `python3 -m venv .venv` 或 `uv venv .venv`，安装依赖后改用 `.venv/bin/python` 运行下方脚本。
 
-### 第 1 步：从原厂 `0.22` 进入刷机模式并备份 1 MB
+### 第 1 步：首次从原厂 `0.22` 免拆引导、备份并归位双区
 
-1. 用普通 USB-C 线把手柄直连电脑，短按 `Home` 唤醒，确保蓝牙处于广播状态。
-2. 发一条蓝牙指令，约 1 秒后电脑就会识别出刷机盘 `BR23UBOOT1.00`：
-   ```sh
-   python3 tools/chitu_ota.py ble-ota --uboot
-   # 也可以用手机 nRF Connect 或 LightBlue 连接 Mobapad-Pro2-HD，向 0xFF01 写入 06 53 10 01 01 02
-   ```
-3. 导出完整 1 MB 原始备份并自动校验 B 区和出厂 MAC：
-   - **Windows 10 / 11**，以管理员权限打开终端，自动找盘：
-     ```powershell
-     python tools\flash_safe.py backup --out backup_1m.bin
-     ```
-   - **Linux**，装好 [udev 规则](tools/chitu-regress/99-chitu-pro2.rules) 后可省略 `--sudo`：
+- **方式 A · 零硬件工具，推荐绝大多数玩家**
+  1. 把处于原厂 `0.22` 的手柄拨至 **`NS` 档**，短按 `Home` 唤醒，在 **macOS 或 Linux** 上执行无线 BLE OTA 引导，约 2 分钟写入非活动槽并自动重启进入 CFW：
      ```sh
-     python3 tools/flash_safe.py --sudo --device /dev/sg0 backup --out backup_1m.bin
+     python3 tools/chitu_ota.py ble-ota build/pro2hd/chitu_pro2_pro2hd_bankA.bin
      ```
+     > **Windows 11 首次引导提示**：原厂 `0.22` 蓝牙广播携带 `0x1812` 服务，Windows 11 系统蓝牙栈会阻塞未配对 GATT 连接，因此**首次从原厂 `0.22` 执行无线引导请使用 macOS、Linux 或 Android 发起**；重启进入 CFW 后广播自动切为标准 `0xFF00`，Windows 11 立刻恢复秒连并可完成下方全部 UBOOT 备份与刷写。
+  2. 手柄重启进入 CFW 后，用普通 USB-C 数据线直连电脑原生 USB 口，按住 **`X + Y + Home` 两秒** 看到紫灯亮起松手，或执行 `python3 tools/chitu_ota.py ble-ota --uboot`，约 1 秒后电脑识别出刷机盘 `BR23UBOOT1.00`。
+  3. 执行一键归位与备份——脚本会在同一会话内导出 1 MB 闪存、先把未动的原厂 `0.22` 写回 B 区并全包 CRC-16 回读校验、保存 `backup_1m.bin`，最后再把目标 CFW 写入 A 区：
+     - **Windows 10 / 11**，以管理员权限打开终端：
+       ```powershell
+       python tools\flash_safe.py normalize --out backup_1m.bin build\pro2hd\chitu_pro2_pro2hd_bankA.bin
+       ```
+     - **Linux**，装好 [udev 规则](tools/chitu-regress/99-chitu-pro2.rules) 后可省略 `--sudo`：
+       ```sh
+       python3 tools/flash_safe.py --sudo --device /dev/sg0 normalize --out backup_1m.bin \
+         build/pro2hd/chitu_pro2_pro2hd_bankA.bin
+       ```
+- **方式 B · 已有 `USB_KEY` 或 Flipper Zero 脉冲工具**
+  直接向 Type-C 口发送 `0x16EF` 脉冲进入 `BR23UBOOT1.00`，先运行 `flash_safe.py backup --out backup_1m.bin` 导出 1 MB 原始备份，再执行第 2 步即可。
 
-### 第 2 步：安全刷入 A 区
+### 第 2 步：后续 3 秒升级新版或两版互刷，仅写 A 区
 
 - **Windows 10 / 11**：
   ```powershell

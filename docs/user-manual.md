@@ -159,18 +159,19 @@ CFW 默认自动继承原厂只读校准区 `VM37` 与 `VM38`，并已自动修�
 
 ## 9. 高级维护：刷机、隐藏串口终端与一键回退原厂
 
-### 9.1 免拆进入刷机模式 `BR23UBOOT1.00`
+### 9.1 首次无硬件上车与进入刷机模式 `BR23UBOOT1.00`
 
 刷机模式 VID:PID 为 `4C4A:2342`，全程无需拆机也无需 `USB_KEY`：
 
-- **从原厂 `0.22` 首次进入**：
-  1. **先用普通 USB-C 数据线将手柄直连电脑**——顺序很关键，必须先插线再发指令，否则 UBOOT 无法枚举；
-  2. 短按一下 `Home` 唤醒手柄，确保 `Mobapad-Pro2-HD` 蓝牙正在广播；
-  3. 在电脑执行 `python3 tools/chitu_ota.py ble-ota --uboot`，或用手机 nRF Connect / LightBlue 连接 `Mobapad-Pro2-HD` 后向特征 `0xFF01` 无应答写入 `06 53 10 01 01 02`；
-  4. 约 1 秒后手柄原地软复位，电脑立即枚举 `4C4A:2342` `BR23UBOOT1.00`，Linux 下出现 `/dev/sg0`。
+- **从原厂 `0.22` 首次零硬件上车**：
+  1. 原厂 `0.22` 自带的软进 UBOOT 指令存在官方缺陷无法直接拉起 `4C4A:2342`，但可借原厂蓝牙 OTA 安全将 CFW 写入非活动槽，另一槽原厂 `0.22` 保持不动；
+  2. 将手柄拨至 `NS` 档并短按 `Home` 唤醒，在 **macOS 或 Linux** 执行 `python3 tools/chitu_ota.py ble-ota build/pro2hd/chitu_pro2_pro2hd_bankA.bin`；原厂 `0.22` 广播携带 `0x1812` 会被 Windows 11 阻塞未配对 GATT 连接，首次引导请避开 Windows 11，刷入 CFW 后广播切回 `0xFF00`，Windows 11 立刻恢复直连；
+  3. 约 2 分钟写入完成并自动重启进入 CFW；此时用普通 USB-C 线直连电脑原生 USB 口，按住 **`X + Y + Home` 约 2 秒** 或运行 `python3 tools/chitu_ota.py ble-ota --uboot` 即可进入 `4C4A:2342` `BR23UBOOT1.00`；
+  4. 在 Windows 管理员终端或 Linux 执行 `flash_safe.py normalize --out backup_1m.bin <bankA.bin>`，一键导出 1 MiB 完整备份、把原厂 `0.22` 永久锁入 Bank B 并校验 CRC-16，再将 CFW 写入 Bank A。
   > **平台与接线实测提示**：
   > - **请直连电脑原生 USB 口**：部分第三方 USB 扩展坞如 `GenesysLogic 05e3:0610` 会导致 `BR23UBOOT1.00` 无法枚举；
-  > - **macOS 用户注意**：macOS 原生可运行 `chitu_ota.py ble-ota --uboot`，需在拥有系统蓝牙权限的 `Terminal.app` 中执行，但 macOS 内核 `IOUSBMassStorageDriver` 会独占 `4C4A:2342` 拒绝用户态释放，因此 **1 MiB 备份与 UBOOT 刷写请使用 Windows、Linux，或 macOS 下的 Linux 虚拟机 USB 直通**。
+  > - **macOS 用户注意**：macOS 原生可运行 `chitu_ota.py ble-ota` 与 `--uboot`，需在拥有系统蓝牙权限的 `Terminal.app` 中执行，但 macOS 内核 `IOUSBMassStorageDriver` 会独占 `4C4A:2342` 拒绝用户态释放，因此 **`flash_safe.py` 备份、归位与 UBOOT 刷写请使用 Windows、Linux，或 macOS 下的 Linux 虚拟机 USB 直通**；
+  > - **已有硬件 `USB_KEY` 或 Flipper Zero**：也可直接向 Type-C 口发送 `0x16EF` 硬件脉冲从 MaskROM 强进 `BR23UBOOT1.00`，先 `backup` 再 `flash`。
 - **当前已运行 CFW 时随时可用**：
   - **物理万能组合键**：插普通 USB 线连电脑，同时按住 **`X + Y + Home` 约 2 秒**，LOGO 亮紫灯、4 灯闪，松手即进 `BR23UBOOT1.00`；
   - **USB 软进**：`python3 tools/chitu_ota.py usb-uboot`；
@@ -212,5 +213,5 @@ python3 tools/flash_safe.py --sudo --device /dev/sg0 rollback
 **Q4：修改配置后立即断电会丢配置吗？**  
 不会。CFW 采用双扇区原子 Ping-Pong Flash 存储，带 CRC-16 与回读校验，修改后会在约 3 秒去抖后安全落盘；关机、重启或进 UBOOT 前也会强制立即刷盘，断电不会损坏配置。
 
-**Q5：为什么 CFW 刷机和后续升级都要插 USB 走 UBOOT，不能像原厂一样用手机 App 无线 BLE OTA？**  
-因为 BR23 是 Flash 原地执行 XIP 架构，无法在运行 Bank A 时自己擦写 Bank A。原厂无线 BLE OTA 采用 Bank A 与 Bank B 交替覆盖，会直接擦掉另一槽且无法先导出 1 MiB 备份；而 `chitu-pro2-cfw` 为了**永久锁死保护 Bank B `0x07C000` 里的官方 `0.22` 救砖兜底固件**，主动禁止在 Bank A 运行态通过 BLE OTA 覆写 Bank B 并返回 `status=0x03`。插普通 USB-C 线进 UBOOT 刷写 `_bankA.bin` 仅需约 **3 秒**，既不会丢失独立配置区 `0x0F2000` 与蓝牙绑定区 `0x0F0000`，又保留随时 10 秒无损回退原厂 `0.22` 的能力。
+**Q5：为什么首次引导可以用 BLE OTA，而上车 CFW 后日常升级都要插 USB 走 UBOOT？**  
+因为 BR23 是 Flash 原地执行 XIP 架构，无法在运行 Bank A 时自己擦写 Bank A。仅在首次从原厂 `0.22` 无硬件上车时，才借用一次原厂 BLE OTA 将 CFW 写入非活动槽，进 CFW 后立刻用 `flash_safe.py normalize` 导出 1 MiB 备份并把原厂 `0.22` 永久锁进 Bank B `0x07C000`。此后为了防止连续两次无线升级冲掉救砖兜底槽，`chitu-pro2-cfw` 在 Bank A 运行态主动拒绝通过 BLE OTA 覆写 Bank B 并返回 `status=0x03`。插普通 USB-C 线进 UBOOT 刷写 `_bankA.bin` 仅需约 **3 秒**，既不会丢失独立配置区 `0x0F2000` 与蓝牙绑定区 `0x0F0000`，又永久保留随时 10 秒无损回退原厂 `0.22` 的能力。
