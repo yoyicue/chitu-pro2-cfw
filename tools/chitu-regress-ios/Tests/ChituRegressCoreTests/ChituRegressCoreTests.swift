@@ -405,7 +405,7 @@ struct ChituRegressCoreTests {
     @Test func reportJSONAndMarkdownSchema() throws {
         var rpt = RegressionReport(
             tool: "chitu-regress-ios",
-            toolVersion: "1.0.1",
+            toolVersion: "1.0.2",
             generatedAt: "2026-11-28T16:20:00.000Z",
             os: "ios",
             arch: "arm64",

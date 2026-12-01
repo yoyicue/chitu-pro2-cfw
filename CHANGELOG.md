@@ -2,6 +2,39 @@
 
 All notable changes to `chitu-pro2-cfw` are documented in this file.
 
+## [1.0.2]
+
+### Hardware Reliability & Input Hardening
+- **External 12-Bit Stick SPI Hardening & Fault Guards**:
+  - Switched the 13-byte external Hall stick ADC readout in `src/hw_input.c` to an atomic interrupt-masked transfer around `116 µs` with inter-byte `CLK=LOW` margin so Bluetooth and USB interrupts cannot stretch `PA6` mid-frame.
+  - Added cold-wake priming-frame retry after polling gaps of `10 ms` or longer, strict 13-byte frame validation requiring zero tail bytes `[8..11]` and zero 12-bit high nibbles, a non-blocking `30 ms` bus-silent resync window on repeated frame faults, and automatic neutral centering after sustained sensor bus loss.
+  - Added `maxe`, `rsyn`, and `stk` duration counters in CDC `info`, `LastErr13B` hex diagnostics in CDC `input`, and Gate 65 host tests.
+- **6-Axis IMU Drivers & Motion Aim-Assist**:
+  - Fixed `QMI8658` little-endian `CTRL1=0x40` decode and self-test bit clearing, ran `BMI160` at 200 Hz, made runtime IMU re-probing and dock-wake re-initialization strictly non-blocking, latched frozen IMU faults across re-init, neutralized stale DRDY frames with a 15-second calibration timeout, and kept awake on gyro motion.
+  - Applied 3-point curves, outer deadzone, diagonal angle preservation, axial exchange, and 0% single-axis proportion to gyro aim-assist while unifying `sw_6axis` masking and gating wired Xbox IMU injection cleanly.
+- **Buttons, Back Paddles, Turbo & Macros**:
+  - Saturated stick normalization before deadzone scaling to prevent short-travel integer overflow sign flips, latched fast-scan `A` calibration-save and `Home` reconnect edges across 200 ms checks, inhibited solo-`CFG` pairing after tuning, and kept `CFG` active across `D-Pad Down`.
+  - Fixed back-paddle `M1–M3` combo turbo merging, physical source-key turbo remapping, `CFG` combo turbo latch, `M3` Hold-to-Loop priority against 3 s record and 6 s clear-all, `M3` default macro preload with bounded key-mask unpacking, and macro owner cleanup on reset.
+
+### Switch, Xbox & Mobapad `kr` Protocol Consistency
+- **Nintendo Switch 1 USB & Classic BT**:
+  - Unshadowed virtual SPI `0x6050` controller colors and persisted `0x8010` stick and `0x8026` IMU user calibration across Flash writes, declared 64B Simple Report `0x3F` in the Switch USB HID descriptor, honored the `0x10` rumble gate, included all four stick axes in `0x3F` change detection, and powered down NFC RF immediately when leaving `0x31` mode.
+  - Optimized Switch 1 deep-sleep wake-to-HID handoff latency and P33 IO unlatch sequencing on boot, eliminating `OFF`-slide red flashes and granting a full 30-second disconnect sleep grace window.
+- **Xbox USB, Xbox Series BLE & Haptics**:
+  - Stopped wired rumble cleanly on USB suspend and deconfigure, held continuous Xbox 360 rumble reliably, re-enumerated wired Xbox USB when a config reset changes the polling rate, tracked confirmed Xbox BLE Report 1 sends for immediate release retries, and drove Xbox BLE `AC Home` Report 2.
+  - Applied independent left and right haptics gain scaling and gated `hw_haptics_is_active` by per-channel hardware gain.
+- **Mobapad `kr` Transport Isolation & Atomic Flash Persistence**:
+  - Eliminated shared USB/BLE route flags in `src/bt_ble_kr.c`, isolated per-transport `kb_mode`, `0x07` key-test bitmask, paged streams, 32-byte deferred queues, and macro-recording ownership, streamed 3x80-step `0x79/01` macros from frozen IRQ-locked snapshots up to 255 pages, added capability bitmap `0x53/13` and atomic `0x2E` macro re-enable, and enforced the 254-byte `0x3D`/`0x6C` remap budget with safe shrinking.
+  - Added lossless migration for legacy 2647-byte config records, monotonic dirty-sequence Flash flushing with shutdown write-freeze, P4 brightness 0 support, and expanded CDC TX ring buffering.
+  - Bumped centralized version reporting to `v1.02` / `1.0.2` with BCD `CFW_VERSION_KR_MINOR = 0x02` across firmware and companion tools.
+
+### Tooling, Zero-Hardware Install & Regression Suites
+- **Zero-Hardware First-Time Install & Single-Session Safe Flashing**:
+  - Added `tools/flash_safe.py normalize`, live single-session `key_mac` and Bank-B CRC verification across `backup`, `flash`, `normalize`, and `rollback`, immutable target-image snapshotting, atomic backup replacement, and aligned `tools/chitu_ota.py ble-ota --uboot` ACK, `--addr`, and USB `4C4A:2342` fallback handling.
+  - Documented zero-hardware first-time installation, host Bluetooth re-pairing guidance after edition switches, microswitch trigger vibration protocol readback, and engineering invariants in `AGENTS.md`.
+- **Host, Rust & Apple Regression Gates**:
+  - Expanded `tests/test_cfw_suite.c` to 65 regression gates, strengthened `tools/chitu-regress` `SW4`/`SW7`/`SW9`/`XB4`/`KR5`/`KR8`/`KR9` checks against false passes, updated `tools/chitu-regress-ios` `GC6` rest gyro drift gating, and added `tests/test_hil_gate.py`.
+
 ## [1.0.1]
 
 ### New Features & Hardware Parity

@@ -7,9 +7,9 @@
 
 #define CFW_VERSION_MAJOR    1U
 #define CFW_VERSION_MINOR    0U
-#define CFW_VERSION_PATCH    1U
-#define CFW_VERSION_KR_MINOR 0x01U
-#define CFW_VERSION_STR      "1.01"
-#define CFW_VERSION_SEMVER   "1.0.1"
+#define CFW_VERSION_PATCH    2U
+#define CFW_VERSION_KR_MINOR 0x02U
+#define CFW_VERSION_STR      "1.02"
+#define CFW_VERSION_SEMVER   "1.0.2"
 
 #endif /* __CFW_VERSION_H__ */

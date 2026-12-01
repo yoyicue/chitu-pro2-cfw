@@ -203,7 +203,7 @@ public struct McpToolResult: Sendable {
 public enum McpProtocolSchema {
     public static let protocolVersion = "2025-03-26"
     public static let serverName = "chitu-regress-ios"
-    public static let serverVersion = "1.0.1"
+    public static let serverVersion = "1.0.2"
 
     public static func toolsListPayload() -> [[String: Any]] {
         [
