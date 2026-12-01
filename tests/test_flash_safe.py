@@ -92,10 +92,17 @@ while True:
             data = data + b"\xFF" * (length - len(data))
         open(out_path, "wb").write(data)
     elif op == "write":
+        waddr = int(parts[1], 0)
         wpath = parts[2]
         wbytes = open(wpath, "rb").read()
         ev["written_sha256"] = hashlib.sha256(wbytes).hexdigest()
         ev["written_len"] = len(wbytes)
+        if waddr == 0x07C000:
+            bank_b_bytes = wbytes
+        if full_1m_bytes and waddr + len(wbytes) <= len(full_1m_bytes):
+            buf = bytearray(full_1m_bytes)
+            buf[waddr : waddr + len(wbytes)] = wbytes
+            full_1m_bytes = bytes(buf)
     elif op == "erase":
         pass
     elif op == "reset":
@@ -149,6 +156,7 @@ class FlashSafeTests(unittest.TestCase):
         extra_cfg: dict | None = None,
         out_path: str | None = None,
         extract_cfg: str | None = None,
+        bank_a_override: bytes | None = None,
     ):
         tmp = tempfile.TemporaryDirectory(prefix="test_flash_safe_")
         self.addCleanup(tmp.cleanup)
@@ -162,6 +170,8 @@ class FlashSafeTests(unittest.TestCase):
             open(kpath, "wb").write(km)
             full_path = os.path.join(tmp.name, f"dev{idx}_full1m.bin")
             buf1m = bytearray(b"\xFF" * flash_safe.FLASH_SIZE)
+            if bank_a_override is not None:
+                buf1m[flash_safe.BANK_A_ADDR : flash_safe.BANK_A_ADDR + len(bank_a_override)] = bank_a_override
             buf1m[flash_safe.BANK_B_ADDR : flash_safe.BANK_B_ADDR + len(bank_b)] = bank_b
             buf1m[flash_safe.KEY_MAC_ADDR : flash_safe.KEY_MAC_ADDR + 0x1000] = km
             open(full_path, "wb").write(buf1m)
@@ -415,6 +425,78 @@ class FlashSafeTests(unittest.TestCase):
             rc = flash_safe.cmd_backup(args)
         self.assertEqual(rc, 0)
         self.assertEqual(os.path.getsize(out_path), flash_safe.FLASH_SIZE)
+
+    def _make_distinct_factory_bank(self, seq: int) -> bytes:
+        # Build a valid dual-bank image with a distinct CRC from target CFW (keeping cfg_tool.bin intact)
+        dec = bytearray(pack_chitu.enc_scramble(self.valid_bank_a[32:]))
+        dec[0x100] ^= 0x5A
+        enc = pack_chitu.enc_scramble(bytes(dec))
+        return pack_chitu.make_bank_header(enc, seq) + enc
+
+    def test_normalize_promotes_bank_a_recovery_to_bank_b_verifies_saves_backup_and_flashes_bank_a(self) -> None:
+        # Simulates post-BLE-OTA bootstrap: Bank A holds untouched factory (seq=2),
+        # Bank B holds bootstrap CFW with non-0xFE7F OTA pending flag (0x9d5e, seq=3).
+        factory_bank_a = self._make_distinct_factory_bank(seq=2)
+        boot_bank_b = bytearray(self.valid_bank_a)
+        plain_b = bytearray(pack_chitu.xor32_fixed_ffff(bytes(boot_bank_b[:32])))
+        plain_b[2] = 0x5E
+        plain_b[3] = 0x9D
+        boot_bank_b[:32] = pack_chitu.xor32_fixed_ffff(bytes(plain_b))
+
+        tmp, args, env_patch, log_path = self._setup_fake_uboot(
+            [("/dev/sg0", bytes(boot_bank_b), self.km_unit_a)],
+            cmd="normalize",
+            bank_a_override=factory_bank_a,
+        )
+        out_path = os.path.join(tmp, "normalized_backup.bin")
+        args.out = out_path
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            rc = flash_safe.cmd_normalize(args)
+        self.assertEqual(rc, 0)
+        info = flash_safe.validate_backup_1m(out_path)
+        self.assertEqual(info["bank_b_seq"], 1)
+        self.assertEqual(info["bank_b_crc"], pack_chitu.crc16_jl(factory_bank_a[32:]))
+        st = json.load(open(log_path, "r", encoding="utf-8"))
+        self.assertEqual(st["sessions"], 1)
+        cmds = [e["cmd"] for e in st["events"]]
+        idx_w_b = next(i for i, c in enumerate(cmds) if c.startswith("write 0x7c000 "))
+        idx_r_b = next(i for i, c in enumerate(cmds) if i > idx_w_b and c.startswith("read 0x7c000 "))
+        idx_w_a = next(i for i, c in enumerate(cmds) if c.startswith("write 0x3000 "))
+        self.assertLess(idx_w_b, idx_r_b)
+        self.assertLess(idx_r_b, idx_w_a)
+
+    def test_normalize_preserves_existing_canonical_bank_b_without_overwriting(self) -> None:
+        factory_bank_b = self._make_distinct_factory_bank(seq=1)
+        tmp, args, env_patch, log_path = self._setup_fake_uboot(
+            [("/dev/sg0", factory_bank_b, self.km_unit_a)],
+            cmd="normalize",
+            bank_a_override=self.valid_bank_a,
+        )
+        out_path = os.path.join(tmp, "canon_backup.bin")
+        args.out = out_path
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            rc = flash_safe.cmd_normalize(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(flash_safe.validate_backup_1m(out_path)["bank_b_seq"], 1)
+        st = json.load(open(log_path, "r", encoding="utf-8"))
+        cmds = [e["cmd"] for e in st["events"]]
+        self.assertFalse(any(c.startswith("write 0x7c000 ") for c in cmds))
+        self.assertTrue(any(c.startswith("write 0x3000 ") for c in cmds))
+
+    def test_normalize_refuses_to_copy_cfw_into_bank_b(self) -> None:
+        tmp, args, env_patch, log_path = self._setup_fake_uboot(
+            [("/dev/sg0", b"\xFF" * 4096, self.km_unit_a)],
+            cmd="normalize",
+            bank_a_override=self.valid_bank_a,
+        )
+        args.out = os.path.join(tmp, "should_not_exist.bin")
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(os.environ, env_patch):
+            with self.assertRaises(ValueError) as ctx:
+                flash_safe.cmd_normalize(args)
+        self.assertIn("matches target CFW", str(ctx.exception))
+        self.assertFalse(os.path.exists(args.out))
+        st = json.load(open(log_path, "r", encoding="utf-8"))
+        self.assertFalse(any(e["cmd"].startswith("write ") for e in st["events"]))
 
 
 if __name__ == "__main__":

@@ -558,36 +558,58 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
         print(f"ERROR: failed to trigger BLE UBOOT after 4 attempts: {last_err}")
         return 1
 
-    async with BleakClient(target) as client:
+    async with BleakClient(target, timeout=15.0) as client:
 
         enc, kind = parse_enc_payload(args.image)
         crc = crc16_jl(enc)
         print(f"Prepared {kind}: {len(enc)} B, CRC16=0x{crc:04x}")
 
+        # 0. Best-effort identity check via 0xFF00 (0x84/01 -> proj=562115 hw=0113a0)
+        try:
+            await client.start_notify(UUID_FF02, lambda _h, d: q_ff02.put_nowait(bytes(d)))
+            await client.write_gatt_char(UUID_FF01, bytes([0x05, 0x84, 0x01, 0x00, 0x00]), response=False)
+            ver = await asyncio.wait_for(q_ff02.get(), timeout=2.5)
+            await client.stop_notify(UUID_FF02)
+            if len(ver) >= 17 and ver[1] == 0x84:
+                proj = ver[4:7].hex()
+                hw = ver[14:17].hex()
+                if proj != "562115" or hw != "0113a0":
+                    print(f"ERROR: unexpected device identity proj={proj} hw={hw} (expected 562115 / 0113a0)")
+                    return 2
+                print(f"Verified Pro2-HD (proj={proj}, hw={hw}, fw={ver[10:14].hex()})")
+        except Exception as exc:
+            print(f"Note: 0x84/01 identity pre-check skipped ({exc}); proceeding on FF10/FF11/FF12.")
+
         await client.start_notify(UUID_FF11, lambda _h, d: q_ff11.put_nowait(bytes(d)))
 
-        # 1. Query block size (0x51)
-        await client.write_gatt_char(UUID_FF11, bytes([0x03, 0x51, 0x00]), response=False)
-        rsp = await asyncio.wait_for(q_ff11.get(), timeout=3.0)
-        blk_sz = (rsp[3] << 8) | rsp[4] if len(rsp) >= 5 and rsp[1] == 0x51 else 400
-        print(f"Negotiated block size: {blk_sz} B")
-
-        # 2. Send Ready (0x50)
+        # 1. Send Ready (0x50) FIRST (required by factory bootloader & accepted by CFW)
         n = len(enc)
         ready_pkt = bytes([0x08, 0x50, 0x00, (crc >> 8) & 0xFF, crc & 0xFF,
                            (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF])
         await client.write_gatt_char(UUID_FF11, ready_pkt, response=False)
-        rsp = await asyncio.wait_for(q_ff11.get(), timeout=3.0)
-        if len(rsp) < 4 or rsp[1] != 0x50 or rsp[3] != 0x00:
+        rsp = await asyncio.wait_for(q_ff11.get(), timeout=5.0)
+        if len(rsp) < 4 or rsp[1] != 0x50 or rsp[2] != 0x00 or rsp[3] != 0x00:
             code = rsp[3] if len(rsp) >= 4 else 0xFF
             if code == 0x03:
                 print("Refused (status=0x03): Controller is currently XIP-running in Bank A.")
-                print("Bank B (Stock 0.22) is strictly write-protected! Plug in USB and run with --uboot.")
+                print("Bank B recovery slot is strictly write-protected! Plug in USB and run with --uboot.")
             else:
                 print(f"OTA Ready failed: {rsp.hex(' ')}")
             return 2
 
-        # 3. Stream 20B chunks on FF12, awaiting FF11 0x52 ACK every `blk_sz` bytes
+        # 2. Query block size (0x51)
+        await client.write_gatt_char(UUID_FF11, bytes([0x03, 0x51, 0x00]), response=False)
+        rsp = await asyncio.wait_for(q_ff11.get(), timeout=3.0)
+        if len(rsp) < 5 or rsp[1] != 0x51 or rsp[2] != 0x00:
+            print(f"OTA block-size query failed: {rsp.hex(' ')}")
+            return 2
+        blk_sz = (rsp[3] << 8) | rsp[4]
+        if blk_sz < 20 or blk_sz > 4096:
+            blk_sz = 400
+        print(f"Negotiated block size: {blk_sz} B")
+
+        # 3. Stream 20B chunks on FF12 with pacing, awaiting FF11 0x52 offset ACK every `blk_sz` bytes
+        delay_s = max(0.0, float(getattr(args, "delay", 0.006)))
         sent = 0
         while sent < n:
             blk_end = min(n, sent + blk_sz)
@@ -595,18 +617,26 @@ async def run_ble_ota(args: argparse.Namespace) -> int:
                 chunk = enc[sent : min(blk_end, sent + 20)]
                 await client.write_gatt_char(UUID_FF12, chunk, response=False)
                 sent += len(chunk)
-            ack = await asyncio.wait_for(q_ff11.get(), timeout=5.0)
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
+            ack = await asyncio.wait_for(q_ff11.get(), timeout=6.0)
             if len(ack) < 4 or ack[1] != 0x52 or ack[3] != 0x00:
                 print(f"\nBlock error at {sent}/{n}: {ack.hex(' ')}")
                 return 3
+            if len(ack) >= 8:
+                progress = int.from_bytes(ack[4:8], "big")
+                if progress != blk_end:
+                    print(f"\nBlock offset mismatch: device={progress}, expected={blk_end} ({ack.hex(' ')})")
+                    return 3
             print(f"\rProgress: {sent}/{n} B ({(sent * 100) // n}%)", end="", flush=True)
         print()
 
-        # 4. Finalize & commit 0xFE7F Bank-A header (0x53)
+        # 4. Finalize & commit dual-bank header (0x53)
+        await asyncio.sleep(0.1)
         await client.write_gatt_char(UUID_FF11, bytes([0x03, 0x53, 0x00]), response=False)
-        fin = await asyncio.wait_for(q_ff11.get(), timeout=8.0)
-        if len(fin) >= 4 and fin[1] == 0x53 and fin[3] == 0x00:
-            print("Bank A CRC-16 verified & 0xFE7F header committed! Rebooting into new CFW...")
+        fin = await asyncio.wait_for(q_ff11.get(), timeout=10.0)
+        if len(fin) >= 4 and fin[1] == 0x53 and fin[2] == 0x00 and fin[3] == 0x00:
+            print("CRC-16 verified & dual-bank header committed! Rebooting into new CFW...")
             return 0
         print(f"Finalize failed: {fin.hex(' ')}")
         return 4
@@ -622,10 +652,11 @@ def main() -> int:
     p_usb = sub.add_parser("usb-uboot", help="Reboot controller into BR23UBOOT1.00 hands-free")
     p_usb.add_argument("--port", help="CDC serial port (e.g. /dev/ttyACM0)")
 
-    p_ble = sub.add_parser("ble-ota", help="Upgrade Bank A over BLE 0xFF10 or trigger UBOOT")
+    p_ble = sub.add_parser("ble-ota", help="Upgrade inactive bank over BLE 0xFF10 or trigger UBOOT")
     p_ble.add_argument("image", nargs="?", help="Path to .enc.bin / _bankA.bin (omit with --uboot)")
     p_ble.add_argument("--addr", help="BLE MAC / CoreBluetooth UUID")
-    p_ble.add_argument("--uboot", action="store_true", help="Send 0x53/10 hands-free UBOOT jump")
+    p_ble.add_argument("--delay", type=float, default=0.006, help="Seconds between 20B FF12 writes (default 0.006)")
+    p_ble.add_argument("--uboot", action="store_true", help="Send 0x53/10 hands-free UBOOT jump (CFW only)")
 
     args = ap.parse_args()
     if args.cmd == "inspect":

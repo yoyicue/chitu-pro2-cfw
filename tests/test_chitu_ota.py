@@ -379,6 +379,73 @@ class ChituOtaPortSelectionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("4c4a:2342", buf.getvalue().lower())
 
+    def test_ble_ota_uses_factory_compatible_50_before_51_sequence_and_verifies_offsets(self) -> None:
+        import asyncio
+
+        img_path = os.path.join(REPO_ROOT, "build", "pro2hd", "chitu_pro2_pro2hd_bankA.bin")
+        enc, _ = chitu_ota.parse_enc_payload(img_path)
+        expected_crc = chitu_ota.crc16_jl(enc)
+        # Keep mock transfer fast by using a small valid ENC prefix wrapped in a temp file via patch
+        small_enc = enc[:820]
+        small_crc = chitu_ota.crc16_jl(small_enc)
+        ctrl_order: list[int] = []
+        rx_data = bytearray()
+
+        class FakeOtaClient:
+            def __init__(self, _target: str, timeout: float = 15.0) -> None:
+                self._cb_ff02 = None
+                self._cb_ff11 = None
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc) -> None:
+                pass
+
+            async def start_notify(self, uuid: str, cb) -> None:
+                if uuid == chitu_ota.UUID_FF02:
+                    self._cb_ff02 = cb
+                elif uuid == chitu_ota.UUID_FF11:
+                    self._cb_ff11 = cb
+
+            async def stop_notify(self, _uuid: str) -> None:
+                pass
+
+            async def write_gatt_char(self, uuid: str, data: bytes, response: bool = False) -> None:
+                if uuid == chitu_ota.UUID_FF01 and data[:3] == bytes([0x05, 0x84, 0x01]):
+                    rsp = bytes.fromhex("12 84 01 01 56 21 15 03 05 00 00 00 00 22 01 13 a0 00")
+                    self._cb_ff02(0, rsp)
+                elif uuid == chitu_ota.UUID_FF11:
+                    op = data[1]
+                    ctrl_order.append(op)
+                    if op == 0x50:
+                        self.assert_ready = data
+                        self._cb_ff11(0, bytes([0x04, 0x50, 0x00, 0x00]))
+                    elif op == 0x51:
+                        self._cb_ff11(0, bytes([0x05, 0x51, 0x00, 0x01, 0x90]))
+                    elif op == 0x53:
+                        self._cb_ff11(0, bytes([0x04, 0x53, 0x00, 0x00]))
+                elif uuid == chitu_ota.UUID_FF12:
+                    rx_data.extend(data)
+                    if len(rx_data) in (400, 800, len(small_enc)):
+                        ack = bytes([0x08, 0x52, 0x00, 0x00]) + len(rx_data).to_bytes(4, "big")
+                        self._cb_ff11(0, ack)
+
+        fake_bleak = types.SimpleNamespace(BleakClient=FakeOtaClient, BleakScanner=None)
+        buf = io.StringIO()
+        args = argparse.Namespace(addr="A0:5A:59:D4:AC:BF", uboot=False, image="dummy.enc.bin", delay=0.0)
+        with (
+            mock.patch.dict(sys.modules, {"bleak": fake_bleak}),
+            mock.patch.object(chitu_ota, "parse_enc_payload", return_value=(small_enc, "ENC")),
+            redirect_stdout(buf),
+        ):
+            rc = asyncio.run(chitu_ota.run_ble_ota(args))
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(ctrl_order, [0x50, 0x51, 0x53])
+        self.assertEqual(bytes(rx_data), small_enc)
+        self.assertEqual(chitu_ota.crc16_jl(bytes(rx_data)), small_crc)
+        self.assertTrue(expected_crc != 0)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ChituOtaPortSelectionTests)

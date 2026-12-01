@@ -90,6 +90,25 @@ def validate_bank_b_bytes(bank_b_raw: bytes) -> dict:
     }
 
 
+def _parse_valid_fe7f_slot(slot_raw: bytes, max_len: int) -> dict | None:
+    """Validate a 0xFE7F dual-bank slot (Bank A or Bank B); returns parsed dict or None."""
+    if len(slot_raw) < 32:
+        return None
+    hdr = pack_chitu.xor32_fixed_ffff(slot_raw[:32])
+    hcrc, flag, dcrc, seq, sz = struct.unpack("<HHHHI", hdr[:12])
+    if flag != pack_chitu.DUAL_BANK_FLAG or hcrc != pack_chitu.crc16_jl(hdr[2:32]):
+        return None
+    if sz < 64 or 32 + sz > max_len or len(slot_raw) < 32 + sz:
+        return None
+    enc = slot_raw[32 : 32 + sz]
+    if pack_chitu.crc16_jl(enc) != dcrc:
+        return None
+    dec = pack_chitu.enc_scramble(enc)
+    if dec[16:29] != b"app_area_head":
+        return None
+    return {"seq": seq, "size": sz, "crc": dcrc, "enc": enc, "dec": dec}
+
+
 def validate_backup_1m_bytes(raw: bytes) -> dict:
     if len(raw) != FLASH_SIZE:
         raise ValueError(f"Backup size {len(raw)} B != expected 1 MiB ({FLASH_SIZE} B)")
@@ -460,6 +479,140 @@ def cmd_flash(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_normalize(args: argparse.Namespace) -> int:
+    """Normalize a controller bootstrapped via BLE OTA into canonical Dual-Bank layout.
+
+    Guarantees Bank B (0x07C000) holds the verified untouched original firmware (seq=1),
+    saves a verified 1 MiB backup to `--out`, and flashes target CFW into Bank A (0x003000).
+    Power-fail safe at every step: Bank B is written and CRC-verified BEFORE touching Bank A.
+    """
+    out = os.path.abspath(args.out)
+    if os.path.isdir(out):
+        raise ValueError(f"Backup output path is a directory: {out}")
+
+    cfg_path: str | None = None
+    if args.extract_cfg:
+        cfg_path = os.path.abspath(args.extract_cfg)
+        if os.path.isdir(cfg_path):
+            raise ValueError(f"Config extract path is a directory: {cfg_path}")
+        if _paths_collide(out, cfg_path):
+            raise ValueError("--extract-cfg and --out must not resolve to the same file!")
+
+    print("Step 1/5: Snapshotting & verifying target Bank-A CFW image...")
+    img_src = os.path.abspath(args.image)
+    if not os.path.exists(img_src):
+        raise ValueError(f"CFW image not found: {img_src}")
+    with open(img_src, "rb") as f:
+        img_raw = f.read()
+
+    with tempfile.TemporaryDirectory(prefix="chitu_norm_") as tmpdir:
+        snap_img = os.path.join(tmpdir, "bankA_verified_snapshot.bin")
+        with open(snap_img, "wb") as f:
+            f.write(img_raw)
+            f.flush()
+            os.fsync(f.fileno())
+
+        if not pack_chitu.verify_image(snap_img):
+            raise ValueError(f"CFW image verification FAILED: {img_src}")
+        if len(img_raw) < 32:
+            raise ValueError("Refusing to normalize: image too short for 32B dual-bank header!")
+        hdr = pack_chitu.xor32_fixed_ffff(img_raw[:32])
+        hcrc, flag, target_dcrc, target_seq, sz = struct.unpack("<HHHHI", hdr[:12])
+        if (
+            flag != pack_chitu.DUAL_BANK_FLAG
+            or hcrc != pack_chitu.crc16_jl(hdr[2:32])
+            or sz != len(img_raw) - 32
+        ):
+            raise ValueError("Refusing to normalize: image must be a Dual-Bank `_bankA.bin`!")
+        if len(img_raw) > pack_chitu.BANK_MAX_SIZE:
+            raise ValueError(f"Refusing to normalize: image {len(img_raw)} B exceeds Bank A limit!")
+
+        print("Step 2/5: Dumping live 1 MiB Flash & inspecting Bank A / Bank B...")
+        with UbootSession(args) as sess:
+            live_path = os.path.join(tmpdir, "live_1m.bin")
+            sess.run_cmd(f"read 0x0 0x{FLASH_SIZE:x} {live_path}", timeout=180.0)
+            if not os.path.exists(live_path):
+                raise RuntimeError("UBOOT session did not produce live 1 MiB Flash dump!")
+            live_raw = open(live_path, "rb").read()
+            if len(live_raw) != FLASH_SIZE:
+                raise ValueError(f"Live Flash readback {len(live_raw)} B != expected 1 MiB!")
+
+            km = live_raw[KEY_MAC_ADDR : KEY_MAC_ADDR + 0x1000]
+            if all(b == 0xFF for b in km) or all(b == 0x00 for b in km):
+                raise ValueError("Live key_mac sector (0x0FF000) looks blank; refusing to proceed!")
+
+            a_info = _parse_valid_fe7f_slot(live_raw[BANK_A_ADDR:BANK_B_ADDR], BANK_B_ADDR - BANK_A_ADDR)
+            b_info = _parse_valid_fe7f_slot(live_raw[BANK_B_ADDR:BANK_B_END_LIMIT], BANK_B_END_LIMIT - BANK_B_ADDR)
+
+            backup_bytes = bytearray(live_raw)
+
+            if b_info is not None and (a_info is None or b_info["seq"] < a_info["seq"]):
+                # Bank B already holds the lower-seq untouched recovery image; NEVER overwrite Bank B!
+                print(
+                    f"Step 3/5: Bank B already holds canonical recovery image "
+                    f"(seq={b_info['seq']}, {b_info['size']} B, CRC=0x{b_info['crc']:04x}) — leaving Bank B untouched!"
+                )
+                if target_seq <= b_info["seq"]:
+                    raise ValueError(
+                        f"Refusing to flash: Bank-A image seq={target_seq} must be strictly higher than "
+                        f"live Bank-B seq={b_info['seq']}!"
+                    )
+            elif a_info is not None and (b_info is None or b_info["seq"] > a_info["seq"]):
+                # Factory image sits untouched in Bank A; bootstrap CFW ran from Bank B.
+                if a_info["crc"] == target_dcrc:
+                    raise ValueError(
+                        "Refusing to overwrite Bank B: live Bank A CRC matches target CFW image "
+                        "(Bank A already contains CFW, not an untouched recovery image)!"
+                    )
+                if target_seq <= 1:
+                    raise ValueError(f"Refusing to normalize: target Bank-A seq={target_seq} must be > 1!")
+                canon_b = pack_chitu.make_bank_header(a_info["enc"], 1) + a_info["enc"]
+                if BANK_B_ADDR + len(canon_b) > BANK_B_END_LIMIT:
+                    raise ValueError("Untouched Bank A recovery image exceeds Bank B capacity!")
+                canon_b_path = os.path.join(tmpdir, "canon_bankB.bin")
+                with open(canon_b_path, "wb") as f:
+                    f.write(canon_b)
+                    f.flush()
+                    os.fsync(f.fileno())
+
+                print(
+                    f"Step 3/5: Promoting untouched Bank A recovery image ({a_info['size']} B, "
+                    f"CRC=0x{a_info['crc']:04x}) to Bank B (0x07C000, seq=1)..."
+                )
+                sess.run_cmd(f"write 0x{BANK_B_ADDR:x} {canon_b_path}")
+                live_b = _verify_live_bank_b_in_session(sess, tmpdir)
+                if live_b["bank_b_seq"] != 1 or live_b["bank_b_crc"] != a_info["crc"]:
+                    raise RuntimeError("Live Bank B readback did not match promoted recovery image!")
+                backup_bytes[BANK_B_ADDR : BANK_B_ADDR + len(canon_b)] = canon_b
+            else:
+                raise ValueError(
+                    "Unable to identify an untouched lower-seq recovery image in Bank A or Bank B; "
+                    "refusing to modify Flash!"
+                )
+
+            print("Step 4/5: Verifying & atomically saving 1 MiB backup...")
+            info = validate_backup_1m_bytes(bytes(backup_bytes))
+            bk_stage = os.path.join(tmpdir, "canon_backup_1m.bin")
+            with open(bk_stage, "wb") as f:
+                f.write(backup_bytes)
+            cfg_bytes = pack_chitu.extract_cfg_tool(bk_stage) if cfg_path is not None else None
+            _atomic_write_bytes(out, bytes(backup_bytes))
+            print(
+                f"  [OK] Saved verified 1 MiB backup -> {out} "
+                f"(Bank B seq={info['bank_b_seq']}, {info['bank_b_size']} B, CRC=0x{info['bank_b_crc']:04x})"
+            )
+            if cfg_path is not None and cfg_bytes is not None:
+                _atomic_write_bytes(cfg_path, cfg_bytes)
+                print(f"  [OK] Extracted {len(cfg_bytes)} B cfg_tool.bin -> {cfg_path}")
+
+            print("Step 5/5: Flashing verified CFW into Bank A (0x003000) & resetting...")
+            sess.run_cmd(f"write 0x{BANK_A_ADDR:x} {snap_img}")
+            sess.finish_with_reset()
+
+    print("[DONE] Dual-Bank normalized (Bank A = CFW, Bank B = verified recovery) & controller reset!")
+    return 0
+
+
 def cmd_rollback(args: argparse.Namespace) -> int:
     print("Step 1/2: Opening single-device UBOOT session & verifying live Bank B (0x07C000)...")
     with tempfile.TemporaryDirectory(prefix="chitu_rollback_") as tmpdir, UbootSession(args) as sess:
@@ -488,13 +641,23 @@ def main() -> int:
     p_fl.add_argument("--backup", required=True, help="Path to your verified 1 MiB Flash backup")
     p_fl.add_argument("image", help="Path to chitu_pro2_pro2hd*_bankA.bin")
 
-    sub.add_parser("rollback", help="Erase 4 KB Bank-A header and boot untouched Bank B Stock 0.22")
+    p_nm = sub.add_parser(
+        "normalize",
+        help="After BLE OTA bootstrap, back up 1 MiB, secure recovery image in Bank B, and flash CFW to Bank A",
+    )
+    p_nm.add_argument("--out", default="backup_1m.bin", help="Output 1 MiB backup path")
+    p_nm.add_argument("--extract-cfg", help="Also extract cfg_tool.bin to this path")
+    p_nm.add_argument("image", help="Path to chitu_pro2_pro2hd*_bankA.bin")
+
+    sub.add_parser("rollback", help="Erase 4 KB Bank-A header and boot untouched Bank B recovery firmware")
 
     args = ap.parse_args()
     if args.cmd == "backup":
         return cmd_backup(args)
     if args.cmd == "flash":
         return cmd_flash(args)
+    if args.cmd == "normalize":
+        return cmd_normalize(args)
     return cmd_rollback(args)
 
 
