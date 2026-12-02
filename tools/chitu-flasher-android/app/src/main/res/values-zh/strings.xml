@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="app_name">Chitu Flasher</string>
+    <string name="header_sub_default">Pro2-HD 免 Root 刷写</string>
+    <string name="badge_ble">BLE</string>
+    <string name="badge_usb">USB</string>
+    <string name="badge_mcp">MCP</string>
+    <string name="badge_lang">EN</string>
+
+    <string name="cd_ble_pill">扫描 BLE 手柄</string>
+    <string name="cd_usb_pill">检测与授权 USB UBOOT</string>
+    <string name="cd_lang_pill">切换语言</string>
+    <string name="cd_mcp_pill">局域网 MCP 服务信息</string>
+
+    <string name="tab_first_install">原厂 → CFW</string>
+    <string name="tab_maintenance">日常维护</string>
+
+    <string name="card_firmware_title">目标固件 (_bankA.bin)</string>
+    <string name="card_firmware_empty">未选择固件，请点右侧选取 chitu_pro2_*_bankA.bin</string>
+    <string name="btn_pick_firmware">选择固件</string>
+
+    <string name="card_step1_title">步骤 1：无线首次写入自制固件</string>
+    <string name="card_step1_desc">手柄拨到 PC/BT/NS 并按 Home 唤醒原厂固件。通过蓝牙将 CFW 写入临时分区并重启（约 2.5 分钟），完成后请务必执行步骤 2。</string>
+    <string name="btn_ble_ota">开始无线 BLE 刷入</string>
+
+    <string name="card_step2_title">步骤 2：锁定原厂恢复区并备份（必做）</string>
+    <string name="card_step2_desc">为什么需要步骤 2？① 导出本机 1 MiB 完整备份（含唯一 MAC 与校准数据）；② 将原厂固件固定保存到恢复分区，以后换版仅需 3 秒，出问题可一键还原原厂。</string>
+    <string name="btn_step2a_uboot">2A. 插 USB-C 线后 BLE 一键进 UBOOT</string>
+    <string name="btn_step2b_lock_backup">2B. 锁定原厂恢复区并保存 1 MiB 备份</string>
+
+    <string name="card_flash_title">安全快刷 Bank A（换版 / 升级，3 秒）</string>
+    <string name="card_backup_empty">本机 1 MiB 备份：未载入（强校验 key_mac 与原厂恢复分区后仅写 Bank A）</string>
+    <string name="btn_pick_backup">载入 1 MiB 备份</string>
+    <string name="btn_flash_bank_a">安全快刷 Bank A</string>
+
+    <string name="card_otg_title">USB-OTG 工具箱</string>
+    <string name="loader_checking">BR23 Loader：检测中…</string>
+    <string name="loader_ready_offline">BR23 Loader：本地已缓存并验真 SHA-256（可离线）</string>
+    <string name="loader_not_cached">BR23 Loader：首次 USB 自动联网拉取 11 KB，也可手动导入</string>
+    <string name="btn_ble_uboot_short">BLE 进 UBOOT</string>
+    <string name="btn_inspect_flash">Flash 诊断</string>
+    <string name="btn_backup_only">导出 1 MiB 备份</string>
+    <string name="btn_import_loader">导入 Loader</string>
+    <string name="btn_rollback_stock">一键回滚至原厂固件</string>
+
+    <string name="status_idle">空闲就绪</string>
+    <string name="status_done">完成</string>
+    <string name="status_cancelled">已取消</string>
+    <string name="status_failed_fmt">失败: %1$s</string>
+    <string name="btn_cancel">取消</string>
+    <string name="btn_expand">展开</string>
+    <string name="btn_collapse">收起</string>
+    <string name="btn_copy">复制</string>
+    <string name="btn_clear">清空</string>
+
+    <string name="header_ble_none">BLE 未检</string>
+    <string name="header_usb_none">USB 未连</string>
+    <string name="header_usb_multi">USB 多设备!</string>
+    <string name="header_usb_ready">USB 就绪</string>
+    <string name="header_usb_pending">USB 待授权</string>
+
+    <string name="dialog_rollback_title">确认一键回滚至原厂固件？</string>
+    <string name="dialog_rollback_msg">该操作会先完整校验 Bank B 原厂恢复分区 CRC-16，通过后仅擦除 Bank A 首 4 KB 启动头并复位。\n\n提示：回滚回原厂固件后不再具备自制固件的免键进 UBOOT 功能，再次刷入 CFW 需重新走步骤 1 无线 BLE 刷入。</string>
+    <string name="dialog_rollback_confirm">确认回滚</string>
+    <string name="dialog_pick_ble_title">检测到多台手柄，请选择目标</string>
+    <string name="dialog_inspect_title">当前 Flash 诊断报告</string>
+    <string name="dialog_error_title">操作未完成</string>
+    <string name="dialog_mcp_title_running">LAN MCP 远程控制服务（运行中）</string>
+    <string name="dialog_mcp_title_stopped">LAN MCP 远程控制服务（已停止）</string>
+    <string name="dialog_mcp_stop">停止服务</string>
+    <string name="dialog_mcp_start">启动服务</string>
+    <string name="dialog_mcp_copy">复制参数</string>
+    <string name="dialog_ok">确定</string>
+    <string name="dialog_close">关闭</string>
+
+    <string name="toast_pick_fw_first">请先选择固件文件 (_bankA.bin / .enc.bin)</string>
+    <string name="toast_need_bank_a">此操作必须选择有效的 Dual-Bank _bankA.bin 固件</string>
+    <string name="toast_need_backup">请先载入本机 1 MiB 完整备份</string>
+    <string name="toast_no_usb">未检测到 BR23UBOOT1.00 (4C4A:2342)，请插好 USB-C 线并进 UBOOT</string>
+    <string name="toast_multi_usb">检测到多台 4C4A:2342，请仅连接 1 台手柄</string>
+    <string name="toast_grant_usb">请先允许系统 USB 访问弹窗，然后再次点击</string>
+    <string name="toast_no_cancel_flash">当前正在读写 Flash，禁止中途强行取消以保护硬件</string>
+    <string name="toast_log_copied">日志已复制到剪贴板</string>
+    <string name="toast_mcp_copied">已复制 MCP 地址与 Token</string>
+    <string name="toast_job_busy">当前已有任务正在执行，请等待完成</string>
+    <string name="toast_ble_ota_done">无线刷入完成！手柄正在重启进入自制固件</string>
+    <string name="toast_ble_uboot_done">已触发 UBOOT，请允许 USB 权限弹窗</string>
+    <string name="toast_backup_done">1 MiB 完整备份导出并验真成功！</string>
+    <string name="toast_lock_backup_done">原厂恢复区已锁定、备份已保存并完成 CFW 写入！</string>
+    <string name="toast_flash_done">Bank A 安全刷写完成！手柄已重启。</string>
+    <string name="toast_rollback_done">已安全回滚至 Bank B 原厂固件！</string>
+</resources>

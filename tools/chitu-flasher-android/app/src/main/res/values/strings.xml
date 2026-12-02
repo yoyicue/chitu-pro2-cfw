@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="app_name">Chitu Flasher</string>
+    <string name="header_sub_default">Pro2-HD Unrooted Flasher</string>
+    <string name="badge_ble">BLE</string>
+    <string name="badge_usb">USB</string>
+    <string name="badge_mcp">MCP</string>
+    <string name="badge_lang">中文</string>
+
+    <string name="cd_ble_pill">Scan BLE controller</string>
+    <string name="cd_usb_pill">Detect and authorize USB UBOOT</string>
+    <string name="cd_lang_pill">Switch language</string>
+    <string name="cd_mcp_pill">LAN MCP server settings</string>
+
+    <string name="tab_first_install">Stock → CFW</string>
+    <string name="tab_maintenance">Maintenance</string>
+
+    <string name="card_firmware_title">Target Firmware (_bankA.bin)</string>
+    <string name="card_firmware_empty">No firmware selected. Choose chitu_pro2_*_bankA.bin.</string>
+    <string name="btn_pick_firmware">Select File</string>
+
+    <string name="card_step1_title">Step 1: Wireless Initial Install</string>
+    <string name="card_step1_desc">Set switch to PC/BT/NS and press Home to wake stock firmware. Installs CFW wirelessly into the temporary slot and reboots (~2.5 min). Complete Step 2 right after.</string>
+    <string name="btn_ble_ota">Start Wireless BLE Install</string>
+
+    <string name="card_step2_title">Step 2: Lock Stock Recovery &amp; Back Up (Required)</string>
+    <string name="card_step2_desc">Why Step 2? ① Export your 1 MiB backup (unique MAC &amp; calibration). ② Lock stock firmware into the protected recovery slot so future updates take 3 s and 1-click restore always works.</string>
+    <string name="btn_step2a_uboot">2A. Enter UBOOT via BLE (USB-C Plugged)</string>
+    <string name="btn_step2b_lock_backup">2B. Lock Stock Recovery &amp; Save 1 MiB Backup</string>
+
+    <string name="card_flash_title">Safe Fast Flash Bank A (3 s)</string>
+    <string name="card_backup_empty">1 MiB Backup: Not loaded (required to verify key_mac &amp; Bank B before writing Bank A).</string>
+    <string name="btn_pick_backup">Load 1 MiB Backup</string>
+    <string name="btn_flash_bank_a">Flash Bank A</string>
+
+    <string name="card_otg_title">USB-OTG Toolbox</string>
+    <string name="loader_checking">BR23 Loader: Checking…</string>
+    <string name="loader_ready_offline">BR23 Loader: Cached &amp; SHA-256 verified (offline ready)</string>
+    <string name="loader_not_cached">BR23 Loader: Auto-fetches 11 KB on first USB use, or import manually</string>
+    <string name="btn_ble_uboot_short">BLE → UBOOT</string>
+    <string name="btn_inspect_flash">Inspect Flash</string>
+    <string name="btn_backup_only">Export 1 MiB</string>
+    <string name="btn_import_loader">Import Loader</string>
+    <string name="btn_rollback_stock">Rollback to Stock Firmware</string>
+
+    <string name="status_idle">Ready</string>
+    <string name="status_done">Done</string>
+    <string name="status_cancelled">Cancelled</string>
+    <string name="status_failed_fmt">Failed: %1$s</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_expand">Expand</string>
+    <string name="btn_collapse">Collapse</string>
+    <string name="btn_copy">Copy</string>
+    <string name="btn_clear">Clear</string>
+
+    <string name="header_ble_none">BLE idle</string>
+    <string name="header_usb_none">USB disconnected</string>
+    <string name="header_usb_multi">Multiple USB!</string>
+    <string name="header_usb_ready">USB ready</string>
+    <string name="header_usb_pending">USB pending</string>
+
+    <string name="dialog_rollback_title">Rollback to Stock Firmware?</string>
+    <string name="dialog_rollback_msg">This verifies the Bank B stock recovery slot CRC-16 first, then erases ONLY the 4 KB Bank A boot header and reboots.\n\nNote: Stock firmware does not include CFW hands-free UBOOT; reinstalling CFW later requires Step 1 wireless BLE install again.</string>
+    <string name="dialog_rollback_confirm">Confirm Rollback</string>
+    <string name="dialog_pick_ble_title">Multiple Controllers Found</string>
+    <string name="dialog_inspect_title">Live Flash Diagnostics</string>
+    <string name="dialog_error_title">Operation Incomplete</string>
+    <string name="dialog_mcp_title_running">LAN MCP Server (Running)</string>
+    <string name="dialog_mcp_title_stopped">LAN MCP Server (Stopped)</string>
+    <string name="dialog_mcp_stop">Stop</string>
+    <string name="dialog_mcp_start">Start</string>
+    <string name="dialog_mcp_copy">Copy Args</string>
+    <string name="dialog_ok">OK</string>
+    <string name="dialog_close">Close</string>
+
+    <string name="toast_pick_fw_first">Please select a firmware file first (_bankA.bin / .enc.bin).</string>
+    <string name="toast_need_bank_a">This operation requires a verified Dual-Bank _bankA.bin image.</string>
+    <string name="toast_need_backup">Please load your controller\'s 1 MiB backup first.</string>
+    <string name="toast_no_usb">BR23UBOOT1.00 (4C4A:2342) not detected. Connect USB-C and enter UBOOT.</string>
+    <string name="toast_multi_usb">Multiple 4C4A:2342 devices connected. Keep only 1 controller attached.</string>
+    <string name="toast_grant_usb">Please allow the Android USB permission dialog, then tap again.</string>
+    <string name="toast_no_cancel_flash">Cannot cancel mid-Flash write to protect hardware.</string>
+    <string name="toast_log_copied">Logs copied to clipboard.</string>
+    <string name="toast_mcp_copied">MCP URL and token copied.</string>
+    <string name="toast_job_busy">Another operation is already running.</string>
+    <string name="toast_ble_ota_done">Wireless install finished! Controller is rebooting into CFW.</string>
+    <string name="toast_ble_uboot_done">UBOOT triggered. Allow USB permission when prompted.</string>
+    <string name="toast_backup_done">1 MiB backup exported and verified.</string>
+    <string name="toast_lock_backup_done">Stock recovery locked, 1 MiB backup saved, and CFW installed!</string>
+    <string name="toast_flash_done">Bank A flashed &amp; verified! Controller rebooted.</string>
+    <string name="toast_rollback_done">Rolled back cleanly to Bank B stock firmware.</string>
+</resources>
